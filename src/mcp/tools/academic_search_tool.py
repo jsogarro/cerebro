@@ -151,11 +151,10 @@ def _raise_first_task_error(
 
 async def _await_provider_tasks(
     tasks: Sequence[tuple[str, asyncio.Task[list[dict[str, Any]]]]],
-    timeout_seconds: float | None,
+    deadline: float | None,
 ) -> tuple[list[tuple[str, list[dict[str, Any]]]], list[str]]:
     pending = {task for _, task in tasks}
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout_seconds if timeout_seconds is not None else None
     try:
         while pending:
             wait_timeout = None if deadline is None else deadline - loop.time()
@@ -201,10 +200,15 @@ class AcademicSearchTool:
         filters: AcademicSearchFilters,
         *,
         allowed_hosts: Sequence[str] | None,
+        deadline: float | None = None,
     ) -> list[dict[str, Any]]:
         if db == "pubmed":
             return await self._search_pubmed(
-                query, max_results, filters, allowed_hosts=allowed_hosts
+                query,
+                max_results,
+                filters,
+                allowed_hosts=allowed_hosts,
+                deadline=deadline,
             )
         if db == "arxiv":
             return await self._search_arxiv(
@@ -242,6 +246,11 @@ class AcademicSearchTool:
         except ValueError as error:
             return {"success": False, "error": f"Invalid filters: {error}"}
 
+        deadline = (
+            asyncio.get_running_loop().time() + timeout_seconds
+            if timeout_seconds is not None
+            else None
+        )
         tasks = [
             (
                 db,
@@ -252,14 +261,13 @@ class AcademicSearchTool:
                         max_results,
                         filters,
                         allowed_hosts=allowed_hosts,
+                        deadline=deadline,
                     )
                 ),
             )
             for db in databases
         ]
-        completed_by_db, timed_out_dbs = await _await_provider_tasks(
-            tasks, timeout_seconds
-        )
+        completed_by_db, timed_out_dbs = await _await_provider_tasks(tasks, deadline)
         if not completed_by_db and timed_out_dbs:
             return {
                 "success": False,
@@ -311,6 +319,7 @@ class AcademicSearchTool:
         filters: AcademicSearchFilters,
         *,
         allowed_hosts: Sequence[str] | None = None,
+        deadline: float | None = None,
     ) -> list[dict[str, Any]]:
         """Search PubMed database.
 
@@ -379,7 +388,9 @@ class AcademicSearchTool:
             summary_result = summary_data.get("result", {})
             matched_pmids = [pmid for pmid in id_list if pmid in summary_result]
             abstracts = await self._fetch_pubmed_abstracts(
-                matched_pmids, allowed_hosts=allowed_hosts
+                matched_pmids,
+                allowed_hosts=allowed_hosts,
+                deadline=deadline,
             )
             results = []
 
@@ -423,9 +434,19 @@ class AcademicSearchTool:
         pmids: Sequence[str],
         *,
         allowed_hosts: Sequence[str] | None = None,
+        deadline: float | None = None,
     ) -> dict[str, str]:
         if not pmids:
             return {}
+        efetch_timeout: float | None = None
+        if deadline is not None:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                logger.warning("pubmed_efetch_failed", error="TimeoutError")
+                return {}
+            # Reserve headroom inside the provider deadline so completed
+            # summaries return before the outer provider wait cancels the task.
+            efetch_timeout = remaining - min(1.0, remaining * 0.2)
         fetch_url = f"{self.pubmed_base}/efetch.fcgi"
         fetch_params = {
             "db": "pubmed",
@@ -434,20 +455,27 @@ class AcademicSearchTool:
             "retmode": "xml",
         }
         try:
-            response = await checked_get(
-                self.client,
-                fetch_url,
-                declared_hosts=(PUBMED_HOST,),
-                allowed_hosts=allowed_hosts,
-                params=fetch_params,
-            )
+            async with asyncio.timeout(efetch_timeout):
+                response = await checked_get(
+                    self.client,
+                    fetch_url,
+                    declared_hosts=(PUBMED_HOST,),
+                    allowed_hosts=allowed_hosts,
+                    params=fetch_params,
+                )
             if response.status_code != 200:
                 logger.warning(
                     "pubmed_efetch_non_200", status_code=response.status_code
                 )
                 return {}
             abstracts = _parse_pubmed_abstracts(response.text)
-        except (httpx.HTTPError, expat.ExpatError, ET.ParseError, ValueError) as exc:
+        except (
+            TimeoutError,
+            httpx.HTTPError,
+            expat.ExpatError,
+            ET.ParseError,
+            ValueError,
+        ) as exc:
             logger.warning("pubmed_efetch_failed", error=type(exc).__name__)
             return {}
         else:

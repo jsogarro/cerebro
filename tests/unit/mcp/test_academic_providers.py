@@ -14,7 +14,7 @@ from pydantic import ValidationError
 from src.agents.integrations.mcp_integration import MCPIntegration
 from src.agents.integrations.mcp_tool_specs import AcademicSearchInput
 from src.agents.tools.mediation import ToolCallIdentity
-from src.mcp.tools.academic_search_tool import AcademicSearchTool
+from src.mcp.tools.academic_search_tool import AcademicSearchTool, _parse_pubmed_xml
 
 ATOM = """<?xml version="1.0"?>
 <feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">
@@ -329,6 +329,59 @@ async def test_pubmed_joins_structured_abstract_labelled_sections() -> None:
     )
 
 
+_NLM_DOCTYPE_EMPTY_INTERNAL_SUBSET_XML = (
+    '<?xml version="1.0"?>'
+    '<!DOCTYPE PubmedArticleSet PUBLIC "-//NLM//DTD PubMedArticle, 1st January 2025//EN" '
+    '"https://dtd.nlm.nih.gov/ncbi/pubmed/out/pubmed_250101.dtd" []>'
+    "<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>51000001</PMID>"
+    "<Article><Abstract><AbstractText>Should not parse.</AbstractText></Abstract></Article>"
+    "</MedlineCitation></PubmedArticle></PubmedArticleSet>"
+)
+_BILLION_LAUGHS_XML = (
+    '<?xml version="1.0"?>'
+    '<!DOCTYPE PubmedArticleSet PUBLIC "-//NLM//DTD PubMedArticle, 1st January 2025//EN" '
+    '"https://dtd.nlm.nih.gov/ncbi/pubmed/out/pubmed_250101.dtd" ['
+    '<!ENTITY lol "lol">'
+    '<!ENTITY lol1 "&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;">'
+    '<!ENTITY lol2 "&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;">'
+    '<!ENTITY lol3 "&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;">'
+    "]>"
+    "<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>51000001</PMID>"
+    "<Article><Abstract><AbstractText>&lol3;</AbstractText></Abstract></Article>"
+    "</MedlineCitation></PubmedArticle></PubmedArticleSet>"
+)
+_EXTERNAL_ENTITY_XML = (
+    '<?xml version="1.0"?>'
+    '<!DOCTYPE PubmedArticleSet PUBLIC "-//NLM//DTD PubMedArticle, 1st January 2025//EN" '
+    '"https://dtd.nlm.nih.gov/ncbi/pubmed/out/pubmed_250101.dtd" ['
+    '<!ENTITY xxe SYSTEM "file:///etc/passwd">'
+    "]>"
+    "<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>51000001</PMID>"
+    "<Article><Abstract><AbstractText>&xxe;</AbstractText></Abstract></Article>"
+    "</MedlineCitation></PubmedArticle></PubmedArticleSet>"
+)
+
+
+@pytest.mark.parametrize(
+    "xml_payload",
+    [
+        _NLM_DOCTYPE_EMPTY_INTERNAL_SUBSET_XML,
+        _BILLION_LAUGHS_XML,
+        _EXTERNAL_ENTITY_XML,
+    ],
+    ids=[
+        "nlm_doctype_empty_internal_subset",
+        "billion_laughs",
+        "external_entity",
+    ],
+)
+def test_parse_pubmed_xml_rejects_internal_subset_and_entity_payloads(
+    xml_payload: str,
+) -> None:
+    with pytest.raises(ValueError, match="Disallowed DOCTYPE"):
+        _parse_pubmed_xml(xml_payload)
+
+
 @pytest.mark.parametrize(
     ("efetch_status", "efetch_body"),
     [
@@ -349,6 +402,9 @@ async def test_pubmed_joins_structured_abstract_labelled_sections() -> None:
             "<Article><Abstract><AbstractText>&xxe;</AbstractText></Abstract></Article>"
             "</MedlineCitation></PubmedArticle></PubmedArticleSet>",
         ),
+        (200, _NLM_DOCTYPE_EMPTY_INTERNAL_SUBSET_XML),
+        (200, _BILLION_LAUGHS_XML),
+        (200, _EXTERNAL_ENTITY_XML),
     ],
     ids=[
         "status_503",
@@ -356,6 +412,9 @@ async def test_pubmed_joins_structured_abstract_labelled_sections() -> None:
         "malformed_xml",
         "disallowed_doctype",
         "entity_declaration",
+        "nlm_doctype_empty_internal_subset",
+        "billion_laughs",
+        "external_entity",
     ],
 )
 async def test_pubmed_efetch_failure_degrades_to_empty_abstract(
@@ -421,6 +480,118 @@ async def test_pubmed_efetch_failure_degrades_to_empty_abstract(
     assert source["title"] == "Resilient PubMed Hit"
     assert source["doi"] == "10.1016/S0140-6736(24)00001"
     assert source["abstract"] == ""
+
+
+async def test_pubmed_slow_efetch_returns_summaries_within_timeout() -> None:
+    esearch_body = {"esearchresult": {"idlist": ["61000001"]}}
+    esummary_body = {
+        "result": {
+            "61000001": {
+                "title": "Summary Kept On Slow Efetch",
+                "authors": [{"name": "Patel R"}],
+                "pubdate": "2024 May",
+                "source": "BMJ",
+                "articleids": [{"idtype": "doi", "value": "10.1136/bmj-2024-00001"}],
+            }
+        }
+    }
+    never = asyncio.Event()
+    efetch_called = False
+    efetch_cancelled = False
+
+    class _SlowEfetchHttp:
+        async def get(
+            self, url: str, params: dict[str, Any] | None = None
+        ) -> _Response:
+            nonlocal efetch_called, efetch_cancelled
+            del params
+            if "esearch.fcgi" in url:
+                return _Response(esearch_body)
+            if "esummary.fcgi" in url:
+                return _Response(esummary_body)
+            if "efetch.fcgi" in url:
+                efetch_called = True
+                try:
+                    await never.wait()
+                except asyncio.CancelledError:
+                    efetch_cancelled = True
+                    raise
+                raise AssertionError("unreachable")
+            raise AssertionError(f"unexpected url: {url}")
+
+    tool = AcademicSearchTool()
+    tool.client = _SlowEfetchHttp()  # type: ignore[assignment]
+
+    result = await asyncio.wait_for(
+        tool.execute(
+            query="slow efetch",
+            databases=["pubmed"],
+            timeout_seconds=0.1,
+        ),
+        timeout=0.5,
+    )
+
+    assert result["success"] is True
+    assert "timed_out" not in result
+    assert efetch_called is True
+    assert efetch_cancelled is True
+    (source,) = result["results"]
+    assert source["id"] == "61000001"
+    assert source["title"] == "Summary Kept On Slow Efetch"
+    assert source["doi"] == "10.1136/bmj-2024-00001"
+    assert source["abstract"] == ""
+
+
+async def test_pubmed_fast_efetch_populates_abstract_within_timeout() -> None:
+    esearch_body = {"esearchresult": {"idlist": ["61000002"]}}
+    esummary_body = {
+        "result": {
+            "61000002": {
+                "title": "Fast Efetch Hit",
+                "authors": [{"name": "Chen L"}],
+                "pubdate": "2024 Jun",
+                "source": "JAMA",
+                "articleids": [{"idtype": "doi", "value": "10.1001/jama.2024.1"}],
+            }
+        }
+    }
+    efetch_xml = """<?xml version="1.0"?>
+<!DOCTYPE PubmedArticleSet PUBLIC "-//NLM//DTD PubMedArticle, 1st January 2025//EN" "https://dtd.nlm.nih.gov/ncbi/pubmed/out/pubmed_250101.dtd">
+<PubmedArticleSet>
+  <PubmedArticle>
+    <MedlineCitation>
+      <PMID>61000002</PMID>
+      <Article><Abstract><AbstractText>Completed inside budget.</AbstractText></Abstract></Article>
+    </MedlineCitation>
+  </PubmedArticle>
+</PubmedArticleSet>"""
+
+    class _FastAsyncHttp:
+        async def get(
+            self, url: str, params: dict[str, Any] | None = None
+        ) -> _Response:
+            del params
+            if "esearch.fcgi" in url:
+                return _Response(esearch_body)
+            if "esummary.fcgi" in url:
+                return _Response(esummary_body)
+            if "efetch.fcgi" in url:
+                await asyncio.sleep(0.01)
+                return _Response(efetch_xml)
+            raise AssertionError(f"unexpected url: {url}")
+
+    tool = AcademicSearchTool()
+    tool.client = _FastAsyncHttp()  # type: ignore[assignment]
+
+    result = await tool.execute(
+        query="fast efetch",
+        databases=["pubmed"],
+        timeout_seconds=0.2,
+    )
+
+    assert result["success"] is True
+    (source,) = result["results"]
+    assert source["abstract"] == "Completed inside budget."
 
 
 @pytest.mark.parametrize(
