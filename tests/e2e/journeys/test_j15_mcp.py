@@ -331,7 +331,7 @@ async def test_start_research_replays_and_rejects_changed_parameters(
         assert "RUN_PARAMS_CONFLICT" in str(conflict_err.value)
 
 
-async def test_status_results_and_evidence_enforce_tenant_isolation(
+async def test_status_results_and_evidence_are_owner_only(
     client: httpx.AsyncClient,
     new_account: Callable[[str], Awaitable[Account]],
 ) -> None:
