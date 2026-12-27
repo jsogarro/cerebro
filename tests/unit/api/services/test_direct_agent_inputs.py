@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessage
 
 from src.agents.citation_agent import CitationAgent
 from src.agents.comparative_analysis_agent import ComparativeAnalysisAgent
@@ -2086,7 +2087,6 @@ async def test_10e_2_caller_sources_never_reach_model_in_lit_citation_chain(
     monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     """10e-2: Caller source marker never reaches provider transport across all 3 failure modes."""
-    from types import SimpleNamespace
 
     from langchain_google_genai import ChatGoogleGenerativeAI
 
@@ -2135,11 +2135,7 @@ async def test_10e_2_caller_sources_never_reach_model_in_lit_citation_chain(
         del self, args, kwargs
         text = str(prompt)
         provider_prompts.append(text)
-        return SimpleNamespace(
-            content=_response_text_for(text),
-            response_metadata={},
-            usage_metadata={},
-        )
+        return AIMessage(content=_response_text_for(text))
 
     async def spy_router_generate(
         self: ModelRouter,

@@ -10,12 +10,59 @@ from ipaddress import ip_network
 from pathlib import Path
 from typing import Annotated, Any
 
+import yaml  # type: ignore[import-untyped]
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from src.core.environment import load_environment
 
 load_environment()
+
+_MODEL_CATALOG_DIR = Path(__file__).resolve().parents[2] / "configs" / "models"
+
+
+def _deep_merge_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for key, value in override.items():
+        if isinstance(merged.get(key), dict) and isinstance(value, dict):
+            merged[key] = _deep_merge_dicts(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def _routable_catalog_providers(environment: str) -> set[str]:
+    """Return providers that have an enabled model on an enabled provider in the catalog."""
+    base_path = _MODEL_CATALOG_DIR / "base.yaml"
+    if not base_path.is_file():
+        return set()
+    catalog = yaml.safe_load(base_path.read_text(encoding="utf-8")) or {}
+    if not isinstance(catalog, dict):
+        return set()
+    env_path = (_MODEL_CATALOG_DIR / f"{environment}.yaml").resolve()
+    if env_path.parent == _MODEL_CATALOG_DIR.resolve() and env_path.is_file():
+        env_catalog = yaml.safe_load(env_path.read_text(encoding="utf-8")) or {}
+        if isinstance(env_catalog, dict):
+            catalog = _deep_merge_dicts(catalog, env_catalog)
+
+    providers = catalog.get("providers")
+    models = catalog.get("models")
+    if not isinstance(providers, dict) or not isinstance(models, dict):
+        return set()
+
+    enabled_providers = {
+        name.strip().lower()
+        for name, cfg in providers.items()
+        if isinstance(name, str) and isinstance(cfg, dict) and cfg.get("enabled", True)
+    }
+    return {
+        spec["provider"].strip().lower()
+        for spec in models.values()
+        if isinstance(spec, dict)
+        and spec.get("enabled", True)
+        and isinstance(spec.get("provider"), str)
+        and spec["provider"].strip().lower() in enabled_providers
+    }
 
 
 class Settings(BaseSettings):
@@ -234,7 +281,10 @@ class Settings(BaseSettings):
 
     # Gemini Configuration (enhanced)
     GEMINI_ENABLED: bool = True  # Keep existing Gemini as default
-    GEMINI_DEFAULT_MODEL: str = "gemini-pro"
+    GEMINI_DEFAULT_MODEL: str = "gemini-2.5-flash"
+
+    # Provider allowed for the default research.single-worker workflow.
+    RESEARCH_WORKFLOW_PROVIDER: str = "deepseek"
 
     # OpenRouter Configuration (multi-provider routing via single API)
     OPENROUTER_ENABLED: bool = False
@@ -350,6 +400,31 @@ class Settings(BaseSettings):
         for entry in v:
             ip_network(entry, strict=False)
         return v
+
+    @model_validator(mode="after")
+    def validate_research_workflow_provider(self) -> "Settings":
+        """Reject providers without a routable model in the active catalog."""
+        configured = {
+            name
+            for name, cfg in self.get_ai_brain_config()["providers"].items()
+            if isinstance(cfg, dict)
+        }
+        routable = configured & _routable_catalog_providers(self.ENVIRONMENT)
+        normalized = self.RESEARCH_WORKFLOW_PROVIDER.strip().lower()
+        if normalized not in routable:
+            if normalized in configured:
+                raise ValueError(
+                    "RESEARCH_WORKFLOW_PROVIDER="
+                    f"{self.RESEARCH_WORKFLOW_PROVIDER!r} has no routable model "
+                    "in the model catalog; must be one of "
+                    f"{sorted(routable)}"
+                )
+            raise ValueError(
+                "RESEARCH_WORKFLOW_PROVIDER must be one of "
+                f"{sorted(routable)}, got {self.RESEARCH_WORKFLOW_PROVIDER!r}"
+            )
+        self.RESEARCH_WORKFLOW_PROVIDER = normalized
+        return self
 
     @model_validator(mode="after")
     def pinned_hashes_need_their_files(self) -> "Settings":

@@ -793,10 +793,10 @@ class MASRRoutingService:
             },
             {
                 "provider": "gemini",
-                "model_id": "gemini-pro",
+                "model_id": "gemini-2.5-flash",
                 "tier": ModelTier.STANDARD,
                 "cost_per_token": 0.0015,
-                "max_tokens": 32000,
+                "max_tokens": 1000000,
                 "capabilities": ["multimodal", "analysis"],
                 "average_latency_ms": 400,
                 "quality_score": 0.90,

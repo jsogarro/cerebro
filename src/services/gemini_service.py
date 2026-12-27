@@ -98,7 +98,7 @@ def _result_from(message: Any) -> GeminiResult:
     metadata = getattr(message, "response_metadata", None)
     finish = metadata.get("finish_reason") if isinstance(metadata, Mapping) else None
     return GeminiResult(
-        content=str(message.content),
+        content=str(message.text),
         finish_reason=finish if isinstance(finish, str) else None,
         prompt_tokens=_reported_count(usage, "input_tokens"),
         completion_tokens=_reported_count(usage, "output_tokens"),
