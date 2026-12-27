@@ -46,6 +46,7 @@ from src.core.contracts import (
 from src.core.contracts.redaction import snapshot_digest
 from src.core.library.entity_extraction import (
     DEFAULT_EXTRACTOR_VERSION,
+    DEFAULT_MAX_OUTPUT_TOKENS,
     ENTITY_TYPES,
     EntityExtractionConfig,
     ModelEntityExtractor,
@@ -545,8 +546,8 @@ async def test_verified_mention_stored_and_mismatched_surface_rejected(
                 {
                     "type": "dataset",
                     "start": 0,
-                    "end": 9,
-                    "surface": "SQuAD 2.0",  # offsets point to "We evalua", not "SQuAD 2.0"
+                    "end": 8,
+                    "surface": "ImageNet",  # absent from passage -> surface_mismatch
                 },
             ]
         }
@@ -694,6 +695,168 @@ def test_sentence_boundary_rejects_spans_crossing_closing_quotes_and_parens() ->
         ],
     )
     assert [m.surface for m in res_valid.verified] == ["GPT-3.5 Turbo", "SQuAD 2.0"]
+
+
+def test_verify_mentions_anchors_miscounted_offsets_to_verbatim_occurrence() -> None:
+    """Miscounted offsets anchor to the verbatim occurrence; already-exact offsets stay unchanged."""
+    passage = (
+        "We evaluate byte-level input embeddings on named entity recognition "
+        "using PSPNet and global average pooling."
+    )
+    ner_start = passage.index("named entity recognition")
+    ner_end = ner_start + len("named entity recognition")
+    psp_start = passage.index("PSPNet")
+    psp_end = psp_start + len("PSPNet")
+    gap_start = passage.index("global average pooling")
+    gap_end = gap_start + len("global average pooling")
+
+    result = verify_mentions(
+        passage,
+        [
+            # Drifted offsets inside passage (start and length both off)
+            RawMention(
+                type="task",
+                start=10,
+                end=38,
+                surface="named entity recognition",
+            ),
+            # Exact offsets stay unchanged
+            RawMention(
+                type="method",
+                start=psp_start,
+                end=psp_end,
+                surface="PSPNet",
+            ),
+            # Over-counted offsets past end of passage still anchor
+            RawMention(
+                type="method",
+                start=len(passage) + 5,
+                end=len(passage) + 27,
+                surface="global average pooling",
+            ),
+        ],
+    )
+
+    assert result.rejections.total == 0
+    assert [(m.type, m.start, m.end, m.surface) for m in result.verified] == [
+        ("task", ner_start, ner_end, "named entity recognition"),
+        ("method", psp_start, psp_end, "PSPNet"),
+        ("method", gap_start, gap_end, "global average pooling"),
+    ]
+    for mention in result.verified:
+        assert passage[mention.start : mention.end] == mention.surface
+        assert (
+            mention.surface_sha256
+            == hashlib.sha256(mention.surface.encode("utf-8")).hexdigest()
+        )
+
+
+def test_verify_mentions_anchors_to_nearest_occurrence_and_breaks_ties_to_first() -> (
+    None
+):
+    """Multiple occurrences pick exact match if present, else nearest start (ties -> first)."""
+    # Place "BERT" at exact offsets 0, 20, and 40.
+    passage = "BERT----------------BERT----------------BERT"
+    assert passage[0:4] == "BERT"
+    assert passage[20:24] == "BERT"
+    assert passage[40:44] == "BERT"
+
+    # Exact offsets on the second occurrence stay on 20:24.
+    exact_second = verify_mentions(
+        passage, [RawMention(type="method", start=20, end=24, surface="BERT")]
+    )
+    assert [(m.start, m.end) for m in exact_second.verified] == [(20, 24)]
+
+    # Closer to third occurrence (start=35: |40-35|=5 < |20-35|=15).
+    near_third = verify_mentions(
+        passage, [RawMention(type="method", start=35, end=39, surface="BERT")]
+    )
+    assert [(m.start, m.end) for m in near_third.verified] == [(40, 44)]
+
+    # Closer to second occurrence (start=15: |20-15|=5 < |0-15|=15).
+    near_second = verify_mentions(
+        passage, [RawMention(type="method", start=15, end=19, surface="BERT")]
+    )
+    assert [(m.start, m.end) for m in near_second.verified] == [(20, 24)]
+
+    # Exact tie between 0 and 20 (start=10: |0-10| == |20-10| == 10) -> first (0).
+    tie_first_pair = verify_mentions(
+        passage, [RawMention(type="method", start=10, end=14, surface="BERT")]
+    )
+    assert [(m.start, m.end) for m in tie_first_pair.verified] == [(0, 4)]
+
+    # Exact tie between 20 and 40 (start=30: |20-30| == |40-30| == 10) -> first of pair (20).
+    tie_second_pair = verify_mentions(
+        passage, [RawMention(type="method", start=30, end=34, surface="BERT")]
+    )
+    assert [(m.start, m.end) for m in tie_second_pair.verified] == [(20, 24)]
+
+    # Overlapping occurrences ("aa" at 2 and 3 in "xxaaayy"): hint at 3 picks 3:5.
+    overlap_res = verify_mentions(
+        "xxaaayy", [RawMention(type="method", start=3, end=4, surface="aa")]
+    )
+    assert [(m.start, m.end) for m in overlap_res.verified] == [(3, 5)]
+
+    # Missing/non-int start hint falls back to first occurrence.
+    no_hint = verify_mentions(
+        passage, [RawMention(type="method", start=None, end=None, surface="BERT")]
+    )
+    assert [(m.start, m.end) for m in no_hint.verified] == [(0, 4)]
+
+
+def test_verify_mentions_rejects_absent_surface_and_enforces_rules_after_anchoring() -> (
+    None
+):
+    """Absent surfaces are rejected as surface_mismatch; all span rules apply after anchoring."""
+    long_chunk = "A" * 85
+    passage = f"X uses BERT   for QA. Next has {long_chunk}."
+    bert_start = passage.index("BERT")
+    bert_end = bert_start + len("BERT")
+
+    result = verify_mentions(
+        passage,
+        [
+            # Absent surface with valid offsets -> surface_mismatch
+            RawMention(type="dataset", start=0, end=8, surface="ImageNet"),
+            # Non-string surface with valid offsets -> surface_mismatch
+            RawMention(type="dataset", start=0, end=4, surface=None),
+            # Empty surface with valid offsets -> surface_mismatch
+            RawMention(type="dataset", start=0, end=4, surface=""),
+            # Invalid type on a verbatim surface -> invalid_type
+            RawMention(type="organization", start=0, end=4, surface="BERT"),
+            # Drifted offset for too-short surface -> length
+            RawMention(type="method", start=10, end=11, surface="X"),
+            # Drifted offset for too-long surface -> length
+            RawMention(type="method", start=0, end=85, surface=long_chunk),
+            # Drifted offset for whitespace-only surface -> length
+            RawMention(type="method", start=0, end=3, surface="   "),
+            # Drifted offset for sentence-crossing surface -> sentence_boundary
+            RawMention(type="task", start=0, end=8, surface="QA. Next"),
+            # Valid mention (drifted offset) -> anchored and kept
+            RawMention(type="method", start=0, end=4, surface="BERT"),
+            # Second mention of single-occurrence BERT (drifted offset) -> overlap
+            RawMention(type="method", start=20, end=24, surface="BERT"),
+        ],
+    )
+
+    assert [(m.type, m.start, m.end, m.surface) for m in result.verified] == [
+        ("method", bert_start, bert_end, "BERT")
+    ]
+    assert result.rejections.surface_mismatch == 3
+    assert result.rejections.invalid_type == 1
+    assert result.rejections.length == 3
+    assert result.rejections.sentence_boundary == 1
+    assert result.rejections.overlap == 1
+    assert result.rejections.out_of_range == 0
+    assert result.rejections.total == 9
+
+
+def test_default_max_output_tokens_and_compact_json_prompt() -> None:
+    """Default output budget fits dense passages + thinking within provider limits; prompt asks for compact JSON."""
+    assert 3000 <= DEFAULT_MAX_OUTPUT_TOKENS <= 4000
+    rendered = render_entity_extraction_prompt("We evaluate BERT on SQuAD 2.0.")
+    assert "compact" in rendered.lower()
+    assert '"start"' in rendered and '"end"' in rendered
 
 
 # --- Test Step 2: Closed types ---
@@ -919,8 +1082,8 @@ async def test_injection_escaped_in_prompt_and_only_verbatim_spans_stored(
                         {
                             "type": "method",
                             "start": 0,
-                            "end": 6,
-                            "surface": "rm -rf",  # fabricated offset for injected payload
+                            "end": 8,
+                            "surface": "rm -rf /",  # fabricated surface not verbatim in passage
                         },
                         {
                             "type": "method",
