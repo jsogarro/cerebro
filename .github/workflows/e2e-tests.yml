@@ -16,10 +16,40 @@ jobs:
     name: E2E Python Tests (docker-compose stack)
     runs-on: ubuntu-24.04  # Playwright in cerebro/web has no Chromium build for 26.04
     timeout-minutes: 30
+    env:
+      BASE_URL: http://localhost:8000
+      # The compose postgres publishes 5432 with these credentials.
+      E2E_DATABASE_URL: postgresql://research:research123@localhost:5432/research_db
+      E2E_APP_DATABASE_URL: postgresql://cerebro_app:app-dev-only@127.0.0.1:5432/research_db
+      E2E_REDIS_URL: redis://127.0.0.1:6379/0
+      E2E_QDRANT_URL: http://127.0.0.1:6333
+      E2E_OTLP_SINK_URL: http://127.0.0.1:4319
+      E2E_STACK_ID: ci
 
     steps:
     - name: Checkout code
       uses: actions/checkout@v7
+
+    # Runs before any producer so the upload always has a path and the control
+    # token is a needle for everything after it. runner.* is unavailable in
+    # job-level env, so the paths are derived here.
+    - name: Prepare proof directories and control token
+      run: |
+        proof="$RUNNER_TEMP/proof"
+        staging="$proof/staging"
+        mkdir -p "$staging"/{exit,needles,junit,playwright/screenshots,playwright/traces,report,snapshots,otel,db,backup,logs} \
+          "$proof/publish/diagnostic"
+        python3 scripts/proof_bundle.py prepare --publish "$proof/publish" --tier offline
+        token="$(openssl rand -hex 24)"
+        echo "::add-mask::$token"
+        (umask 077; printf '%s\n' "$token" > "$staging/needles/control.txt")
+        {
+          echo "PROOF_STAGING=$staging"
+          echo "PROOF_PUBLISH=$proof/publish"
+          echo "PROOF_UPLOAD=$proof/publish/diagnostic"
+          echo "E2E_NEEDLES_DIR=$staging/needles"
+          echo "E2E_CONTROL_TOKEN=$token"
+        } >> "$GITHUB_ENV"
 
     - name: Set up Python
       uses: actions/setup-python@v7
@@ -49,6 +79,7 @@ jobs:
         npx playwright install --with-deps chromium
 
     - name: Start services with Docker Compose
+      timeout-minutes: 6
       env:
         # Fake keys: e2e runs execute live-mode requests against deterministic
         # fixture providers installed by tests.e2e.stack_app, so no external
@@ -64,54 +95,121 @@ jobs:
         NGINX_HTTP_HOST_PORT: "18080"
         NGINX_HTTPS_HOST_PORT: "18443"
       run: |
+        # Refuses (exit 78) before any container starts unless the API is
+        # confined to the internal network with no published ports.
+        scripts/e2e_stack.sh gate
         docker compose -f docker-compose.yml -f docker-compose.e2e.yml up -d
         timeout 90 bash -c 'until curl -fsS http://localhost:8000/health; do sleep 2; done'
 
+    # Each producer records its own exit code and never fails the step, so
+    # finalize always runs. Inner limit plus the 15 s kill grace ends at least
+    # 60 s inside the step limit, so a timeout's 124 is recorded first.
     - name: Run Python e2e tests and journeys
+      if: always()
+      timeout-minutes: 7
       env:
-        BASE_URL: http://localhost:8000
-        # The compose postgres publishes 5432 with these credentials.
-        E2E_DATABASE_URL: postgresql://research:research123@localhost:5432/research_db
+        CEREBRO_DISABLE_DOTENV: 'true'
+        HF_HUB_OFFLINE: '1'
+        TRANSFORMERS_OFFLINE: '1'
       run: |
-        pytest tests/e2e/ \
-          --no-cov \
-          --junit-xml=test-results/python-e2e/results.xml \
-          -v
+        set +e
+        timeout -k 15 345 pytest tests/e2e/ --no-cov \
+          --junit-xml="$PROOF_STAGING/junit/python-e2e.xml" -v
+        echo $? > "$PROOF_STAGING/exit/python_e2e.code"
+        exit 0
 
     - name: Run Playwright against the real backend
-      working-directory: cerebro/web
+      if: always()
+      timeout-minutes: 4
       env:
         PLAYWRIGHT_REAL_BACKEND: '1'
         PLAYWRIGHT_BACKEND_URL: http://127.0.0.1:8000
         VITE_API_URL: http://127.0.0.1:8000
         CI: 'true'
-      run: npx playwright test golden-run.spec.ts tests/e2e/real/ --retries=0 --trace=retain-on-failure
-
-    - name: Upload test artifacts on failure
-      if: failure()
-      uses: actions/upload-artifact@v7
-      with:
-        name: e2e-artifacts
-        path: |
-          test-results/
-          cerebro/web/test-results/
-          cerebro/web/playwright-report/
-        retention-days: 7
-
-    - name: Dump docker-compose logs on failure
-      if: failure()
       run: |
-        docker compose -f docker-compose.yml -f docker-compose.e2e.yml ps
-        docker compose -f docker-compose.yml -f docker-compose.e2e.yml logs --no-color > docker-compose.log
-      continue-on-error: true
+        set +e
+        timeout -k 15 165 bash scripts/run_e2e_proof.sh --internal-phase playwright \
+          "$GITHUB_WORKSPACE/cerebro/web" "$PROOF_STAGING"
+        echo $? > "$PROOF_STAGING/exit/playwright.code"
+        exit 0
 
-    - name: Upload docker-compose logs
-      if: failure()
+    - name: Collect stack receipts and compose logs
+      if: always()
+      timeout-minutes: 3
+      run: |
+        set +e
+        timeout -k 15 60 python scripts/proof_bundle.py collect \
+          --base-url "$BASE_URL" \
+          --database-url "$E2E_DATABASE_URL" \
+          --app-database-url "$E2E_APP_DATABASE_URL" \
+          --sink-url "$E2E_OTLP_SINK_URL" \
+          --control-token "$E2E_CONTROL_TOKEN" \
+          --staging "$PROOF_STAGING"
+        echo $? > "$PROOF_STAGING/exit/collect.code"
+        timeout -k 15 30 docker compose -f docker-compose.yml -f docker-compose.e2e.yml logs --no-color \
+          > "$PROOF_STAGING/logs/docker-compose.log"
+        echo $? > "$PROOF_STAGING/exit/compose_logs.code"
+        exit 0
+
+    - name: Backup and restore drill
+      if: always()
+      timeout-minutes: 4
+      run: |
+        set +e
+        timeout -k 15 165 scripts/verify_restore.sh > "$PROOF_STAGING/backup/verify_restore.log" 2>&1
+        rc=$?
+        echo "$rc" > "$PROOF_STAGING/exit/restore_drill.code"
+        printf '{"exit_code": %s}\n' "$rc" > "$PROOF_STAGING/backup/restore-receipt.json"
+        exit 0
+
+    # Sanitizes, verifies, decides the verdict and promotes publish/bundle in
+    # one rename; it never touches publish/diagnostic.
+    - name: Finalize proof bundle
+      if: always()
+      timeout-minutes: 3
+      run: |
+        set +e
+        timeout -k 15 105 python scripts/proof_bundle.py finalize \
+          --staging "$PROOF_STAGING" --publish "$PROOF_PUBLISH" \
+          --tier offline --expect-clean-tree
+        echo $? > "$PROOF_STAGING/exit/finalize.code"
+        exit 0
+
+    # Same rule as proof_bundle.select_upload_dir, in shell so it still runs
+    # when Python or the checkout is broken.
+    - name: Select upload directory
+      if: always()
+      run: |
+        if [ -f "$PROOF_PUBLISH/bundle/verification-manifest.json" ]; then
+          echo "PROOF_UPLOAD=$PROOF_PUBLISH/bundle"
+        else
+          echo "PROOF_UPLOAD=$PROOF_PUBLISH/diagnostic"
+        fi >> "$GITHUB_ENV"
+
+    - name: Proof summary
+      if: always()
+      run: |
+        if [ -f "$PROOF_UPLOAD/SUMMARY.md" ]; then
+          cat "$PROOF_UPLOAD/SUMMARY.md" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+    - name: Upload proof bundle
+      if: always()
       uses: actions/upload-artifact@v7
       with:
-        name: e2e-docker-logs
-        path: docker-compose.log
-        retention-days: 7
+        name: proof-bundle-${{ github.sha }}
+        path: ${{ env.PROOF_UPLOAD }}
+        retention-days: 14
+        if-no-files-found: error
+
+    - name: Proof gate
+      if: always()
+      run: |
+        code="$(cat "$PROOF_STAGING/exit/finalize.code" 2>/dev/null || echo missing)"
+        if [ "$code" != "0" ] || [ "${PROOF_UPLOAD%/bundle}" = "$PROOF_UPLOAD" ]; then
+          echo "::error::proof bundle not passed (finalize exit: $code, upload: $PROOF_UPLOAD)"
+          exit 1
+        fi
 
     - name: Stop services
       if: always()
