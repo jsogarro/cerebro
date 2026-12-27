@@ -341,6 +341,14 @@ def test_dry_boot_stops_before_model_listing_or_paid_stack(sandbox: Sandbox) -> 
     assert result.returncode == 0, result.stderr
 
 
+def test_dry_boot_runs_just_before_utc_midnight(sandbox: Sandbox) -> None:
+    result = sandbox.run(
+        "--yes-spend", env={"LIVE_SMOKE_DRY_BOOT": "1", "STUB_EPOCH": "86399"}
+    )
+    assert result.returncode == 0, result.stderr
+    assert all(call["tool"] != "pytest" for call in sandbox.calls())
+
+
 def test_disabled_critique_refuses_before_the_paid_stack(sandbox: Sandbox) -> None:
     result = sandbox.run("--yes-spend", env={"STUB_CRITIQUE_DISABLED": "1"})
     assert result.returncode == 2

@@ -34,6 +34,12 @@ call, so the cap has to cover one reservation on top of what the earlier calls
 actually spent. The default cap is `$0.05`, so a critique reservation can be
 refused even when the journaled cost is still below the cap.
 
+The cap applies per UTC day. The runner refuses a paid start within the run's
+15-minute limit of UTC midnight, and it stops the stack as soon as the live
+test returns, which ends any critique still running. With `--keep-stack`, or
+when teardown fails, background calls can continue into the next UTC day and
+reserve against that day's cap, so the most a run can spend is twice the cap.
+
 ## Served model
 
 Both product chats are built for `gemini-2.5-flash` on the Gemini API. The

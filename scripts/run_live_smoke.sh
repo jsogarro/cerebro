@@ -62,7 +62,8 @@ if ! [[ "${MAX_USD}" =~ ^[0-9]+([.][0-9]+)?$ ]] \
     || ! python3 -c 'from decimal import Decimal; import sys; sys.exit(not 0 < Decimal(sys.argv[1]) <= Decimal(sys.argv[2]))' "${MAX_USD}" "${HARD_MAX_USD}"; then
     refuse "--max-usd must be above 0 and at most ${HARD_MAX_USD}"
 fi
-if ! python3 "${SCRIPT_DIR}/live_smoke_window.py" "$(date -u +%s)"; then
+if [[ "${LIVE_SMOKE_DRY_BOOT:-0}" != 1 ]] \
+    && ! python3 "${SCRIPT_DIR}/live_smoke_window.py" "$(date -u +%s)"; then
     refuse "the run could cross UTC midnight"
 fi
 
