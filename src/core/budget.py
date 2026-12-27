@@ -46,9 +46,13 @@ BUDGET_LEDGER_CONTEXT_KEY = "budget_ledger"
 
 # Tool name -> budget class; class -> setting name on Settings.
 # Decided by tool name here so no caller can move a tool to another counter.
-TOOL_BUDGET_CLASSES: Mapping[str, str] = {"source.fetch": "source_fetch"}
+TOOL_BUDGET_CLASSES: Mapping[str, str] = {
+    "source.fetch": "source_fetch",
+    "citation.resolve_doi": "doi_lookup",
+}
 TOOL_CLASS_LIMIT_SETTINGS: Mapping[str, str] = {
     "source_fetch": "SOURCE_FETCH_MAX_PER_RUN",
+    "doi_lookup": "DOI_LOOKUPS_PER_RUN",
 }
 
 # The smallest generation cap any worker call requests; a plan whose token

@@ -442,7 +442,7 @@
 {% endblock %}
 
 {% block references %}
-{% if report.citations %}
+{% if report.citations or report.metadata.unconfirmed_reference_count > 0 %}
 <div class="references-academic">
     <h2>References</h2>
     {% for citation in report.citations %}
@@ -450,6 +450,9 @@
         {{ citation.format_citation(config.citation_style) }}
     </div>
     {% endfor %}
+    {% if report.metadata.unconfirmed_reference_count > 0 %}
+    <p class="unconfirmed-references-note">{{ report.metadata.unconfirmed_reference_count }} {{ "reference" if report.metadata.unconfirmed_reference_count == 1 else "references" }} not shown (unconfirmed).</p>
+    {% endif %}
 </div>
 {% endif %}
 {% endblock %}

@@ -717,6 +717,14 @@ async def test_characterization_only_planned_keys_and_comparative_confidence_cha
     ]
     expected_lit["ungrounded_findings"] = []
     expected_lit["sources_cited"] = deepcopy(expected_lit["sources_found"])
+    expected_lit["doi_confirmation"] = [
+        {
+            "ref": "doi:10.1234/paper.1",
+            "doi": "10.1234/paper.1",
+            "status": "failed",
+            "evidence_id": None,
+        }
+    ]
     expected_lit["selection_diagnostics"].update(
         {
             "instruction_tokens": 432,

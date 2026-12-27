@@ -6,6 +6,7 @@ following functional programming principles with pure transformation functions.
 """
 
 import re
+import unicodedata
 from typing import Any
 
 from structlog import get_logger
@@ -17,6 +18,7 @@ from src.models.report import (
     ReportOutput,
     ReportSection,
     source_label,
+    strip_control_chars,
 )
 from src.services.report_config import ReportSettings
 
@@ -402,9 +404,15 @@ class LaTeXExporter:
     def _format_link_latex(self, citation: Citation) -> str:
         """A DOI or URL as a link when it is a plain one, else as escaped text."""
         doi = _DOI_PREFIX.sub("", citation.doi or "", count=1).strip()
-        if _SAFE_DOI.fullmatch(doi):
+        if _SAFE_DOI.fullmatch(doi) and not any(
+            unicodedata.category(ch).startswith("C") for ch in doi
+        ):
             return f"DOI: \\url{{https://doi.org/{self._url_argument(doi)}}}"
-        if citation.url and _SAFE_URL.fullmatch(citation.url):
+        if (
+            citation.url
+            and _SAFE_URL.fullmatch(citation.url)
+            and not any(unicodedata.category(ch).startswith("C") for ch in citation.url)
+        ):
             return f"\\url{{{self._url_argument(citation.url)}}}"
         text = citation.doi or citation.url
         if not text:
@@ -507,11 +515,12 @@ class LaTeXExporter:
         return "\n".join(result_lines)
 
     def _escape_latex(self, text: str) -> str:
-        """Escape LaTeX special characters."""
+        """Escape LaTeX special characters and strip control characters."""
         if not text:
             return ""
 
-        return _LATEX_SPECIAL.sub(lambda m: _LATEX_ESCAPES[m.group()], text)
+        cleaned = strip_control_chars(text)
+        return _LATEX_SPECIAL.sub(lambda m: _LATEX_ESCAPES[m.group()], cleaned)
 
     def _extract_abstract_from_summary(self, executive_summary: str) -> str:
         """Extract abstract content from executive summary."""

@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from structlog import get_logger
 
+from src.core.claims.crossref_metadata import confirm_unbound_citations
 from src.models.report import (
     Report,
     ReportConfiguration,
@@ -149,30 +150,47 @@ class ReportGenerator:
                 errors=[str(e)],
             )
 
+    async def prepare_citations(self, input_data: dict[str, Any]) -> dict[str, Any]:
+        """Confirm references on unbound reports through Crossref before structure building."""
+        return await confirm_unbound_citations(input_data)
+
     async def _extract_input_data(
         self,
         request: ReportGenerationRequest,
         projection: ReportSourceProjection | None = None,
+        run_citations: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Normalize the report's source into the shape the builder reads.
 
         A project request is built only from the repository projection loaded
-        under the authenticated owner; caller-supplied workflow_data never
-        stands in for stored results.
+        under the authenticated owner; a run-bound request requires its bound
+        run citations; caller-supplied workflow_data never stands in for stored
+        results or confirmed citations.
         """
         if request.project_id is not None:
             if projection is None:
                 raise ReportGenerationError(
                     "Project report requires its stored results to be loaded"
                 )
-            return projection.as_input_data()
-        if request.workflow_data:
-            return ReportSourceProjection.user_supplied(
+            input_data = projection.as_input_data()
+        elif request.workflow_data:
+            input_data = ReportSourceProjection.user_supplied(
                 self._validate_workflow_data(request.workflow_data)
             ).as_input_data()
-        raise ReportGenerationError(
-            "No report content provided: workflow_data is required"
-        )
+        else:
+            raise ReportGenerationError(
+                "No report content provided: workflow_data is required"
+            )
+        if request.run_id is not None:
+            if (
+                run_citations is None
+                or run_citations.get("citation_binding") != "run_bound"
+            ):
+                raise ReportGenerationError(
+                    "Run-bound report requires its run citations to be bound"
+                )
+            return {**input_data, **run_citations}
+        return await self.prepare_citations(input_data)
 
     def _validate_workflow_data(self, data: dict[str, Any]) -> dict[str, Any]:
         """Require the identifying fields; leave everything else as supplied."""

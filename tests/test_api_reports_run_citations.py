@@ -27,8 +27,12 @@ from src.core.contracts.citation import (
     MetadataProvenance,
 )
 from src.middleware.tenant_context import TenantContext
+from src.models.db.artifact import AgentArtifact
 from src.models.db.base import Base
+from src.models.db.evidence import AgentEvidence
 from src.models.db.generated_report import GeneratedReport, ReportFormat
+from src.models.db.run_lifecycle import AgentRun
+from src.models.db.tool_invocation import AgentToolInvocation
 from src.repositories.report_repository import ReportRepository
 from src.services.report_config import ReportSettings
 
@@ -45,7 +49,14 @@ async def report_db():
     async with engine.begin() as connection:
         await connection.run_sync(
             Base.metadata.create_all,
-            tables=[GeneratedReport.__table__, ReportFormat.__table__],
+            tables=[
+                AgentRun.__table__,
+                AgentArtifact.__table__,
+                AgentToolInvocation.__table__,
+                AgentEvidence.__table__,
+                GeneratedReport.__table__,
+                ReportFormat.__table__,
+            ],
         )
     yield factory
     await engine.dispose()

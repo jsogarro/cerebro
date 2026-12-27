@@ -820,7 +820,6 @@ class TestLibrarySearchBackendAndMediation:
             }
             invocation_ids.append(out_annot.invocation.tool_invocation_id)
 
-            # Check every stored invocation row + outcome detail
             for out in (out_invalid, out_denied, out_fail, out_extra, out_annot):
                 assert SENTINEL not in str(out.detail or "")
                 assert UPLOAD_FILENAME not in str(out.detail or "")

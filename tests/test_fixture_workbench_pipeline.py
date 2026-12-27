@@ -160,6 +160,7 @@ async def fixture_workbench_stack(
 
     orig_deepseek = component_catalog._PROVIDER_COMPONENTS["deepseek"]
     orig_search_prop = mcp_tool_specs.ResearchToolSet.academic_search
+    orig_citation_prop = mcp_tool_specs.ResearchToolSet.citation
     install_fixture_workbench_adapters()
 
     engine: AsyncEngine = create_async_engine(
@@ -231,6 +232,7 @@ async def fixture_workbench_stack(
         component_catalog.get_default_component_registry.cache_clear()
         llm_worker_base._PLAN_ROUTERS.clear()
         mcp_tool_specs.ResearchToolSet.academic_search = orig_search_prop  # type: ignore[method-assign]
+        mcp_tool_specs.ResearchToolSet.citation = orig_citation_prop  # type: ignore[method-assign]
 
 
 @pytest.mark.asyncio

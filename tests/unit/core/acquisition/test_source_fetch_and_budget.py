@@ -298,9 +298,15 @@ class TestToolClassBudgets:
             task_timeout_seconds=120,
         )
         ledger = BudgetLedger(budget)
-        assert ledger.usage_payload()["tool_classes"] == {"source_fetch": 0}
+        assert ledger.usage_payload()["tool_classes"] == {
+            "source_fetch": 0,
+            "doi_lookup": 0,
+        }
         assert ledger.try_charge_tool_class("source_fetch") is True
-        assert ledger.usage_payload()["tool_classes"] == {"source_fetch": 1}
+        assert ledger.usage_payload()["tool_classes"] == {
+            "source_fetch": 1,
+            "doi_lookup": 0,
+        }
 
     @pytest.mark.asyncio
     async def test_tool_name_decides_budget_class_and_invoke_has_no_budget_param(
@@ -1685,7 +1691,7 @@ class TestLiteratureWorkerFullTextFetch:
         )
         assert res.status == "success"
         assert ledger.tool_invocations == 2
-        assert ledger.tool_class_counts == {"source_fetch": 3}
+        assert ledger.tool_class_counts == {"source_fetch": 3, "doi_lookup": 0}
 
         # Test 20a: Two tasks of one run sharing one ledger (cap=3): 2 + 2 -> 4th is skipped_cap
         fetched_urls.clear()
@@ -1735,7 +1741,7 @@ class TestLiteratureWorkerFullTextFetch:
         assert statuses2.count("acquired") == 1
         assert statuses2.count("skipped_cap") == 1
         assert shared_ledger.exceeded is None
-        assert shared_ledger.tool_class_counts == {"source_fetch": 3}
+        assert shared_ledger.tool_class_counts == {"source_fetch": 3, "doi_lookup": 0}
 
     @pytest.mark.asyncio
     async def test_cache_enabled_literature_worker_never_crosses_evidence_scopes(

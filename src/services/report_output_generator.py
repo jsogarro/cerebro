@@ -5,6 +5,7 @@ This module owns conversion of a structured report into concrete output formats.
 
 import asyncio
 import json
+import re
 from html import escape as esc
 
 from structlog import get_logger
@@ -15,6 +16,7 @@ from src.models.report import (
     ReportOutput,
     format_score,
     source_label,
+    strip_control_chars,
 )
 from src.services.exporters import (
     DOCXExporter,
@@ -31,6 +33,31 @@ from src.services.report_config import (
 from src.services.template_renderer import TemplateRenderer, TemplateRenderingError
 
 logger = get_logger()
+
+_MARKDOWN_CITATION_ESCAPES: dict[str, str] = {
+    "\\": r"\\",
+    "[": r"\[",
+    "]": r"\]",
+    "<": "&lt;",
+    ">": "&gt;",
+    "`": r"\`",
+    "*": r"\*",
+    "_": r"\_",
+    "~": r"\~",
+    "|": r"\|",
+    "#": r"\#",
+}
+_MARKDOWN_CITATION_SPECIAL = re.compile(
+    "[" + re.escape("".join(_MARKDOWN_CITATION_ESCAPES)) + "]"
+)
+
+
+def _escape_markdown_citation(text: str) -> str:
+    """Render untrusted citation text inert in Markdown without altering plain citations."""
+    cleaned = strip_control_chars(text)
+    return _MARKDOWN_CITATION_SPECIAL.sub(
+        lambda m: _MARKDOWN_CITATION_ESCAPES[m.group()], cleaned
+    )
 
 
 class ReportOutputGenerator:
@@ -118,13 +145,17 @@ class ReportOutputGenerator:
                 markdown += f"{'#' * (section.level + 1)} {subsection.title}\n\n"
                 markdown += subsection.content + "\n\n"
 
-        if report.citations:
+        unshown = report.metadata.unconfirmed_reference_count
+        if report.citations or unshown > 0:
             markdown += "## References\n\n"
             for citation in report.citations:
                 formatted = citation.format_citation(
                     report.configuration.citation_style
                 )
-                markdown += f"- {formatted}\n"
+                markdown += f"- {_escape_markdown_citation(formatted)}\n"
+            if unshown > 0:
+                noun = "reference" if unshown == 1 else "references"
+                markdown += f"\n{unshown} {noun} not shown (unconfirmed).\n"
 
         return ReportOutput(
             format=ReportFormat.MARKDOWN,
@@ -208,14 +239,21 @@ class ReportOutputGenerator:
 
             html += "</div>"
 
-        if report.citations:
-            html += "<div class='section'><h2>References</h2><ul>"
-            for citation in report.citations:
-                formatted = citation.format_citation(
-                    report.configuration.citation_style
-                )
-                html += f"<li>{esc(formatted)}</li>"
-            html += "</ul></div>"
+        unshown = report.metadata.unconfirmed_reference_count
+        if report.citations or unshown > 0:
+            html += "<div class='section'><h2>References</h2>"
+            if report.citations:
+                html += "<ul>"
+                for citation in report.citations:
+                    formatted = citation.format_citation(
+                        report.configuration.citation_style
+                    )
+                    html += f"<li>{esc(formatted)}</li>"
+                html += "</ul>"
+            if unshown > 0:
+                noun = "reference" if unshown == 1 else "references"
+                html += f"<p>{unshown} {noun} not shown (unconfirmed).</p>"
+            html += "</div>"
 
         html += "</body></html>"
         return html
