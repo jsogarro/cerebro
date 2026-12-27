@@ -9,9 +9,11 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -36,7 +38,10 @@ _GOOD_CONFIG = {
                 "RESEARCH_WORKFLOW_PROVIDER": "deepseek",
             },
         }
-    }
+    },
+    "networks": {
+        "e2e-internal": {"internal": True},
+    },
 }
 
 _DOCKER_STUB_BODY = r"""#!__PYTHON__
@@ -149,7 +154,7 @@ if is_compose_bin or (argv and argv[0] == "compose"):
         if cfg_file.exists():
             print(cfg_file.read_text())
         else:
-            print(json.dumps(__GOOD_CONFIG__))
+            print(__GOOD_CONFIG__)
         sys.exit(0)
     if subcmd == "up":
         if (state_dir / "up_block").exists():
@@ -163,6 +168,16 @@ if is_compose_bin or (argv and argv[0] == "compose"):
             with_state(lambda d: d["containers"].__setitem__(project, "running"))
         sys.exit(0)
     if subcmd == "down":
+        if (state_dir / "down_block").exists():
+            try:
+                (state_dir / "down_block").unlink()
+                should_block = True
+            except FileNotFoundError:
+                should_block = False
+            if should_block:
+                (state_dir / "down_entered").write_text(project or "")
+                while not (state_dir / "down_release").exists():
+                    time.sleep(0.05)
         if (state_dir / "fail_down").exists():
             sys.exit(1)
         if project:
@@ -223,6 +238,14 @@ if url.endswith("/__e2e__/stack-id"):
     sys.exit(0)
 
 if url.endswith("/__e2e__/egress-probe"):
+    if (state_dir / "partial_egress").exists():
+        print(json.dumps({
+            "targets": [
+                {"name": "example", "host": "example.com", "port": 443, "reachable": False, "error": "unreachable"},
+                {"name": "otlp-sink", "host": "otlp-sink", "port": 4318, "reachable": True, "error": None},
+            ]
+        }))
+        sys.exit(0)
     if (state_dir / "fail_egress").exists():
         print(json.dumps({
             "targets": [
@@ -296,7 +319,7 @@ def _build_timeout_free_bin(bin_dir: Path, state_dir: Path) -> None:
     docker_stub = bin_dir / "docker"
     docker_stub.write_text(
         _DOCKER_STUB_BODY.replace("__PYTHON__", sys.executable).replace(
-            "__GOOD_CONFIG__", json.dumps(_GOOD_CONFIG)
+            "__GOOD_CONFIG__", repr(json.dumps(_GOOD_CONFIG))
         ),
         encoding="utf-8",
     )
@@ -311,7 +334,7 @@ def _build_timeout_free_bin(bin_dir: Path, state_dir: Path) -> None:
 
 def _make_compose_stub(path: Path, binary_name: str) -> Path:
     body = _DOCKER_STUB_BODY.replace("__PYTHON__", sys.executable).replace(
-        "__GOOD_CONFIG__", json.dumps(_GOOD_CONFIG)
+        "__GOOD_CONFIG__", repr(json.dumps(_GOOD_CONFIG))
     )
     wrapper = (
         f"#!{sys.executable}\n"
@@ -1379,3 +1402,219 @@ def test_gate_subcommand_checks_isolation_without_touching_state(h: _Harness) ->
     assert not (h.worktree / "test-results").exists()
     assert len(h.compose_calls()) == 1
     assert "config" in h.compose_calls()[0]["argv"]
+
+
+def test_the_behaviour_gate_refuses_non_internal_e2e_network(h: _Harness) -> None:
+    bad_configs = [
+        {
+            "services": {
+                "api": {
+                    "networks": {"e2e-internal": {"aliases": ["api-internal"]}},
+                    "ports": [],
+                }
+            },
+            "networks": {"e2e-internal": {"internal": False}},
+        },
+        {
+            "services": {
+                "api": {
+                    "networks": {"e2e-internal": {"aliases": ["api-internal"]}},
+                    "ports": [],
+                }
+            },
+            "networks": {"e2e-internal": {}},
+        },
+        {
+            "services": {
+                "api": {
+                    "networks": {"e2e-internal": {"aliases": ["api-internal"]}},
+                    "ports": [],
+                }
+            },
+        },
+    ]
+    for cfg in bad_configs:
+        (h.state_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        if (h.state_dir / "calls.jsonl").exists():
+            (h.state_dir / "calls.jsonl").unlink()
+        gate = h.run("gate")
+        assert gate.returncode == 78, (cfg, gate.returncode, gate.stderr)
+        up = h.run("up")
+        assert up.returncode == 78, (cfg, up.returncode, up.stderr)
+        assert not h.lock_dir.exists()
+        assert not any("up" in c["argv"] for c in h.compose_calls())
+
+
+def test_concurrent_down_calls_run_teardown_once(h: _Harness) -> None:
+    up_a = h.run("up")
+    assert up_a.returncode == 0, up_a.stderr
+    owner_a = Path(up_a.stdout.strip())
+    (h.state_dir / "calls.jsonl").unlink()
+    (h.state_dir / "down_block").write_text("1", encoding="utf-8")
+
+    down_1 = h.popen("down", "--owner-file", str(owner_a))
+    _wait_for_file(h.state_dir / "down_entered")
+
+    down_2 = h.run("down", "--owner-file", str(owner_a))
+    assert down_2.returncode == 0, down_2.stderr
+    assert h.lock_dir.exists(), (
+        "second down removed the lock while first down was running"
+    )
+    assert len([c for c in h.compose_calls() if "down" in c["argv"]]) == 1, (
+        f"expected only first down to invoke compose down: {h.compose_calls()}"
+    )
+
+    (h.state_dir / "down_release").write_text("1", encoding="utf-8")
+    _, stderr_1 = down_1.communicate(timeout=10)
+    assert down_1.returncode == 0, stderr_1
+    assert not h.lock_dir.exists()
+    assert len([c for c in h.compose_calls() if "down" in c["argv"]]) == 1
+
+
+class _StallServer:
+    def __init__(self, *, respond_to_ready: bool) -> None:
+        self._respond_to_ready = respond_to_ready
+        self.accepted: list[socket.socket] = []
+        self._stop = threading.Event()
+        self._srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._srv.bind(("127.0.0.1", 0))
+        self._srv.listen(5)
+        self._srv.settimeout(0.2)
+        self.port = self._srv.getsockname()[1]
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._srv.accept()
+            except TimeoutError:
+                continue
+            self.accepted.append(conn)
+            if self._respond_to_ready:
+                self._maybe_reply_ready(conn)
+
+    def _maybe_reply_ready(self, conn: socket.socket) -> None:
+        conn.settimeout(1.0)
+        try:
+            req = conn.recv(4096)
+        except OSError:
+            return
+        if b"GET /ready " in req:
+            body = b'{"status":"ready"}'
+            conn.sendall(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+                + body
+            )
+            conn.close()
+
+    def __enter__(self) -> _StallServer:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self._stop.set()
+        self._thread.join(timeout=5)
+        for conn in self.accepted:
+            conn.close()
+        self._srv.close()
+
+
+def _install_curl_port_forward(bin_dir: Path, real_curl: str, port: int) -> None:
+    wrapper = bin_dir / "curl"
+    wrapper.write_text(
+        f"#!{sys.executable}\n"
+        f"import os, sys\n"
+        f"args = [a.replace('127.0.0.1:18000', '127.0.0.1:{port}') for a in sys.argv[1:]]\n"
+        f"os.execv({real_curl!r}, [{real_curl!r}, *args])\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+
+
+def test_stalled_http_response_times_out_and_rolls_back(h: _Harness) -> None:
+    real_curl = shutil.which("curl")
+    assert real_curl is not None
+
+    cases = [
+        (False, {"E2E_READY_TIMEOUT_SECONDS": "2"}, "stalled /ready"),
+        (True, {"E2E_GATE_TIMEOUT_SECONDS": "2"}, "stalled gate request"),
+    ]
+    for respond_to_ready, extra, label in cases:
+        with _StallServer(respond_to_ready=respond_to_ready) as srv:
+            _install_curl_port_forward(h.bin_dir, real_curl, srv.port)
+            proc = h.popen("up", extra=extra)
+            try:
+                stdout, stderr = proc.communicate(timeout=12)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate()
+                pytest.fail(f"up hung indefinitely on {label}")
+            assert proc.returncode != 0, (label, stdout, stderr)
+            assert stdout.strip() == ""
+            assert srv.accepted, f"expected real curl to connect for {label}"
+            assert not h.lock_dir.exists()
+            assert h.containers() == {}
+
+
+def test_incomplete_egress_probe_is_refused_and_rolls_back(h: _Harness) -> None:
+    (h.state_dir / "partial_egress").write_text("1", encoding="utf-8")
+    res = h.run("up")
+    assert res.returncode != 0, (res.stdout, res.stderr)
+    assert res.stdout.strip() == ""
+    assert not h.lock_dir.exists()
+    assert h.containers() == {}
+
+
+def test_down_and_recover_preserve_spaces_in_worktree_path(h: _Harness) -> None:
+    wt_spaces = h.make_worktree("wt with spaces")
+    other_dir = h.root / "other-dir"
+    other_dir.mkdir()
+    base_path = str(wt_spaces / "docker-compose.yml")
+    e2e_path = str(wt_spaces / "docker-compose.e2e.yml")
+
+    up = h.run("up", worktree=wt_spaces)
+    assert up.returncode == 0, up.stderr
+    owner_file = up.stdout.strip()
+    (h.state_dir / "calls.jsonl").unlink()
+
+    down = subprocess.run(
+        ["bash", str(_SCRIPT), "down", "--owner-file", owner_file],
+        cwd=other_dir,
+        env=h.env(worktree=other_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert down.returncode == 0, down.stderr
+    down_calls = [c["argv"] for c in h.compose_calls() if "down" in c["argv"]]
+    assert len(down_calls) == 1
+    assert base_path in down_calls[0], down_calls[0]
+    assert e2e_path in down_calls[0], down_calls[0]
+    assert not h.lock_dir.exists()
+
+    # Interrupted start in worktree with spaces, recovered from other_dir
+    (h.state_dir / "curl_block").write_text("1", encoding="utf-8")
+    proc = h.popen("up", worktree=wt_spaces)
+    _wait_for_file(h.state_dir / "curl_entered")
+    proc.send_signal(signal.SIGKILL)
+    proc.wait(timeout=5)
+    (h.state_dir / "curl_block").unlink()
+    nonce = h.read_owner()["nonce"]
+    (h.state_dir / "calls.jsonl").unlink()
+
+    rec = subprocess.run(
+        ["bash", str(_SCRIPT), "recover", "--nonce", nonce],
+        cwd=other_dir,
+        env=h.env(worktree=other_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert rec.returncode == 0, rec.stderr
+    rec_calls = [c["argv"] for c in h.compose_calls() if "down" in c["argv"]]
+    assert len(rec_calls) == 1
+    assert base_path in rec_calls[0], rec_calls[0]
+    assert e2e_path in rec_calls[0], rec_calls[0]
+    assert not h.lock_dir.exists()

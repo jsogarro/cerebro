@@ -43,6 +43,14 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("missing command")
 
     proc = subprocess.Popen(cmd, start_new_session=True)
+
+    def _forward_term(signum: int, _frame: object) -> None:
+        _kill_group(proc, signal.SIGTERM)
+        _kill_group(proc, signal.SIGKILL)
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _forward_term)
+    signal.signal(signal.SIGINT, _forward_term)
     try:
         rc = proc.wait(timeout=args.seconds)
     except subprocess.TimeoutExpired:

@@ -18,6 +18,7 @@ MUTEX_FILE="${E2E_STACK_MUTEX:-${TMPDIR:-/tmp}/cerebro-e2e-stack.mutex}"
 E2E_COMPOSE_RAW="${E2E_COMPOSE:-docker compose}"
 PROBE_TIMEOUT="${E2E_PROBE_TIMEOUT_SECONDS:-20}"
 READY_TIMEOUT="${E2E_READY_TIMEOUT_SECONDS:-180}"
+GATE_TIMEOUT="${E2E_GATE_TIMEOUT_SECONDS:-15}"
 WAIT_POLL="${E2E_WAIT_POLL_SECONDS:-2}"
 
 API_PORT=18000
@@ -29,7 +30,7 @@ VITE_PORT=15173
 
 COMPOSE_FILE_BASE="${WORKTREE}/docker-compose.yml"
 COMPOSE_FILE_E2E="${WORKTREE}/docker-compose.e2e.yml"
-COMPOSE_FILES_STR="-f ${COMPOSE_FILE_BASE} -f ${COMPOSE_FILE_E2E}"
+COMPOSE_FILES_STR="$(python3 -c 'import shlex, sys; print(f"-f {shlex.quote(sys.argv[1])} -f {shlex.quote(sys.argv[2])}")' "${COMPOSE_FILE_BASE}" "${COMPOSE_FILE_E2E}")"
 
 lock_mutex() {
     mkdir -p "$(dirname "${MUTEX_FILE}")"
@@ -92,7 +93,9 @@ write_lock_owner() {
     local nonce="$5"
     local compose_cmd="$6"
     local compose_files="$7"
-    python3 - "${LOCK_DIR}/owner" "${state}" "${pid}" "${project}" "${worktree}" "${nonce}" "${compose_cmd}" "${compose_files}" <<'PY'
+    local file_base="${8:-${COMPOSE_FILE_BASE}}"
+    local file_e2e="${9:-${COMPOSE_FILE_E2E}}"
+    python3 - "${LOCK_DIR}/owner" "${state}" "${pid}" "${project}" "${worktree}" "${nonce}" "${compose_cmd}" "${compose_files}" "${file_base}" "${file_e2e}" <<'PY'
 import os, sys, tempfile
 from pathlib import Path
 
@@ -105,6 +108,8 @@ fields = [
     ("nonce", sys.argv[6]),
     ("compose", sys.argv[7]),
     ("compose_files", sys.argv[8]),
+    ("compose_file_base", sys.argv[9]),
+    ("compose_file_e2e", sys.argv[10]),
 ]
 content = "".join(f"{k}={v}\n" for k, v in fields)
 fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=".owner.")
@@ -129,20 +134,25 @@ write_owner_record() {
     local compose_files="$4"
     local nonce="$5"
     local token="$6"
+    local file_base="$7"
+    local file_e2e="$8"
     python3 - "${record_path}" "${project}" "${compose_cmd}" "${compose_files}" "${nonce}" "${token}" \
+        "${file_base}" "${file_e2e}" \
         "${API_PORT}" "${POSTGRES_PORT}" "${REDIS_PORT}" "${QDRANT_PORT}" "${OTLP_SINK_PORT}" "${VITE_PORT}" <<'PY'
 import os, shlex, sys, tempfile
 from pathlib import Path
 
 target = Path(sys.argv[1])
-project, compose_cmd, compose_files, nonce, token = sys.argv[2:7]
-api_p, pg_p, redis_p, qdrant_p, otlp_p, vite_p = sys.argv[7:13]
+project, compose_cmd, compose_files, nonce, token, file_base, file_e2e = sys.argv[2:9]
+api_p, pg_p, redis_p, qdrant_p, otlp_p, vite_p = sys.argv[9:15]
 target.parent.mkdir(parents=True, exist_ok=True)
 
 entries = [
     ("COMPOSE_PROJECT_NAME", project),
     ("E2E_COMPOSE", compose_cmd),
     ("E2E_COMPOSE_FILES", compose_files),
+    ("E2E_COMPOSE_FILE_BASE", file_base),
+    ("E2E_COMPOSE_FILE_E2E", file_e2e),
     ("E2E_STACK_NONCE", nonce),
     ("BASE_URL", f"http://127.0.0.1:{api_p}"),
     ("E2E_DATABASE_URL", f"postgresql://research:research123@127.0.0.1:{pg_p}/research_db"),
@@ -220,11 +230,14 @@ else:
     networks = set()
 
 ports = api.get("ports") or []
-if networks != {"e2e-internal"} or len(ports) != 0:
+net_defs = cfg.get("networks") or {}
+e2e_net = net_defs.get("e2e-internal") if isinstance(net_defs, dict) else None
+is_internal = isinstance(e2e_net, dict) and e2e_net.get("internal") is True
+if networks != {"e2e-internal"} or len(ports) != 0 or not is_internal:
     print(
         f"e2e_stack: behaviour gate refused {compose_cmd!r}: "
-        f"api.networks={sorted(networks)} api.ports_count={len(ports)} "
-        "(expected networks=[\x27e2e-internal\x27] and no published ports; Compose must honour !override)",
+        f"api.networks={sorted(networks)} api.ports_count={len(ports)} e2e_internal={is_internal} "
+        "(expected networks=[\x27e2e-internal\x27] with internal=true and no published ports; Compose must honour !override)",
         file=sys.stderr,
     )
     sys.exit(78)
@@ -421,8 +434,16 @@ cmd_up() {
     ready_deadline="$(python3 -c "import time; print(time.monotonic() + float('${READY_TIMEOUT}'))")"
     local is_ready=0
     while [[ "${is_ready}" -eq 0 ]]; do
+        local remaining_s
+        remaining_s="$(python3 -c "import math, time; rem = float('${ready_deadline}') - time.monotonic(); print(0 if rem <= 0 else min(5, max(1, math.ceil(rem))))")"
+        if [[ "${remaining_s}" -le 0 ]]; then
+            echo "e2e_stack: timed out waiting for /ready on port ${API_PORT}" >&2
+            exit 1
+        fi
+        local deadline_s=$((remaining_s + 2))
         local curl_rc=0
-        curl -fsS "http://127.0.0.1:${API_PORT}/ready" >/dev/null 2>&1 &
+        python3 "${SCRIPT_DIR}/e2e_deadline.py" -k 2 "${deadline_s}" \
+            curl --connect-timeout 2 --max-time "${remaining_s}" -fsS "http://127.0.0.1:${API_PORT}/ready" >/dev/null 2>&1 &
         child_pid=$!
         wait "${child_pid}" || curl_rc=$?
         child_pid=""
@@ -442,9 +463,12 @@ cmd_up() {
         child_pid=""
     done
 
+    local gate_deadline=$((GATE_TIMEOUT + 2))
+
     # Gate (a): /__e2e__/stack-id equals project
     local stack_id_body
-    stack_id_body="$(curl -fsS -H "X-E2E-Control-Token: ${control_token}" "http://127.0.0.1:${API_PORT}/__e2e__/stack-id")"
+    stack_id_body="$(python3 "${SCRIPT_DIR}/e2e_deadline.py" -k 2 "${gate_deadline}" \
+        curl --connect-timeout 5 --max-time "${GATE_TIMEOUT}" -fsS -H "X-E2E-Control-Token: ${control_token}" "http://127.0.0.1:${API_PORT}/__e2e__/stack-id")"
     python3 -c '
 import json, sys
 expected = sys.argv[1]
@@ -455,27 +479,47 @@ if actual != expected:
     sys.exit(1)
 ' "${project}" <<<"${stack_id_body}"
 
-    # Gate (b): /__e2e__/egress-probe reports external targets unreachable and in-stack targets reachable
+    # Gate (b): /__e2e__/egress-probe reports all five expected targets with required reachability
     local egress_body
-    egress_body="$(curl -fsS -H "X-E2E-Control-Token: ${control_token}" "http://127.0.0.1:${API_PORT}/__e2e__/egress-probe")"
+    egress_body="$(python3 "${SCRIPT_DIR}/e2e_deadline.py" -k 2 "${gate_deadline}" \
+        curl --connect-timeout 5 --max-time "${GATE_TIMEOUT}" -fsS -H "X-E2E-Control-Token: ${control_token}" "http://127.0.0.1:${API_PORT}/__e2e__/egress-probe")"
     python3 -c '
 import json, sys
-in_stack = {"languagetool-e2e", "otlp-sink"}
+expected_ext = {
+    ("1.1.1.1", 443),
+    ("example.com", 443),
+    ("generativelanguage.googleapis.com", 443),
+}
+expected_int = {
+    ("languagetool-e2e", 8010),
+    ("otlp-sink", 4318),
+}
 body = json.load(sys.stdin)
 targets = body.get("targets") or []
-external = [t for t in targets if t.get("host") not in in_stack]
-internal = [t for t in targets if t.get("host") in in_stack]
-if not external or not internal:
-    print("e2e_stack: egress-probe gate failed: incomplete target list", file=sys.stderr)
-    sys.exit(1)
-bad_ext = [t for t in external if t.get("reachable") is not False]
-bad_int = [t for t in internal if t.get("reachable") is not True]
-if bad_ext or bad_int:
-    print(f"e2e_stack: egress-probe gate failed: bad_ext={bad_ext} bad_int={bad_int}", file=sys.stderr)
+by_pair = {}
+for t in targets:
+    host = t.get("host")
+    port = t.get("port")
+    if isinstance(host, str) and isinstance(port, int):
+        by_pair[(host, port)] = t
+missing_ext = sorted(expected_ext - set(by_pair))
+missing_int = sorted(expected_int - set(by_pair))
+bad_ext = [by_pair[p] for p in sorted(expected_ext & set(by_pair)) if by_pair[p].get("reachable") is not False]
+bad_int = [by_pair[p] for p in sorted(expected_int & set(by_pair)) if by_pair[p].get("reachable") is not True]
+extra_reachable_ext = [
+    t for pair, t in by_pair.items()
+    if pair not in expected_int and t.get("reachable") is not False
+]
+if missing_ext or missing_int or bad_ext or bad_int or extra_reachable_ext:
+    print(
+        f"e2e_stack: egress-probe gate failed: missing_ext={missing_ext} missing_int={missing_int} "
+        f"bad_ext={bad_ext} bad_int={bad_int} extra_reachable_ext={extra_reachable_ext}",
+        file=sys.stderr,
+    )
     sys.exit(1)
 ' <<<"${egress_body}"
 
-    write_owner_record "${final_owner_file}" "${project}" "${E2E_COMPOSE_RAW}" "${COMPOSE_FILES_STR}" "${nonce}" "${control_token}"
+    write_owner_record "${final_owner_file}" "${project}" "${E2E_COMPOSE_RAW}" "${COMPOSE_FILES_STR}" "${nonce}" "${control_token}" "${COMPOSE_FILE_BASE}" "${COMPOSE_FILE_E2E}"
     owner_written=1
 
     # Record handoff (state=ready)
@@ -524,47 +568,69 @@ cmd_down() {
         exit 0
     fi
 
-    local rec_nonce rec_project rec_compose rec_files
+    local rec_nonce rec_project rec_compose rec_files rec_file_base rec_file_e2e
     rec_nonce="$(read_record_kv "${owner_file}" E2E_STACK_NONCE || true)"
     rec_project="$(read_record_kv "${owner_file}" COMPOSE_PROJECT_NAME || true)"
     rec_compose="$(read_record_kv "${owner_file}" E2E_COMPOSE || true)"
     rec_files="$(read_record_kv "${owner_file}" E2E_COMPOSE_FILES || true)"
-    if [[ -z "${rec_nonce}" || -z "${rec_project}" || -z "${rec_compose}" || -z "${rec_files}" ]]; then
+    rec_file_base="$(read_record_kv "${owner_file}" E2E_COMPOSE_FILE_BASE || true)"
+    rec_file_e2e="$(read_record_kv "${owner_file}" E2E_COMPOSE_FILE_E2E || true)"
+    if [[ -z "${rec_nonce}" || -z "${rec_project}" || -z "${rec_compose}" ]] || { [[ -z "${rec_file_base}" || -z "${rec_file_e2e}" ]] && [[ -z "${rec_files}" ]]; }; then
         echo "e2e_stack: malformed owner record; nothing to tear down" >&2
         exit 0
     fi
 
     local matches=0
+    local teardown_active=0
     lock_mutex
     if [[ -f "${LOCK_DIR}/owner" ]]; then
-        local lock_nonce lock_project lock_worktree lock_compose lock_files
+        local lock_nonce lock_project lock_state lock_pid lock_worktree lock_compose lock_files lock_file_base lock_file_e2e
         lock_nonce="$(read_owner_field "${LOCK_DIR}/owner" nonce || true)"
         lock_project="$(read_owner_field "${LOCK_DIR}/owner" project || true)"
+        lock_state="$(read_owner_field "${LOCK_DIR}/owner" state || true)"
+        lock_pid="$(read_owner_field "${LOCK_DIR}/owner" pid || true)"
         if [[ "${lock_nonce}" == "${rec_nonce}" && "${lock_project}" == "${rec_project}" ]]; then
-            lock_worktree="$(read_owner_field "${LOCK_DIR}/owner" worktree || echo "${WORKTREE}")"
-            lock_compose="$(read_owner_field "${LOCK_DIR}/owner" compose || echo "${rec_compose}")"
-            lock_files="$(read_owner_field "${LOCK_DIR}/owner" compose_files || echo "${rec_files}")"
-            write_lock_owner "stopping" "$$" "${rec_project}" "${lock_worktree}" "${rec_nonce}" "${lock_compose}" "${lock_files}"
-            matches=1
+            if [[ "${lock_state}" == "stopping" && -n "${lock_pid}" && "${lock_pid}" =~ ^[0-9]+$ ]] && kill -0 "${lock_pid}" 2>/dev/null; then
+                teardown_active=1
+            elif [[ "${lock_state}" == "ready" || "${lock_state}" == "stopping" ]]; then
+                lock_worktree="$(read_owner_field "${LOCK_DIR}/owner" worktree || echo "${WORKTREE}")"
+                lock_compose="$(read_owner_field "${LOCK_DIR}/owner" compose || echo "${rec_compose}")"
+                lock_files="$(read_owner_field "${LOCK_DIR}/owner" compose_files || echo "${rec_files}")"
+                lock_file_base="$(read_owner_field "${LOCK_DIR}/owner" compose_file_base || echo "${rec_file_base}")"
+                lock_file_e2e="$(read_owner_field "${LOCK_DIR}/owner" compose_file_e2e || echo "${rec_file_e2e}")"
+                write_lock_owner "stopping" "$$" "${rec_project}" "${lock_worktree}" "${rec_nonce}" "${lock_compose}" "${lock_files}" "${lock_file_base}" "${lock_file_e2e}"
+                matches=1
+            fi
         fi
     fi
     unlock_mutex
+
+    if [[ "${teardown_active}" -eq 1 ]]; then
+        echo "e2e_stack: teardown already in progress for ${owner_file}; skipping" >&2
+        exit 0
+    fi
 
     if [[ "${matches}" -eq 0 ]]; then
         echo "e2e_stack: lock is not owned by ${owner_file}; nothing to tear down" >&2
         exit 0
     fi
 
-    local -a file_args=()
-    read -r -a file_args <<< "${rec_files}"
-    run_compose "${rec_compose}" -p "${rec_project}" "${file_args[@]}" down -v >&2
+    if [[ -n "${rec_file_base}" && -n "${rec_file_e2e}" ]]; then
+        run_compose "${rec_compose}" -p "${rec_project}" -f "${rec_file_base}" -f "${rec_file_e2e}" down -v >&2
+    else
+        local -a file_args=()
+        read -r -a file_args <<< "${rec_files}"
+        run_compose "${rec_compose}" -p "${rec_project}" "${file_args[@]}" down -v >&2
+    fi
 
     lock_mutex
     if [[ -f "${LOCK_DIR}/owner" ]]; then
-        local lock_nonce2 lock_project2
+        local lock_nonce2 lock_project2 lock_state2 lock_pid2
         lock_nonce2="$(read_owner_field "${LOCK_DIR}/owner" nonce || true)"
         lock_project2="$(read_owner_field "${LOCK_DIR}/owner" project || true)"
-        if [[ "${lock_nonce2}" == "${rec_nonce}" && "${lock_project2}" == "${rec_project}" ]]; then
+        lock_state2="$(read_owner_field "${LOCK_DIR}/owner" state || true)"
+        lock_pid2="$(read_owner_field "${LOCK_DIR}/owner" pid || true)"
+        if [[ "${lock_nonce2}" == "${rec_nonce}" && "${lock_project2}" == "${rec_project}" && "${lock_state2}" == "stopping" && "${lock_pid2}" == "$$" ]]; then
             remove_lock_dir
         fi
     fi
@@ -595,7 +661,7 @@ cmd_recover() {
     fi
 
     local can_recover=0
-    local lock_project="" lock_compose="" lock_files=""
+    local lock_project="" lock_compose="" lock_files="" lock_file_base="" lock_file_e2e=""
     lock_mutex
     if [[ -f "${LOCK_DIR}/owner" ]]; then
         local lock_nonce lock_state lock_pid lock_worktree
@@ -608,7 +674,9 @@ cmd_recover() {
                 lock_worktree="$(read_owner_field "${LOCK_DIR}/owner" worktree || echo "${WORKTREE}")"
                 lock_compose="$(read_owner_field "${LOCK_DIR}/owner" compose || true)"
                 lock_files="$(read_owner_field "${LOCK_DIR}/owner" compose_files || true)"
-                write_lock_owner "stopping" "$$" "${lock_project}" "${lock_worktree}" "${target_nonce}" "${lock_compose}" "${lock_files}"
+                lock_file_base="$(read_owner_field "${LOCK_DIR}/owner" compose_file_base || true)"
+                lock_file_e2e="$(read_owner_field "${LOCK_DIR}/owner" compose_file_e2e || true)"
+                write_lock_owner "stopping" "$$" "${lock_project}" "${lock_worktree}" "${target_nonce}" "${lock_compose}" "${lock_files}" "${lock_file_base}" "${lock_file_e2e}"
                 can_recover=1
             fi
         fi
@@ -620,16 +688,21 @@ cmd_recover() {
         exit 0
     fi
 
-    local -a file_args=()
-    read -r -a file_args <<< "${lock_files}"
-    run_compose "${lock_compose}" -p "${lock_project}" "${file_args[@]}" down -v >&2
+    if [[ -n "${lock_file_base}" && -n "${lock_file_e2e}" ]]; then
+        run_compose "${lock_compose}" -p "${lock_project}" -f "${lock_file_base}" -f "${lock_file_e2e}" down -v >&2
+    else
+        local -a file_args=()
+        read -r -a file_args <<< "${lock_files}"
+        run_compose "${lock_compose}" -p "${lock_project}" "${file_args[@]}" down -v >&2
+    fi
 
     lock_mutex
     if [[ -f "${LOCK_DIR}/owner" ]]; then
-        local cur_nonce cur_state
+        local cur_nonce cur_state cur_pid
         cur_nonce="$(read_owner_field "${LOCK_DIR}/owner" nonce || true)"
         cur_state="$(read_owner_field "${LOCK_DIR}/owner" state || true)"
-        if [[ "${cur_nonce}" == "${target_nonce}" && ( "${cur_state}" == "starting" || "${cur_state}" == "stopping" ) ]]; then
+        cur_pid="$(read_owner_field "${LOCK_DIR}/owner" pid || true)"
+        if [[ "${cur_nonce}" == "${target_nonce}" && "${cur_state}" == "stopping" && "${cur_pid}" == "$$" ]]; then
             remove_lock_dir
         fi
     fi
