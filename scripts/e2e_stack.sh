@@ -252,6 +252,50 @@ remove_lock_dir() {
     rmdir "${LOCK_DIR}" 2>/dev/null || true
 }
 
+# Script-scoped rollback state: Bash 5 unwinds cmd_up locals before running the EXIT trap on set -e.
+UP_NONCE=""
+UP_PROJECT=""
+UP_OWNER_FILE=""
+UP_OWNER_WRITTEN=0
+UP_HANDED_OFF=0
+UP_ROLLBACK_DONE=0
+UP_CHILD_PID=""
+
+up_rollback() {
+    local exit_code=$?
+    if [[ "${UP_HANDED_OFF}" -eq 1 || "${UP_ROLLBACK_DONE}" -eq 1 ]]; then
+        return 0
+    fi
+    UP_ROLLBACK_DONE=1
+    trap - EXIT INT TERM
+    if [[ -n "${UP_CHILD_PID}" ]]; then
+        kill "${UP_CHILD_PID}" 2>/dev/null || true
+        wait "${UP_CHILD_PID}" 2>/dev/null || true
+    fi
+    local down_rc=0
+    run_compose "${E2E_COMPOSE_RAW}" -p "${UP_PROJECT}" -f "${COMPOSE_FILE_BASE}" -f "${COMPOSE_FILE_E2E}" down -v >&2 || down_rc=$?
+    if [[ "${UP_OWNER_WRITTEN}" -eq 1 ]]; then
+        rm -f "${UP_OWNER_FILE}" 2>/dev/null || true
+    fi
+    if [[ "${down_rc}" -eq 0 ]]; then
+        lock_mutex
+        local cur_nonce=""
+        cur_nonce="$(read_owner_field "${LOCK_DIR}/owner" nonce || true)"
+        if [[ "${cur_nonce}" == "${UP_NONCE}" ]] && ! project_has_containers "${UP_PROJECT}"; then
+            remove_lock_dir
+        fi
+        unlock_mutex
+    fi
+    if [[ "${exit_code}" -eq 0 ]]; then
+        exit_code=1
+    fi
+    exit "${exit_code}"
+}
+
+up_on_signal() {
+    up_rollback
+}
+
 cmd_up() {
     local owner_file=""
     local wait_seconds=1800
@@ -370,49 +414,16 @@ cmd_up() {
         fi
     done
 
-    local final_owner_file="${owner_file:-${WORKTREE}/test-results/e2e-stack/${nonce}.env}"
-    local owner_written=0
-    local handed_off=0
-    local rollback_done=0
-    local child_pid=""
+    UP_NONCE="${nonce}"
+    UP_PROJECT="${project}"
+    UP_OWNER_FILE="${owner_file:-${WORKTREE}/test-results/e2e-stack/${nonce}.env}"
+    UP_OWNER_WRITTEN=0
+    UP_HANDED_OFF=0
+    UP_ROLLBACK_DONE=0
+    UP_CHILD_PID=""
 
-    rollback() {
-        local exit_code=$?
-        if [[ "${handed_off}" -eq 1 || "${rollback_done}" -eq 1 ]]; then
-            return 0
-        fi
-        rollback_done=1
-        trap - EXIT INT TERM
-        if [[ -n "${child_pid}" ]]; then
-            kill "${child_pid}" 2>/dev/null || true
-            wait "${child_pid}" 2>/dev/null || true
-        fi
-        local down_rc=0
-        run_compose "${E2E_COMPOSE_RAW}" -p "${project}" -f "${COMPOSE_FILE_BASE}" -f "${COMPOSE_FILE_E2E}" down -v >&2 || down_rc=$?
-        if [[ "${owner_written}" -eq 1 ]]; then
-            rm -f "${final_owner_file}" 2>/dev/null || true
-        fi
-        if [[ "${down_rc}" -eq 0 ]]; then
-            lock_mutex
-            local cur_nonce=""
-            cur_nonce="$(read_owner_field "${LOCK_DIR}/owner" nonce || true)"
-            if [[ "${cur_nonce}" == "${nonce}" ]] && ! project_has_containers "${project}"; then
-                remove_lock_dir
-            fi
-            unlock_mutex
-        fi
-        if [[ "${exit_code}" -eq 0 ]]; then
-            exit_code=1
-        fi
-        exit "${exit_code}"
-    }
-
-    on_signal() {
-        rollback
-    }
-
-    trap rollback EXIT
-    trap on_signal INT TERM
+    trap up_rollback EXIT
+    trap up_on_signal INT TERM
 
     local control_token
     control_token="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
@@ -444,9 +455,9 @@ cmd_up() {
         local curl_rc=0
         python3 "${SCRIPT_DIR}/e2e_deadline.py" -k 2 "${deadline_s}" \
             curl --connect-timeout 2 --max-time "${remaining_s}" -fsS "http://127.0.0.1:${API_PORT}/ready" >/dev/null 2>&1 &
-        child_pid=$!
-        wait "${child_pid}" || curl_rc=$?
-        child_pid=""
+        UP_CHILD_PID=$!
+        wait "${UP_CHILD_PID}" || curl_rc=$?
+        UP_CHILD_PID=""
         if [[ "${curl_rc}" -eq 0 ]]; then
             is_ready=1
             break
@@ -458,9 +469,9 @@ cmd_up() {
             exit 1
         fi
         sleep 0.5 &
-        child_pid=$!
-        wait "${child_pid}" || true
-        child_pid=""
+        UP_CHILD_PID=$!
+        wait "${UP_CHILD_PID}" || true
+        UP_CHILD_PID=""
     done
 
     local gate_deadline=$((GATE_TIMEOUT + 2))
@@ -519,8 +530,8 @@ if missing_ext or missing_int or bad_ext or bad_int or extra_reachable_ext:
     sys.exit(1)
 ' <<<"${egress_body}"
 
-    write_owner_record "${final_owner_file}" "${project}" "${E2E_COMPOSE_RAW}" "${COMPOSE_FILES_STR}" "${nonce}" "${control_token}" "${COMPOSE_FILE_BASE}" "${COMPOSE_FILE_E2E}"
-    owner_written=1
+    write_owner_record "${UP_OWNER_FILE}" "${project}" "${E2E_COMPOSE_RAW}" "${COMPOSE_FILES_STR}" "${nonce}" "${control_token}" "${COMPOSE_FILE_BASE}" "${COMPOSE_FILE_E2E}"
+    UP_OWNER_WRITTEN=1
 
     # Record handoff (state=ready)
     lock_mutex
@@ -534,9 +545,9 @@ if missing_ext or missing_int or bad_ext or bad_int or extra_reachable_ext:
     write_lock_owner "ready" "$$" "${project}" "${WORKTREE}" "${nonce}" "${E2E_COMPOSE_RAW}" "${COMPOSE_FILES_STR}"
     unlock_mutex
 
-    handed_off=1
+    UP_HANDED_OFF=1
     trap - EXIT INT TERM
-    printf '%s\n' "${final_owner_file}"
+    printf '%s\n' "${UP_OWNER_FILE}"
 }
 
 cmd_down() {

@@ -1033,6 +1033,11 @@ def test_a_failed_rollback_leaves_a_recoverable_lock(h: _Harness) -> None:
 
     res = h.run("up", compose=str(stub))
     assert res.returncode != 0
+    rollback_downs = [
+        c for c in h.compose_calls() if "down" in c["argv"] and "-v" in c["argv"]
+    ]
+    assert len(rollback_downs) == 1, (rollback_downs, res.stderr)
+    assert rollback_downs[0]["binary"] == "compose-rb"
     assert h.lock_dir.exists()
     owner = h.read_owner()
     assert owner["state"] == "starting"
