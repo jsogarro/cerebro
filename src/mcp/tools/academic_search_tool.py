@@ -4,8 +4,10 @@ Academic Search Tool for MCP.
 Provides search capabilities across multiple academic databases.
 """
 
+import asyncio
 import re
 from collections.abc import Mapping, Sequence
+from itertools import zip_longest
 from typing import Any, Final
 from xml.etree import ElementTree as ET
 
@@ -39,6 +41,74 @@ def _compact(record: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in record.items() if v is not None}
 
 
+def _interleave_capped(
+    provider_results: Sequence[Sequence[dict[str, Any]]],
+    limit: int,
+) -> list[dict[str, Any]]:
+    """Round-robin provider hits so an aggregate cap does not starve later providers."""
+    if limit <= 0:
+        return []
+    kept: list[dict[str, Any]] = []
+    for slot in zip_longest(*provider_results):
+        for item in slot:
+            if item is None:
+                continue
+            kept.append(item)
+            if len(kept) >= limit:
+                return kept
+    return kept
+
+
+async def _cancel_tasks(
+    tasks: Sequence[asyncio.Task[list[dict[str, Any]]]]
+    | set[asyncio.Task[list[dict[str, Any]]]],
+) -> None:
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _raise_first_task_error(
+    done: set[asyncio.Task[list[dict[str, Any]]]],
+) -> None:
+    for task in done:
+        exc = task.exception()
+        if exc is not None:
+            raise exc
+
+
+async def _await_provider_tasks(
+    tasks: Sequence[tuple[str, asyncio.Task[list[dict[str, Any]]]]],
+    timeout_seconds: float | None,
+) -> tuple[list[tuple[str, list[dict[str, Any]]]], list[str]]:
+    pending = {task for _, task in tasks}
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_seconds if timeout_seconds is not None else None
+    try:
+        while pending:
+            wait_timeout = None if deadline is None else deadline - loop.time()
+            if wait_timeout is not None and wait_timeout <= 0:
+                break
+            done, pending = await asyncio.wait(
+                pending,
+                timeout=wait_timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                break
+            _raise_first_task_error(done)
+    except BaseException:
+        await _cancel_tasks([task for _, task in tasks])
+        raise
+
+    await _cancel_tasks(pending)
+    completed = [(db, task.result()) for db, task in tasks if task not in pending]
+    timed_out = [db for db, task in tasks if task in pending]
+    return completed, timed_out
+
+
 class AcademicSearchTool:
     """Search PubMed, arXiv, and Semantic Scholar."""
 
@@ -53,11 +123,40 @@ class AcademicSearchTool:
         self.arxiv_base = f"https://{ARXIV_HOST}/api/query"
         self.semantic_scholar_base = f"https://{SEMANTIC_SCHOLAR_HOST}/graph/v1"
 
+    async def _search_database(
+        self,
+        db: str,
+        query: str,
+        max_results: int,
+        filters: AcademicSearchFilters,
+        *,
+        allowed_hosts: Sequence[str] | None,
+    ) -> list[dict[str, Any]]:
+        if db == "pubmed":
+            return await self._search_pubmed(
+                query, max_results, filters, allowed_hosts=allowed_hosts
+            )
+        if db == "arxiv":
+            return await self._search_arxiv(
+                query, max_results, filters, allowed_hosts=allowed_hosts
+            )
+        if db == "semantic_scholar":
+            return await self._search_semantic_scholar(
+                query, max_results, filters, allowed_hosts=allowed_hosts
+            )
+        return []
+
     async def execute(self, **kwargs: Any) -> dict[str, Any]:
         query = kwargs.get("query", "")
         databases = kwargs.get("databases", ["arxiv"])
         max_results = kwargs.get("max_results", 10)
         allowed_hosts: Sequence[str] | None = kwargs.get("allowed_hosts")
+        raw_timeout = kwargs.get("timeout_seconds")
+        timeout_seconds = (
+            float(raw_timeout)
+            if raw_timeout is not None and not isinstance(raw_timeout, bool)
+            else None
+        )
 
         if not query:
             return {"success": False, "error": "Query is required"}
@@ -73,39 +172,52 @@ class AcademicSearchTool:
         except ValueError as error:
             return {"success": False, "error": f"Invalid filters: {error}"}
 
-        all_results = []
-        sources_used = []
-
-        for db in databases:
-            if db == "pubmed":
-                results = await self._search_pubmed(
-                    query, max_results, filters, allowed_hosts=allowed_hosts
-                )
-            elif db == "arxiv":
-                results = await self._search_arxiv(
-                    query, max_results, filters, allowed_hosts=allowed_hosts
-                )
-            elif db == "semantic_scholar":
-                results = await self._search_semantic_scholar(
-                    query, max_results, filters, allowed_hosts=allowed_hosts
-                )
-            else:
-                continue
-
-            all_results.extend(results)
-            sources_used.append(db)
+        tasks = [
+            (
+                db,
+                asyncio.create_task(
+                    self._search_database(
+                        db,
+                        query,
+                        max_results,
+                        filters,
+                        allowed_hosts=allowed_hosts,
+                    )
+                ),
+            )
+            for db in databases
+        ]
+        completed_by_db, timed_out_dbs = await _await_provider_tasks(
+            tasks, timeout_seconds
+        )
+        if not completed_by_db and timed_out_dbs:
+            return {
+                "success": False,
+                "error": (
+                    "Academic search timed out across all databases: "
+                    f"{', '.join(timed_out_dbs)}"
+                ),
+                "timed_out": timed_out_dbs,
+            }
 
         # Providers' own date handling is approximate (arXiv filters on
         # submission date, PubMed on several), so the bound is re-checked here.
-        kept: list[dict[str, Any]] = []
+        admitted_by_db: list[list[dict[str, Any]]] = []
+        sources_used: list[str] = []
         excluded = {"out_of_range": 0, "unknown_year": 0}
-        for r in all_results:
-            if filters.admits(r.get("year")):
-                kept.append(r)
-            else:
-                excluded[
-                    "unknown_year" if r.get("year") is None else "out_of_range"
-                ] += 1
+        for db, results in completed_by_db:
+            sources_used.append(db)
+            admitted: list[dict[str, Any]] = []
+            for r in results:
+                if filters.admits(r.get("year")):
+                    admitted.append(r)
+                else:
+                    excluded[
+                        "unknown_year" if r.get("year") is None else "out_of_range"
+                    ] += 1
+            admitted_by_db.append(admitted)
+
+        kept = _interleave_capped(admitted_by_db, max_results)
         payload: dict[str, Any] = {
             "success": True,
             "results": kept,
@@ -118,6 +230,8 @@ class AcademicSearchTool:
             payload["source"] = databases[0]
         else:
             payload["sources"] = sources_used
+        if timed_out_dbs:
+            payload["timed_out"] = timed_out_dbs
         return payload
 
     async def _search_pubmed(
