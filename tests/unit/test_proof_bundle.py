@@ -1784,3 +1784,36 @@ def test_every_real_spec_screenshot_is_taken_in_its_owner_test() -> None:
                 taken[f"{shot.group(1)}.png"] = match.group(1)
 
     assert taken == pb.SCREENSHOT_OWNER_BY_NAME
+
+
+def test_collect_registration_passwords_pass_the_server_rules() -> None:
+    from src.auth.password_service import PasswordService
+
+    rules = PasswordService.__new__(PasswordService)
+    for _ in range(5000):
+        password = pb._collect_password()
+        assert not rules._has_sequential_chars(password), password
+        assert not rules._has_repeating_chars(password), password
+
+
+def test_a_rejected_collect_registration_is_recorded(tmp_path: Path) -> None:
+    import asyncio
+
+    class Rejected:
+        status_code = 400
+
+        def json(self) -> dict[str, Any]:
+            return {"detail": "Password contains sequential characters"}
+
+    class Client:
+        async def post(self, *_: Any, **__: Any) -> Rejected:
+            return Rejected()
+
+    (tmp_path / "snapshots").mkdir()
+    (tmp_path / "needles").mkdir()
+
+    asyncio.run(pb._collect_register_and_costs(Client(), tmp_path, "pw"))
+
+    costs = json.loads((tmp_path / "snapshots" / "costs.json").read_text())
+    assert costs["http_status"] == 400
+    assert "register" in costs["error"]

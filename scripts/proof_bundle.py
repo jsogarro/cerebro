@@ -3327,6 +3327,12 @@ async def _collect_ready_and_egress(
         )
 
 
+def _collect_password() -> str:
+    # Random hex alone can hold three sequential or repeated characters, which
+    # registration rejects; an "x" between hex digits can form neither.
+    return "Proof!" + "x".join(uuid.uuid4().hex[:12])
+
+
 async def _collect_register_and_costs(
     client: Any, staging: Path, password: str
 ) -> tuple[dict[str, str], str]:
@@ -3365,7 +3371,15 @@ async def _collect_register_and_costs(
         )
         return auth_headers, org_id
 
-    if auth_headers:
+    if not auth_headers:
+        (staging / "snapshots" / "costs.json").write_text(
+            json.dumps(
+                {"http_status": reg.status_code, "error": "register returned no token"}
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    else:
         try:
             costs_resp = await client.get("/api/v1/costs", headers=auth_headers)
             ct = costs_resp.headers.get("content-type", "")
@@ -3692,7 +3706,7 @@ async def _run_collect(args: argparse.Namespace) -> None:
 
     control_headers = {"X-E2E-Control-Token": args.control_token}
     _append_needle(staging, args.control_token)
-    password = f"Proof!{uuid.uuid4().hex[:12]}"
+    password = _collect_password()
     _append_needle(staging, password)
 
     run_id = ""
