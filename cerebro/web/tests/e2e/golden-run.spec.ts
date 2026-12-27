@@ -5,9 +5,10 @@ import net from 'node:net';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
-import { expect, test } from '@playwright/test';
+import { expect, test, type Route } from '@playwright/test';
 import { assertFixtureProviderBackend } from './helpers/fixture-backend-guard';
-import { observeRuntime } from './helpers/runtime-observer';
+import { finishRuntime, observeRuntime } from './helpers/runtime-observer';
+import { recordSecret } from './real/helpers';
 
 const realBackendEnabled = process.env.PLAYWRIGHT_REAL_BACKEND === '1';
 const backendUrl =
@@ -71,11 +72,16 @@ test.describe('real-backend Golden Run', () => {
     'Set PLAYWRIGHT_REAL_BACKEND=1 only after the backend startup and OpenAPI handoff is ready.',
   );
 
-  test('backend is reachable', async ({ playwright }) => {
+  test('backend is reachable', async ({ playwright }, testInfo) => {
     const backend = await playwright.request.newContext({ baseURL: backendUrl });
     try {
       const response = await backend.get('/health', { timeout: 10_000 });
-      expect(response.status(), `health at ${backendUrl}/health`).toBe(200);
+      const status = response.status();
+      expect(status, `health at ${backendUrl}/health`).toBe(200);
+      await testInfo.attach('http-receipt', {
+        body: JSON.stringify({ method: 'GET', path: '/health', status }),
+        contentType: 'application/json',
+      });
     } finally {
       await backend.dispose();
     }
@@ -84,12 +90,13 @@ test.describe('real-backend Golden Run', () => {
   test('starts and inspects the fixture-backed Golden Run without intercepted workbench APIs', async ({
     page,
     playwright,
-  }) => {
+  }, testInfo) => {
     test.setTimeout(180_000);
     const runtime = observeRuntime(page);
     const suffix = crypto.randomBytes(4).toString('hex');
     const email = `golden_${suffix}@example.com`;
     const username = `golden_${suffix}`;
+    recordSecret(FIXTURE_PASSWORD);
 
     const backend = await playwright.request.newContext({ baseURL: backendUrl });
     try {
@@ -111,6 +118,15 @@ test.describe('real-backend Golden Run', () => {
         registerResponse.status(),
         `register test account at ${backendUrl}/api/v1/auth/register`,
       ).toBe(201);
+      const registerBody = (await registerResponse.json()) as {
+        tokens?: { access_token?: string; refresh_token?: string };
+      };
+      if (registerBody.tokens?.access_token) {
+        recordSecret(registerBody.tokens.access_token);
+      }
+      if (registerBody.tokens?.refresh_token) {
+        recordSecret(registerBody.tokens.refresh_token);
+      }
 
       // 2. Sign in through the real /login UI (verifying the route guard).
       await page.goto('/app/workflows');
@@ -124,7 +140,11 @@ test.describe('real-backend Golden Run', () => {
         window.localStorage.getItem('cerebro.access_token'),
       );
       expect(accessToken, 'signed-in access token stored in localStorage').toBeTruthy();
-      const authHeaders = { Authorization: `Bearer ${accessToken!}` };
+      if (!accessToken) {
+        throw new Error('signed-in access token missing from localStorage');
+      }
+      recordSecret(accessToken);
+      const authHeaders = { Authorization: `Bearer ${accessToken}` };
 
       // 3. Verify authenticated OpenAPI handoff exposes every required route & schema family.
       const openApiResponse = await backend.get('/openapi.json', {
@@ -295,14 +315,7 @@ test.describe('real-backend Golden Run', () => {
       await backend.dispose();
     }
 
-    runtime.stop();
-    expect(runtime.evidence, 'real-backend browser console and network evidence').toEqual({
-      consoleErrors: [],
-      pageErrors: [],
-      requestFailures: [],
-      unexpectedHttpFailures: [],
-      expectedHttpFailures: [],
-    });
+    await finishRuntime(runtime, testInfo);
   });
 });
 
@@ -356,6 +369,26 @@ test.describe('real-backend Golden Run: form to priced provider', () => {
     child.stderr?.on('data', (chunk: Buffer) => serverLogs.push(chunk.toString()));
 
     const api = await playwright.request.newContext({ baseURL: stackUrl });
+    let closing = false;
+    const inFlightRoutes = new Set<Promise<void>>();
+    const forwardRoute = async (route: Route) => {
+      if (closing) {
+        await Promise.allSettled([route.abort()]);
+        return;
+      }
+      const task = (async () => {
+        const reqUrl = new URL(route.request().url());
+        const targetUrl = `${stackUrl}${reqUrl.pathname}${reqUrl.search}`;
+        const response = await route.fetch({ url: targetUrl });
+        await route.fulfill({ response });
+      })();
+      inFlightRoutes.add(task);
+      try {
+        await task;
+      } finally {
+        inFlightRoutes.delete(task);
+      }
+    };
     try {
       await expect
         .poll(
@@ -377,12 +410,7 @@ test.describe('real-backend Golden Run: form to priced provider', () => {
         .toBe(200);
 
       // Forward every /api/v1 request verbatim to the real FastAPI stack (no mocked responses).
-      await page.route('**/api/v1/**', async (route) => {
-        const reqUrl = new URL(route.request().url());
-        const targetUrl = `${stackUrl}${reqUrl.pathname}${reqUrl.search}`;
-        const response = await route.fetch({ url: targetUrl });
-        await route.fulfill({ response });
-      });
+      await page.route('**/api/v1/**', forwardRoute);
 
       await page.goto('/app/workflows');
       const costInput = page.getByLabel('Cost limit');
@@ -437,6 +465,11 @@ test.describe('real-backend Golden Run: form to priced provider', () => {
         )
         .toBe('succeeded');
     } finally {
+      // Drain in-flight forwarded routes and unmount page polls before stopping the local server.
+      closing = true;
+      await Promise.allSettled([page.unrouteAll({ behavior: 'wait' })]);
+      await Promise.allSettled(inFlightRoutes);
+      await Promise.allSettled([page.goto('about:blank', { waitUntil: 'commit' })]);
       await api.dispose();
       if (child.exitCode === null) {
         child.kill('SIGTERM');
