@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Final
 
@@ -126,6 +127,14 @@ class FixtureDeepSeekProvider(BaseProvider):
 
     def _get_model_cost_legacy(self, model_name: str) -> float:
         return 0.0
+
+    def estimate_cost(
+        self, prompt_tokens: int, completion_tokens: int, model_name: str | None
+    ) -> Decimal:
+        # Offline fixture provider uses explicit fixture rates rather than published pricing.
+        total_tokens = prompt_tokens + completion_tokens
+        cost_per_1k = self._get_model_cost(model_name or "")
+        return Decimal(str((total_tokens / 1000) * cost_per_1k))
 
     async def generate(
         self, request: ModelRequest, model_name: str | None = None

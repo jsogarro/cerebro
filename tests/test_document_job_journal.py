@@ -56,7 +56,6 @@ from src.repositories.uploaded_document_repository import UploadedDocumentReposi
 from src.services import critique_service, revision_service
 from src.services.critique_service import (
     CRITIQUE_MODEL_ID,
-    DOCUMENT_MODEL_PRICING,
     PROVIDER,
     adapt_review_reply,
     make_document_job_governor,
@@ -65,7 +64,12 @@ from src.services.critique_service import (
 from src.services.document_fence import is_fence_intact
 from src.services.document_jobs import STALE_GRACE_S, run_job
 from src.services.gemini_limiter import RateLimiter
-from src.services.model_invocation import CallStatus, UsageCertainty, normalize_response
+from src.services.model_invocation import (
+    MODEL_PRICING,
+    CallStatus,
+    UsageCertainty,
+    normalize_response,
+)
 from tests.test_critique_panel import issue
 from tests.test_critique_panel import reply as critique_reply
 
@@ -1094,8 +1098,8 @@ async def test_changing_critique_model_id_alone_does_not_inherit_flash_pricing(
     spec.loader.exec_module(probe_module)
 
     assert probe_module.CRITIQUE_MODEL_ID == "gemini-2.5-pro"
-    assert "gemini-2.5-pro" not in probe_module.DOCUMENT_MODEL_PRICING
-    assert "gemini-2.5-flash" in probe_module.DOCUMENT_MODEL_PRICING
+    assert "gemini-2.5-pro" not in probe_module.MODEL_PRICING
+    assert "gemini-2.5-flash" in probe_module.MODEL_PRICING
 
     doc_id = await _seed_document(factory)
     critique_id = await _seed_critique(factory, doc_id, status="running")
@@ -1259,7 +1263,7 @@ async def test_exact_utf8_reservation_and_settlement(
 ) -> None:
     doc_id = await _seed_document(factory)
     critique_id = await _seed_critique(factory, doc_id, status="running")
-    pricing = DOCUMENT_MODEL_PRICING[CRITIQUE_MODEL_ID]
+    pricing = MODEL_PRICING[CRITIQUE_MODEL_ID]
     prompt = "€" * 100  # 100 three-byte UTF-8 characters = 300 bytes
     assert len(prompt.encode("utf-8")) == 300
 
@@ -1317,7 +1321,7 @@ async def test_finish_reasons_complete_empty_and_truncated(
 ) -> None:
     doc_id = await _seed_document(factory)
     critique_id = await _seed_critique(factory, doc_id, status="running")
-    pricing = DOCUMENT_MODEL_PRICING[CRITIQUE_MODEL_ID]
+    pricing = MODEL_PRICING[CRITIQUE_MODEL_ID]
 
     for raw_reason, expected_status, expected_finish in (
         ("STOP", CallStatus.COMPLETE, "STOP"),
@@ -1862,7 +1866,7 @@ async def test_cost_read_model_includes_document_job_cost(
     factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     doc_id = await _seed_document(factory)
-    pricing = DOCUMENT_MODEL_PRICING[CRITIQUE_MODEL_ID]
+    pricing = MODEL_PRICING[CRITIQUE_MODEL_ID]
     critique_chat = _chat()
     limiter = _serial_limiter()
 
@@ -2015,7 +2019,7 @@ async def test_critique_and_revision_admit_short_prompt_with_twelve_cent_daily_b
         revision_id = r2.json()["id"]
         await _drain()
 
-    pricing = DOCUMENT_MODEL_PRICING[CRITIQUE_MODEL_ID]
+    pricing = MODEL_PRICING[CRITIQUE_MODEL_ID]
     critique_rows = await _reservations(factory, owner_id=f"critique:{critique_id}")
     assert len(critique_prompts) == 5
     assert len(critique_rows) == 5
@@ -2044,7 +2048,7 @@ async def test_governor_clamps_output_reservation_to_effective_cap_and_rejects_n
 ) -> None:
     doc_id = await _seed_document(factory)
     critique_id = await _seed_critique(factory, doc_id, status="running")
-    pricing = DOCUMENT_MODEL_PRICING[CRITIQUE_MODEL_ID]
+    pricing = MODEL_PRICING[CRITIQUE_MODEL_ID]
     journal = _journal(factory, job_kind="critique", job_id=critique_id)
 
     for bad in (0, -1, True):

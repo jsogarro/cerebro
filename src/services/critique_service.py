@@ -60,9 +60,11 @@ from src.services.document_fence import FencedReviewModel
 from src.services.document_jobs import JobLimits, Outcome, SessionFactory
 from src.services.gemini_limiter import RateLimiter
 from src.services.model_invocation import (
+    MODEL_PRICING,
     CallJournal,
     CallPrice,
     ModelInvocationContext,
+    ModelPricing,
     invoke_model,
     price_digest,
 )
@@ -75,29 +77,6 @@ CRITIQUE_TEMPERATURE = 0.2
 # Matches GeminiConfig.max_output_tokens: covers gemini-2.5-flash dynamic thinking
 # (up to 24,576 tokens) plus structured JSON output within the model's 65,536 limit.
 CRITIQUE_MAX_OUTPUT_TOKENS = 32_768
-
-
-@dataclass(frozen=True)
-class ModelPricing:
-    """Published per-token rates (USD) and maximum output token allowance."""
-
-    input_usd_per_token: Decimal
-    output_usd_per_token: Decimal
-    max_output_tokens: int
-
-
-# Standard paid-tier Gemini API rates and output limit for gemini-2.5-flash.
-# Input: $0.30 / 1M tokens; Output (including thinking): $2.50 / 1M tokens;
-# Max output tokens: 65,536.
-# Source: https://ai.google.dev/gemini-api/docs/pricing and
-# https://ai.google.dev/gemini-api/docs/models (checked 2026-12-24).
-DOCUMENT_MODEL_PRICING: dict[str, ModelPricing] = {
-    "gemini-2.5-flash": ModelPricing(
-        input_usd_per_token=Decimal("0.30") / Decimal(1_000_000),
-        output_usd_per_token=Decimal("2.50") / Decimal(1_000_000),
-        max_output_tokens=65_536,
-    ),
-}
 
 CRITIQUE_PER_WORKER_CONCURRENCY = 1
 CRITIQUE_PER_USER_DAILY = 5
@@ -308,7 +287,7 @@ def document_job_ceilings(
     job_kind: DocumentJobKind, reserved_units_count: int, model_id: str
 ) -> tuple[int, Decimal]:
     """Derive a document job's token and USD ceilings from ``reserved_units`` and call bound."""
-    pricing = DOCUMENT_MODEL_PRICING.get(model_id)
+    pricing = MODEL_PRICING.get(model_id)
     if pricing is None:
         return 0, Decimal(0)
     max_tokens = (
@@ -377,7 +356,7 @@ def make_document_job_governor(
         if fence_check is not None and not await fence_check():
             raise asyncio.CancelledError("document deletion fence invalidated")
         ctx = ModelInvocationContext(journal=governed_journal)
-        pricing = DOCUMENT_MODEL_PRICING.get(model_id)
+        pricing = MODEL_PRICING.get(model_id)
         if pricing is None:
 
             async def _unpriced(_remaining: float | None) -> AdaptedReviewResponse:

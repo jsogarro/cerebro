@@ -22,7 +22,8 @@ models:
     enabled: true
 
   gemini-pro-vision:
-    enabled: true
+    # Retired upstream by Google (Gemini 1.0 Pro Vision removed from Gemini API pricing).
+    enabled: false
 
   llama3.3:70b:
     enabled: true
@@ -112,8 +113,8 @@ selection_rules:
       quality_threshold: 0.80
 
     multimodal:
-      preferred_models: ["gemini-pro-vision"]
-      required_capabilities: ["multimodal", "vision"]
+      preferred_models: ["gemini-2.5-flash"]
+      required_capabilities: ["multimodal"]
       quality_threshold: 0.85
 
 # Production monitoring and alerting

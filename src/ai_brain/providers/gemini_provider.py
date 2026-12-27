@@ -21,6 +21,7 @@ from .base_provider import (
     ProviderHealthStatus,
     ProviderHttpError,
     log_sanitized_provider_error,
+    resolve_reported_usage,
 )
 
 if TYPE_CHECKING:
@@ -79,24 +80,40 @@ class GeminiProvider(BaseProvider):
                 "context_window": 1000000,
                 "cost_per_1k_tokens": 0.001,
                 "max_output_tokens": 65536,
+                "capabilities": [
+                    "text_generation",
+                    "chat",
+                    "reasoning",
+                    "analysis",
+                    "multimodal",
+                ],
                 "strengths": ["general_purpose", "reliable", "balanced", "multimodal"],
             },
             "gemini-pro": {
                 "context_window": 100000,
                 "cost_per_1k_tokens": 0.001,
                 "max_output_tokens": 8000,
+                "capabilities": ["text_generation", "chat", "reasoning", "analysis"],
                 "strengths": ["general_purpose", "reliable", "balanced"],
             },
             "gemini-pro-vision": {
                 "context_window": 100000,
                 "cost_per_1k_tokens": 0.0015,
                 "max_output_tokens": 8000,
+                "capabilities": ["text_generation", "multimodal", "vision"],
                 "strengths": ["multimodal", "vision", "image_analysis"],
             },
             "gemini-ultra": {
                 "context_window": 100000,
                 "cost_per_1k_tokens": 0.003,
                 "max_output_tokens": 8000,
+                "capabilities": [
+                    "text_generation",
+                    "chat",
+                    "reasoning",
+                    "analysis",
+                    "multimodal",
+                ],
                 "strengths": ["high_quality", "complex_reasoning", "premium"],
             },
         }
@@ -228,15 +245,19 @@ class GeminiProvider(BaseProvider):
             end_time = datetime.now()
             latency_ms = int((end_time - start_time).total_seconds() * 1000)
 
-            usage_estimated = generated.total_tokens is None
-            if usage_estimated:
+            reported_usage = resolve_reported_usage(
+                generated.prompt_tokens,
+                generated.completion_tokens,
+                generated.total_tokens,
+                content=service_text,
+            )
+            usage_estimated = reported_usage is None
+            if reported_usage is None:
                 prompt_tokens = int(len(prompt.split()) * 1.3)
                 completion_tokens = int(len(service_text.split()) * 1.3)
                 total_tokens = prompt_tokens + completion_tokens
             else:
-                prompt_tokens = generated.prompt_tokens or 0
-                completion_tokens = generated.completion_tokens or 0
-                total_tokens = generated.total_tokens or 0
+                prompt_tokens, completion_tokens, total_tokens = reported_usage
 
             cost = self._calculate_cost(prompt_tokens, completion_tokens, model_name)
             confidence = self._calculate_confidence_score(service_text, request)
@@ -450,6 +471,24 @@ class GeminiProvider(BaseProvider):
 
     def supports_multimodal(self, model_name: str) -> bool:
         """Check if a specific model supports multimodal inputs."""
+        if self._config_loaded and self.model_config_manager is not None:
+            spec = self._model_specs.get(model_name)
+            if spec is None or not spec.enabled:
+                return False
+            return any(
+                (cap.value if hasattr(cap, "value") else str(cap))
+                == ModelCapability.MULTIMODAL.value
+                for cap in spec.capabilities
+            )
+        legacy_spec = self.model_specs.get(model_name)
+        if legacy_spec is not None:
+            capabilities = legacy_spec.get("capabilities")
+            if isinstance(capabilities, (list, tuple, set)):
+                return any(
+                    (cap.value if hasattr(cap, "value") else str(cap))
+                    == ModelCapability.MULTIMODAL.value
+                    for cap in capabilities
+                )
         return "vision" in model_name or "ultra" in model_name
 
     def get_rate_limits(self) -> dict[str, int]:

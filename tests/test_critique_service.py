@@ -101,11 +101,12 @@ async def test_build_review_model_caps_max_output_tokens_on_provider_requests(
     from google.genai import types
 
     from src.agents.critique.model import GeminiReviewModel, ModelReply
+    from src.services.model_invocation import MODEL_PRICING
 
     monkeypatch.setattr(settings, "GEMINI_API_KEY", "not-a-real-key")
     built = service.build_review_model()
     assert isinstance(built, GeminiReviewModel)
-    pricing = service.DOCUMENT_MODEL_PRICING[service.CRITIQUE_MODEL_ID]
+    pricing = MODEL_PRICING[service.CRITIQUE_MODEL_ID]
     assert isinstance(built._chat.max_output_tokens, int)
     assert built._chat.max_output_tokens == 32_768
     assert 0 < built._chat.max_output_tokens <= pricing.max_output_tokens

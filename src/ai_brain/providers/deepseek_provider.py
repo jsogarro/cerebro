@@ -26,6 +26,7 @@ from .base_provider import (
     ProviderHttpError,
     ResponseFormat,
     log_sanitized_provider_error,
+    resolve_reported_usage,
 )
 
 logger = get_logger(__name__)
@@ -324,18 +325,57 @@ class DeepSeekProvider(BaseProvider):
         if not choices:
             raise RuntimeError("No response choices returned")
 
-        content = choices[0].get("message", {}).get("content", "")
-        finish_reason = choices[0].get("finish_reason", "completed")
+        message = choices[0].get("message") or {}
+        raw_content = message.get("content")
+        content = raw_content if isinstance(raw_content, str) else ""
+        has_usable_text = isinstance(raw_content, str) and bool(raw_content.strip())
+        finish_reason = choices[0].get("finish_reason") or "completed"
 
         # Extract usage information
-        usage = response_data.get("usage", {})
-        prompt_tokens = usage.get("prompt_tokens", 0)
-        completion_tokens = usage.get("completion_tokens", 0)
-        total_tokens = usage.get("total_tokens", prompt_tokens + completion_tokens)
+        raw_usage = response_data.get("usage")
+        usage = raw_usage if isinstance(raw_usage, dict) else {}
+        reported_usage = resolve_reported_usage(
+            usage.get("prompt_tokens"),
+            usage.get("completion_tokens"),
+            usage.get("total_tokens"),
+            content=content,
+        )
+        usage_estimated = reported_usage is None
+        if reported_usage is None:
+            prompt_tokens, completion_tokens, total_tokens = 0, 0, 0
+        else:
+            prompt_tokens, completion_tokens, total_tokens = reported_usage
 
         end_time = datetime.now()
         latency_ms = int((end_time - start_time).total_seconds() * 1000)
         cost = self._calculate_cost(prompt_tokens, completion_tokens, model_name)
+
+        metadata = {
+            "api_response_id": response_data.get("id"),
+            "model_version": response_data.get("model"),
+            "created": response_data.get("created"),
+        }
+
+        if not has_usable_text:
+            return ModelResponse(
+                request_id=request.request_id,
+                content=content,
+                model_name=model_name,
+                provider=self.provider_name,
+                completion_tokens=completion_tokens,
+                prompt_tokens=prompt_tokens,
+                total_tokens=total_tokens,
+                usage_estimated=usage_estimated,
+                latency_ms=latency_ms,
+                processing_time_ms=latency_ms,
+                confidence_score=0.0,
+                success=False,
+                error_message="DeepSeek error: empty_response",
+                error_type="empty_response",
+                cost_estimate=cost,
+                finish_reason=finish_reason,
+                metadata=metadata,
+            )
 
         # Calculate confidence score (heuristic based on response characteristics)
         confidence_score = self._calculate_confidence_score(
@@ -358,22 +398,19 @@ class DeepSeekProvider(BaseProvider):
             completion_tokens=completion_tokens,
             prompt_tokens=prompt_tokens,
             total_tokens=total_tokens,
+            usage_estimated=usage_estimated,
             latency_ms=latency_ms,
             processing_time_ms=latency_ms,  # Approximate for now
             confidence_score=confidence_score,
             success=True,
             cost_estimate=cost,
             finish_reason=finish_reason,
-            metadata={
-                "api_response_id": response_data.get("id"),
-                "model_version": response_data.get("model"),
-                "created": response_data.get("created"),
-            },
+            metadata=metadata,
         )
 
     def _calculate_confidence_score(
         self,
-        content: str,
+        content: str | None,
         finish_reason: str,
         request: ModelRequest,
         response_data: dict[str, Any],
@@ -381,6 +418,7 @@ class DeepSeekProvider(BaseProvider):
         """Calculate confidence score for the response."""
 
         base_confidence = 0.8  # Base confidence for DeepSeek
+        text = content or ""
 
         # Adjust based on finish reason
         if finish_reason == "stop":
@@ -389,7 +427,7 @@ class DeepSeekProvider(BaseProvider):
             base_confidence -= 0.1  # Truncated response
 
         # Adjust based on response length and request
-        if len(content) < 10:
+        if len(text) < 10:
             base_confidence -= 0.2  # Very short response might be incomplete
 
         # Adjust based on complexity requirements
@@ -398,7 +436,7 @@ class DeepSeekProvider(BaseProvider):
             base_confidence += 0.1
 
         if any(
-            keyword in content.lower()
+            keyword in text.lower()
             for keyword in ["equation", "formula", "calculate", "proof", "theorem"]
         ):
             base_confidence += 0.1

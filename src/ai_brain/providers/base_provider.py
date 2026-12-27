@@ -17,14 +17,16 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from datetime import datetime
+from decimal import Decimal
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, TypeGuard
 
 import httpx
 import yaml  # type: ignore[import-untyped]
 from structlog import get_logger
 
 from src.core.observability import LLMCallMetrics, record_llm_call
+from src.services.model_invocation import MODEL_PRICING
 
 if TYPE_CHECKING:
     from ..config.model_config_manager import ModelConfigManager
@@ -43,6 +45,33 @@ def _safe_error_token(value: object) -> str | None:
         if stripped and _SAFE_ERROR_TOKEN_RE.match(stripped):
             return stripped
     return None
+
+
+def _is_token_count(value: object) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def resolve_reported_usage(
+    prompt_tokens: object,
+    completion_tokens: object,
+    total_tokens: object,
+    *,
+    content: str | None,
+) -> tuple[int, int, int] | None:
+    """Return ``(prompt, completion, total)`` only for a complete, consistent breakdown."""
+    if not (_is_token_count(prompt_tokens) and _is_token_count(completion_tokens)):
+        return None
+    if total_tokens is None:
+        resolved_total = prompt_tokens + completion_tokens
+    elif _is_token_count(total_tokens):
+        resolved_total = total_tokens
+    else:
+        return None
+    if resolved_total <= 0 or prompt_tokens + completion_tokens != resolved_total:
+        return None
+    if content and completion_tokens == 0:
+        return None
+    return prompt_tokens, completion_tokens, resolved_total
 
 
 class ProviderHttpError(RuntimeError):
@@ -607,15 +636,34 @@ class BaseProvider(ABC):
         return response
 
     def estimate_cost(
-        self, prompt_tokens: int, completion_tokens: int, model_name: str
-    ) -> float:
-        """Public price of a call at this provider's per-model rate."""
-        return self._calculate_cost(prompt_tokens, completion_tokens, model_name)
+        self, prompt_tokens: int, completion_tokens: int, model_name: str | None
+    ) -> Decimal:
+        """Public reservation price of a call from published per-token rates."""
+        if (
+            isinstance(prompt_tokens, bool)
+            or isinstance(completion_tokens, bool)
+            or prompt_tokens < 0
+            or completion_tokens < 0
+        ):
+            raise ValueError("token counts must be non-negative integers")
+        pricing = MODEL_PRICING.get(model_name) if isinstance(model_name, str) else None
+        if pricing is None:
+            raise ValueError(f"no published pricing for model {model_name!r}")
+        return (
+            Decimal(prompt_tokens) * pricing.input_usd_per_token
+            + Decimal(completion_tokens) * pricing.output_usd_per_token
+        )
 
     def _calculate_cost(
         self, prompt_tokens: int, completion_tokens: int, model_name: str
     ) -> float:
         """Calculate cost for token usage."""
+        pricing = MODEL_PRICING.get(model_name)
+        if pricing is not None:
+            return float(
+                Decimal(prompt_tokens) * pricing.input_usd_per_token
+                + Decimal(completion_tokens) * pricing.output_usd_per_token
+            )
         total_tokens = prompt_tokens + completion_tokens
         cost_per_1k = self._get_model_cost(model_name)
         return (total_tokens / 1000) * cost_per_1k
@@ -665,4 +713,5 @@ __all__ = [
     "ModelResponse",
     "ProviderHealthStatus",
     "ResponseFormat",
+    "resolve_reported_usage",
 ]

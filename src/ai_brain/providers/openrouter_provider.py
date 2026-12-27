@@ -22,6 +22,7 @@ from .base_provider import (
     ProviderHealthStatus,
     ProviderHttpError,
     log_sanitized_provider_error,
+    resolve_reported_usage,
 )
 
 if TYPE_CHECKING:
@@ -281,6 +282,17 @@ class OpenRouterProvider(BaseProvider):
         )
         return default_model
 
+    def resolve_model_name(
+        self, request: ModelRequest, model_name: str | None = None
+    ) -> str:
+        """Resolve the concrete OpenRouter model slug for a request."""
+        if model_name:
+            return model_name
+        # ModelRequest.metadata is a dataclass field(default_factory=dict), so
+        # it is always a dict — but tolerate metadata=None defensively.
+        metadata = request.metadata or {}
+        return self._select_model_from_tier(metadata.get("tier"))
+
     async def generate(
         self, request: ModelRequest, model_name: str | None = None
     ) -> ModelResponse:
@@ -301,17 +313,7 @@ class OpenRouterProvider(BaseProvider):
                 request, ValueError("Invalid request"), "validation_error"
             )
 
-        # ModelRequest.metadata is a dataclass field(default_factory=dict), so
-        # it is always a dict — but tolerate metadata=None defensively.
-        metadata = request.metadata or {}
-
-        # Determine model to use
-        if model_name:
-            # Explicit model override
-            selected_model = model_name
-        else:
-            # Map from optimization tier if available
-            selected_model = self._select_model_from_tier(metadata.get("tier"))
+        selected_model = self.resolve_model_name(request, model_name)
 
         start_time = datetime.now()
 
@@ -440,22 +442,53 @@ class OpenRouterProvider(BaseProvider):
                 request, ValueError("No choices in response"), "empty_response"
             )
 
-        message = choices[0].get("message", {})
-        content = message.get("content", "")
+        message = choices[0].get("message") or {}
+        raw_content = message.get("content")
+        content = raw_content if isinstance(raw_content, str) else ""
+        has_usable_text = isinstance(raw_content, str) and bool(raw_content.strip())
 
         # Extract token usage
-        usage = response_data.get("usage", {})
-        prompt_tokens = usage.get("prompt_tokens", 0)
-        completion_tokens = usage.get("completion_tokens", 0)
-        total_tokens = usage.get("total_tokens", prompt_tokens + completion_tokens)
+        raw_usage = response_data.get("usage")
+        usage = raw_usage if isinstance(raw_usage, dict) else {}
+        reported_usage = resolve_reported_usage(
+            usage.get("prompt_tokens"),
+            usage.get("completion_tokens"),
+            usage.get("total_tokens"),
+            content=content,
+        )
+        usage_estimated = reported_usage is None
+        if reported_usage is None:
+            prompt_tokens, completion_tokens, total_tokens = 0, 0, 0
+        else:
+            prompt_tokens, completion_tokens, total_tokens = reported_usage
 
         cost = self._calculate_cost(prompt_tokens, completion_tokens, model_name)
 
+        # Extract finish reason
+        finish_reason = choices[0].get("finish_reason") or "completed"
+
+        if not has_usable_text:
+            return ModelResponse(
+                request_id=request.request_id,
+                content=content,
+                model_name=model_name,
+                provider=self.provider_name,
+                completion_tokens=completion_tokens,
+                prompt_tokens=prompt_tokens,
+                total_tokens=total_tokens,
+                usage_estimated=usage_estimated,
+                latency_ms=latency_ms,
+                processing_time_ms=latency_ms,
+                confidence_score=0.0,
+                success=False,
+                error_message="OpenRouter error: empty_response",
+                error_type="empty_response",
+                cost_estimate=cost,
+                finish_reason=finish_reason,
+            )
+
         # Estimate confidence based on response characteristics
         confidence = self._estimate_confidence(content, request)
-
-        # Extract finish reason
-        finish_reason = choices[0].get("finish_reason", "completed")
 
         return ModelResponse(
             request_id=request.request_id,
@@ -465,6 +498,7 @@ class OpenRouterProvider(BaseProvider):
             completion_tokens=completion_tokens,
             prompt_tokens=prompt_tokens,
             total_tokens=total_tokens,
+            usage_estimated=usage_estimated,
             latency_ms=latency_ms,
             processing_time_ms=latency_ms,
             confidence_score=confidence,
@@ -473,7 +507,7 @@ class OpenRouterProvider(BaseProvider):
             finish_reason=finish_reason,
         )
 
-    def _estimate_confidence(self, content: str, request: ModelRequest) -> float:
+    def _estimate_confidence(self, content: str | None, request: ModelRequest) -> float:
         """Estimate confidence score for the response.
 
         Simple heuristic based on response characteristics.
@@ -487,11 +521,12 @@ class OpenRouterProvider(BaseProvider):
             Confidence score between 0.0 and 1.0
         """
         base_confidence = 0.85
+        text = content or ""
 
         # Adjust based on response length
-        if len(content) < 10:
+        if len(text) < 10:
             base_confidence -= 0.2
-        elif len(content) > 100:
+        elif len(text) > 100:
             base_confidence += 0.05
 
         # Adjust based on complexity
@@ -516,10 +551,14 @@ class OpenRouterProvider(BaseProvider):
         """
         response = await self.generate(request, model_name)
 
-        if response.success:
+        if (
+            response.success
+            and isinstance(response.content, str)
+            and response.content.strip()
+        ):
             yield response.content
         else:
-            yield f"Error: {response.error_message}"
+            yield f"Error: {response.error_message or 'empty response'}"
 
     async def health_check(self) -> ProviderHealthStatus:
         """Perform OpenRouter-specific health check.

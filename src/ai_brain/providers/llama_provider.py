@@ -22,6 +22,7 @@ from .base_provider import (
     ProviderHealthStatus,
     ProviderHttpError,
     log_sanitized_provider_error,
+    resolve_reported_usage,
     sanitize_provider_error,
 )
 
@@ -401,21 +402,27 @@ class LlamaProvider(BaseProvider):
         processing_time_ms = int(eval_duration / 1_000_000) if eval_duration else 0
         queue_time_ms = int(load_duration / 1_000_000) if load_duration else 0
 
-        # Estimate token usage (Ollama doesn't always provide exact counts)
-        prompt_eval_count = response_data.get("prompt_eval_count", 0)
-        eval_count = response_data.get("eval_count", 0)
-
-        if not prompt_eval_count:
-            # Estimate based on prompt length
-            prompt_eval_count = len((request.prompt or "").split()) * 1.3
-
-        if not eval_count:
-            # Estimate based on response length
-            eval_count = len(content.split()) * 1.3
-
-        prompt_tokens = int(prompt_eval_count)
-        completion_tokens = int(eval_count)
-        total_tokens = prompt_tokens + completion_tokens
+        # Ollama doesn't always return exact token counts; mark estimates as such.
+        raw_prompt = response_data.get("prompt_eval_count")
+        raw_completion = response_data.get("eval_count")
+        raw_total = (
+            raw_prompt + raw_completion
+            if isinstance(raw_prompt, int)
+            and not isinstance(raw_prompt, bool)
+            and isinstance(raw_completion, int)
+            and not isinstance(raw_completion, bool)
+            else None
+        )
+        reported_usage = resolve_reported_usage(
+            raw_prompt, raw_completion, raw_total, content=content
+        )
+        usage_estimated = reported_usage is None
+        if reported_usage is None:
+            prompt_tokens = int(len((request.prompt or "").split()) * 1.3)
+            completion_tokens = int(len(content.split()) * 1.3)
+            total_tokens = prompt_tokens + completion_tokens
+        else:
+            prompt_tokens, completion_tokens, total_tokens = reported_usage
 
         cost = self._calculate_cost(prompt_tokens, completion_tokens, model_name)
 
@@ -431,6 +438,7 @@ class LlamaProvider(BaseProvider):
             completion_tokens=completion_tokens,
             prompt_tokens=prompt_tokens,
             total_tokens=total_tokens,
+            usage_estimated=usage_estimated,
             latency_ms=latency_ms,
             processing_time_ms=processing_time_ms,
             queue_time_ms=queue_time_ms,

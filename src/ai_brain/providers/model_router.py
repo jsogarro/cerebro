@@ -18,9 +18,11 @@ from structlog import get_logger
 from src.core.config import settings
 from src.core.kernel import TypedRegistry
 from src.core.kernel.component_keys import PROVIDER_KEYS
+from src.services.model_invocation import MODEL_PRICING
 
 from .base_provider import (
     BaseProvider,
+    ModelCapability,
     ModelRequest,
     ModelResponse,
     ProviderHealthStatus,
@@ -30,11 +32,27 @@ from .base_provider import (
 
 logger = get_logger(__name__)
 
-_REQUEST_FAULTS = frozenset({"validation_error", "model_error"})
+_REQUEST_FAULTS = frozenset({"validation_error", "model_error", "empty_response"})
+
+
+@dataclass(frozen=True)
+class _FallbackModel:
+    """Fallback target matching the attribute contract read by route_and_generate."""
+
+    provider: str
+    name: str | None = None
 
 
 class _RouterStateError(RuntimeError):
     """Static router-owned availability message (never carries provider content)."""
+
+    error_type: str = "routing_failure"
+
+
+class _UnsupportedRouteError(_RouterStateError):
+    """No enabled, priced model satisfies the requested route capability."""
+
+    error_type: str = "unsupported_route"
 
 
 @dataclass
@@ -162,9 +180,12 @@ class ModelRouter:
                 request, primary_provider, primary_model
             )
 
-            if response.success:
+            if self._is_usable_text_response(response):
                 self.success_count += 1
                 return response
+
+            billed_failure = response if self._has_reported_usage(response) else None
+            fallback_dispatched = False
 
             # Try fallback providers if enabled
             if self.fallback_enabled and fallback_models:
@@ -178,11 +199,12 @@ class ModelRouter:
                     fallback_model_name = fallback_model.name
 
                     try:
+                        fallback_dispatched = True
                         response = await self._try_provider(
                             request, fallback_provider, fallback_model_name
                         )
 
-                        if response.success:
+                        if self._is_usable_text_response(response):
                             self.fallback_count += 1
                             self.success_count += 1
                             return response
@@ -198,11 +220,24 @@ class ModelRouter:
 
             # All providers failed
             logger.error("All providers failed for request")
+            if billed_failure is not None and not fallback_dispatched:
+                if billed_failure.success:
+                    billed_failure.success = False
+                    billed_failure.error_type = (
+                        billed_failure.error_type or "empty_response"
+                    )
+                    billed_failure.error_message = (
+                        billed_failure.error_message
+                        or "Response contained no text content"
+                    )
+                return billed_failure
             return self._create_failure_response(request, "All providers failed")
 
         except _RouterStateError as e:
             logger.warning("routing_unavailable", error=str(e))
-            return self._create_failure_response(request, str(e))
+            return self._create_failure_response(
+                request, str(e), error_type=e.error_type
+            )
         except (ValueError, RuntimeError) as e:
             safe_error = log_sanitized_provider_error(
                 logger, "Routing failed", "router", e
@@ -227,6 +262,142 @@ class ModelRouter:
 
         return response
 
+    @staticmethod
+    def _is_usable_text_response(response: ModelResponse) -> bool:
+        return bool(
+            response.success
+            and isinstance(response.content, str)
+            and response.content.strip()
+        )
+
+    @staticmethod
+    def _has_reported_usage(response: ModelResponse) -> bool:
+        total = response.total_tokens
+        return (
+            isinstance(total, int)
+            and not isinstance(total, bool)
+            and total > 0
+            and not response.usage_estimated
+        )
+
+    @staticmethod
+    def _spec_has_capability(spec: Any, capability: ModelCapability) -> bool:
+        return any(
+            (cap.value if hasattr(cap, "value") else str(cap)) == capability.value
+            for cap in spec.capabilities
+        )
+
+    async def _configured_capable_models(
+        self,
+        provider_name: str,
+        provider: BaseProvider,
+        manager: Any,
+        capability: ModelCapability,
+    ) -> list[tuple[str, str]]:
+        if getattr(provider, "_config_loaded", False):
+            provider_cfg = getattr(provider, "_provider_config", None)
+            if provider_cfg is not None and not provider_cfg.enabled:
+                return []
+            specs = getattr(provider, "_model_specs", {})
+        else:
+            provider_cfg = await manager.get_provider_configuration(provider_name)
+            if not provider_cfg or not provider_cfg.enabled:
+                return []
+            specs = await manager.get_models_for_provider(provider_name)
+        return [
+            (provider_name, model_id)
+            for model_id, spec in specs.items()
+            if spec.enabled
+            and model_id in MODEL_PRICING
+            and self._spec_has_capability(spec, capability)
+        ]
+
+    @staticmethod
+    def _legacy_model_matches(
+        provider: BaseProvider, model_id: str, capability: ModelCapability
+    ) -> bool:
+        if model_id not in MODEL_PRICING:
+            return False
+        if capability is not ModelCapability.MULTIMODAL:
+            return True
+        supports_mm = getattr(provider, "supports_multimodal", None)
+        if callable(supports_mm):
+            return bool(supports_mm(model_id))
+        spec_map = getattr(provider, "_legacy_model_specs", None)
+        if spec_map is None:
+            spec_map = getattr(provider, "model_specs", None)
+        if isinstance(spec_map, dict) and model_id in spec_map:
+            explicit_caps = spec_map[model_id].get("capabilities")
+            if explicit_caps is not None:
+                return any(
+                    (cap.value if hasattr(cap, "value") else str(cap))
+                    == capability.value
+                    for cap in explicit_caps
+                )
+        return True
+
+    def _legacy_capable_models(
+        self,
+        provider_name: str,
+        provider: BaseProvider,
+        capability: ModelCapability,
+        *,
+        request: ModelRequest | None = None,
+    ) -> list[tuple[str, str]]:
+        config_loaded = bool(getattr(provider, "_config_loaded", False))
+        raw_caps = list(getattr(provider, "supported_capabilities", ()))
+        if not config_loaded and not raw_caps:
+            legacy_caps = getattr(provider, "_get_supported_capabilities_legacy", None)
+            if callable(legacy_caps):
+                raw_caps = list(legacy_caps())
+        if capability not in raw_caps:
+            return []
+
+        resolve_model = getattr(provider, "resolve_model_name", None)
+        if request is not None and callable(resolve_model):
+            raw_models = [str(resolve_model(request))]
+        else:
+            raw_models = list(getattr(provider, "supported_models", ()))
+            if not config_loaded and not raw_models:
+                legacy_models = getattr(provider, "_get_supported_models_legacy", None)
+                if callable(legacy_models):
+                    raw_models = list(legacy_models())
+        return [
+            (provider_name, model_id)
+            for model_id in raw_models
+            if self._legacy_model_matches(provider, model_id, capability)
+        ]
+
+    async def _select_capable_models(
+        self,
+        available_providers: list[str],
+        capability: ModelCapability,
+        preferred_providers: tuple[str, ...] = (),
+        *,
+        request: ModelRequest | None = None,
+    ) -> list[tuple[str, str]]:
+        """Return ``(provider, model)`` pairs that are enabled, priced, and capable."""
+        ordered = [p for p in preferred_providers if p in available_providers] + [
+            p for p in available_providers if p not in preferred_providers
+        ]
+        candidates: list[tuple[str, str]] = []
+        for provider_name in ordered:
+            provider = self.registry.providers[provider_name]
+            manager = getattr(provider, "model_config_manager", None)
+            if manager is not None:
+                candidates.extend(
+                    await self._configured_capable_models(
+                        provider_name, provider, manager, capability
+                    )
+                )
+            else:
+                candidates.extend(
+                    self._legacy_capable_models(
+                        provider_name, provider, capability, request=request
+                    )
+                )
+        return candidates
+
     async def _make_routing_decision(self, request: ModelRequest) -> dict[str, Any]:
         """Make routing decision when not provided by MASR."""
 
@@ -242,21 +413,35 @@ class ModelRouter:
         if not available_providers:
             raise _RouterStateError("No healthy providers available")
 
+        if request.domain == "multimodal":
+            candidates = await self._select_capable_models(
+                available_providers,
+                ModelCapability.MULTIMODAL,
+                preferred_providers=("gemini",),
+                request=request,
+            )
+            if not candidates:
+                raise _UnsupportedRouteError(
+                    "No enabled, priced model supports multimodal requests"
+                )
+            selected_provider, selected_model = candidates[0]
+            return {
+                "primary_model": {
+                    "provider": selected_provider,
+                    "name": selected_model,
+                },
+                "fallback_models": [
+                    _FallbackModel(provider=fp, name=fm) for fp, fm in candidates[1:3]
+                ],
+            }
+
+        primary_model: str | None
         # Simple heuristic-based selection
         if request.complexity_score and request.complexity_score > 0.7:
             # Complex query - prefer DeepSeek if available
             if "deepseek" in available_providers:
                 primary_provider = "deepseek"
                 primary_model = "deepseek-v3"
-            else:
-                primary_provider = available_providers[0]
-                primary_model = None
-
-        elif request.domain == "multimodal":
-            # Multimodal - prefer Gemini if available
-            if "gemini" in available_providers:
-                primary_provider = "gemini"
-                primary_model = "gemini-pro-vision"
             else:
                 primary_provider = available_providers[0]
                 primary_model = None
@@ -275,7 +460,7 @@ class ModelRouter:
         return {
             "primary_model": {"provider": primary_provider, "name": primary_model},
             "fallback_models": [
-                {"provider": fp, "name": None} for fp in fallback_providers[:2]
+                _FallbackModel(provider=fp, name=None) for fp in fallback_providers[:2]
             ],
         }
 
@@ -351,14 +536,17 @@ class ModelRouter:
         )
 
     def _create_failure_response(
-        self, request: ModelRequest, error_message: str
+        self,
+        request: ModelRequest,
+        error_message: str,
+        error_type: str = "routing_failure",
     ) -> ModelResponse:
         return ModelResponse(
             request_id=request.request_id,
             provider="router",
             success=False,
             error_message=error_message,
-            error_type="routing_failure",
+            error_type=error_type,
             confidence_score=0.0,
         )
 
@@ -431,7 +619,11 @@ class ModelRouter:
 
         # Determine routing if not provided
         if not routing_decision:
-            routing_decision = await self._make_routing_decision(request)
+            try:
+                routing_decision = await self._make_routing_decision(request)
+            except _RouterStateError as e:
+                yield f"Error: {e}"
+                return
 
         # Extract routing information
         primary_provider = routing_decision.get("primary_model", {}).get("provider")
