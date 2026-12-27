@@ -14,7 +14,7 @@ from pydantic import ValidationError
 from src.agents.integrations.mcp_integration import MCPIntegration
 from src.agents.integrations.mcp_tool_specs import AcademicSearchInput
 from src.agents.tools.mediation import ToolCallIdentity
-from src.mcp.tools.academic_search_tool import AcademicSearchTool
+from src.mcp.tools.academic_search_tool import AcademicSearchTool, _parse_pubmed_xml
 
 ATOM = """<?xml version="1.0"?>
 <feed xmlns="http://www.w3.org/2005/Atom" xmlns:arxiv="http://arxiv.org/schemas/atom">
@@ -186,6 +186,20 @@ async def test_pubmed_keeps_pmid_url_doi_and_bounds_dates() -> None:
                 }
             }
         },
+        """<?xml version="1.0" ?>
+<!DOCTYPE PubmedArticleSet PUBLIC "-//NLM//DTD PubMedArticle, 1st January 2025//EN" "https://dtd.nlm.nih.gov/ncbi/pubmed/out/pubmed_250101.dtd">
+<PubmedArticleSet>
+  <PubmedArticle>
+    <MedlineCitation>
+      <PMID Version="1">99</PMID>
+      <Article>
+        <Abstract>
+          <AbstractText>Abstract for PMID 99.</AbstractText>
+        </Abstract>
+      </Article>
+    </MedlineCitation>
+  </PubmedArticle>
+</PubmedArticleSet>""",
     )
 
     result = await tool.execute(
@@ -199,6 +213,385 @@ async def test_pubmed_keeps_pmid_url_doi_and_bounds_dates() -> None:
     assert source["url"] == "https://pubmed.ncbi.nlm.nih.gov/99/"
     assert source["doi"] == "10.3/z"
     assert source["year"] == 2022
+    assert source["abstract"] == "Abstract for PMID 99."
+
+
+async def test_pubmed_fetches_abstracts_via_batched_efetch_xml() -> None:
+    esearch_body = {"esearchresult": {"idlist": ["39000001", "39000002"]}}
+    esummary_body = {
+        "result": {
+            "39000001": {
+                "title": "Ortho-Substituted Phenols and Tyrosinase",
+                "authors": [{"name": "Montenegro MF"}],
+                "pubdate": "2024 Jun 23",
+                "source": "Int J Mol Sci",
+                "articleids": [
+                    {"idtype": "pubmed", "value": "39000001"},
+                    {"idtype": "doi", "value": "10.3390/ijms25136891"},
+                ],
+            },
+            "39000002": {
+                "title": "Record Without Abstract",
+                "authors": [{"name": "Doe J"}],
+                "pubdate": "2024 Jul 1",
+                "source": "J Test",
+                "articleids": [{"idtype": "pubmed", "value": "39000002"}],
+            },
+        }
+    }
+    efetch_xml = """<?xml version="1.0" ?>
+<!DOCTYPE PubmedArticleSet PUBLIC "-//NLM//DTD PubMedArticle, 1st January 2025//EN" "https://dtd.nlm.nih.gov/ncbi/pubmed/out/pubmed_250101.dtd">
+<PubmedArticleSet>
+  <PubmedArticle>
+    <MedlineCitation Status="MEDLINE" Owner="NLM">
+      <PMID Version="1">39000001</PMID>
+      <Article>
+        <Abstract>
+          <AbstractText>Active in catalytic <i>o</i>-diphenol and H<sub>2</sub>O<sub>2</sub> assays.</AbstractText>
+        </Abstract>
+      </Article>
+    </MedlineCitation>
+  </PubmedArticle>
+  <PubmedArticle>
+    <MedlineCitation>
+      <PMID Version="1">39000002</PMID>
+      <Article/>
+    </MedlineCitation>
+  </PubmedArticle>
+</PubmedArticleSet>"""
+    tool, http = _tool(esearch_body, esummary_body, efetch_xml)
+
+    result = await tool.execute(
+        query="tyrosinase",
+        databases=["pubmed"],
+        allowed_hosts=("eutils.ncbi.nlm.nih.gov",),
+    )
+
+    assert result["success"] is True
+    assert len(http.requests) == 3
+    efetch_url, efetch_params = http.requests[2]
+    assert efetch_url == "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
+    assert efetch_params == {
+        "db": "pubmed",
+        "id": "39000001,39000002",
+        "rettype": "abstract",
+        "retmode": "xml",
+    }
+    by_id = {row["id"]: row for row in result["results"]}
+    assert (
+        by_id["39000001"]["abstract"]
+        == "Active in catalytic o-diphenol and H2O2 assays."
+    )
+    assert by_id["39000002"]["abstract"] == ""
+
+
+async def test_pubmed_joins_structured_abstract_labelled_sections() -> None:
+    esearch_body = {"esearchresult": {"idlist": ["41000001"]}}
+    esummary_body = {
+        "result": {
+            "41000001": {
+                "title": "Structured Clinical Trial",
+                "authors": [{"name": "Smith A"}],
+                "pubdate": "2024 Mar",
+                "source": "NEJM",
+                "articleids": [{"idtype": "doi", "value": "10.1056/NEJMoa2400001"}],
+            }
+        }
+    }
+    efetch_xml = """<?xml version="1.0" ?>
+<!DOCTYPE PubmedArticleSet PUBLIC "-//NLM//DTD PubMedArticle, 1st January 2025//EN" "https://dtd.nlm.nih.gov/ncbi/pubmed/out/pubmed_250101.dtd">
+<PubmedArticleSet>
+  <PubmedArticle>
+    <MedlineCitation>
+      <PMID Version="1">41000001</PMID>
+      <Article>
+        <Abstract>
+          <AbstractText Label="BACKGROUND" NlmCategory="BACKGROUND">Primary outcomes in <i>phase 3</i> cohorts remain uncertain.</AbstractText>
+          <AbstractText Label="METHODS" NlmCategory="METHODS">Randomized double-blind trial across 12 centers.</AbstractText>
+          <AbstractText Label="RESULTS" NlmCategory="RESULTS">Hazard ratio was 0.72 (p &lt; 0.01).</AbstractText>
+          <AbstractText Label="CONCLUSIONS" NlmCategory="CONCLUSIONS">Treatment reduced mortality.</AbstractText>
+        </Abstract>
+      </Article>
+    </MedlineCitation>
+  </PubmedArticle>
+</PubmedArticleSet>"""
+    tool, _ = _tool(esearch_body, esummary_body, efetch_xml)
+
+    result = await tool.execute(query="clinical trial", databases=["pubmed"])
+
+    assert result["success"] is True
+    (source,) = result["results"]
+    assert source["abstract"] == (
+        "BACKGROUND: Primary outcomes in phase 3 cohorts remain uncertain. "
+        "METHODS: Randomized double-blind trial across 12 centers. "
+        "RESULTS: Hazard ratio was 0.72 (p < 0.01). "
+        "CONCLUSIONS: Treatment reduced mortality."
+    )
+
+
+_NLM_DOCTYPE_EMPTY_INTERNAL_SUBSET_XML = (
+    '<?xml version="1.0"?>'
+    '<!DOCTYPE PubmedArticleSet PUBLIC "-//NLM//DTD PubMedArticle, 1st January 2025//EN" '
+    '"https://dtd.nlm.nih.gov/ncbi/pubmed/out/pubmed_250101.dtd" []>'
+    "<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>51000001</PMID>"
+    "<Article><Abstract><AbstractText>Should not parse.</AbstractText></Abstract></Article>"
+    "</MedlineCitation></PubmedArticle></PubmedArticleSet>"
+)
+_BILLION_LAUGHS_XML = (
+    '<?xml version="1.0"?>'
+    '<!DOCTYPE PubmedArticleSet PUBLIC "-//NLM//DTD PubMedArticle, 1st January 2025//EN" '
+    '"https://dtd.nlm.nih.gov/ncbi/pubmed/out/pubmed_250101.dtd" ['
+    '<!ENTITY lol "lol">'
+    '<!ENTITY lol1 "&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;&lol;">'
+    '<!ENTITY lol2 "&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;&lol1;">'
+    '<!ENTITY lol3 "&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;&lol2;">'
+    "]>"
+    "<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>51000001</PMID>"
+    "<Article><Abstract><AbstractText>&lol3;</AbstractText></Abstract></Article>"
+    "</MedlineCitation></PubmedArticle></PubmedArticleSet>"
+)
+_EXTERNAL_ENTITY_XML = (
+    '<?xml version="1.0"?>'
+    '<!DOCTYPE PubmedArticleSet PUBLIC "-//NLM//DTD PubMedArticle, 1st January 2025//EN" '
+    '"https://dtd.nlm.nih.gov/ncbi/pubmed/out/pubmed_250101.dtd" ['
+    '<!ENTITY xxe SYSTEM "file:///etc/passwd">'
+    "]>"
+    "<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>51000001</PMID>"
+    "<Article><Abstract><AbstractText>&xxe;</AbstractText></Abstract></Article>"
+    "</MedlineCitation></PubmedArticle></PubmedArticleSet>"
+)
+
+
+@pytest.mark.parametrize(
+    "xml_payload",
+    [
+        _NLM_DOCTYPE_EMPTY_INTERNAL_SUBSET_XML,
+        _BILLION_LAUGHS_XML,
+        _EXTERNAL_ENTITY_XML,
+    ],
+    ids=[
+        "nlm_doctype_empty_internal_subset",
+        "billion_laughs",
+        "external_entity",
+    ],
+)
+def test_parse_pubmed_xml_rejects_internal_subset_and_entity_payloads(
+    xml_payload: str,
+) -> None:
+    with pytest.raises(ValueError, match="Disallowed DOCTYPE"):
+        _parse_pubmed_xml(xml_payload)
+
+
+@pytest.mark.parametrize(
+    ("efetch_status", "efetch_body"),
+    [
+        (503, "Service Unavailable"),
+        (None, None),
+        (200, "<PubmedArticleSet><broken>"),
+        (
+            200,
+            '<?xml version="1.0"?><!DOCTYPE foo SYSTEM "https://evil.example/x.dtd">'
+            "<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>51000001</PMID>"
+            "<Article><Abstract><AbstractText>Should not parse.</AbstractText></Abstract></Article>"
+            "</MedlineCitation></PubmedArticle></PubmedArticleSet>",
+        ),
+        (
+            200,
+            '<?xml version="1.0"?><!DOCTYPE PubmedArticleSet [<!ENTITY xxe "secret">]>'
+            "<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>51000001</PMID>"
+            "<Article><Abstract><AbstractText>&xxe;</AbstractText></Abstract></Article>"
+            "</MedlineCitation></PubmedArticle></PubmedArticleSet>",
+        ),
+        (200, _NLM_DOCTYPE_EMPTY_INTERNAL_SUBSET_XML),
+        (200, _BILLION_LAUGHS_XML),
+        (200, _EXTERNAL_ENTITY_XML),
+    ],
+    ids=[
+        "status_503",
+        "network_error",
+        "malformed_xml",
+        "disallowed_doctype",
+        "entity_declaration",
+        "nlm_doctype_empty_internal_subset",
+        "billion_laughs",
+        "external_entity",
+    ],
+)
+async def test_pubmed_efetch_failure_degrades_to_empty_abstract(
+    efetch_status: int | None,
+    efetch_body: str | None,
+) -> None:
+    import httpx
+
+    esearch_body = {"esearchresult": {"idlist": ["51000001"]}}
+    esummary_body = {
+        "result": {
+            "51000001": {
+                "title": "Resilient PubMed Hit",
+                "authors": [{"name": "Lee K"}],
+                "pubdate": "2024 Apr",
+                "source": "Lancet",
+                "articleids": [
+                    {"idtype": "doi", "value": "10.1016/S0140-6736(24)00001"}
+                ],
+            }
+        }
+    }
+
+    class _StatusResponse:
+        def __init__(self, status_code: int, body: Any) -> None:
+            self.status_code = status_code
+            self._body = body
+
+        @property
+        def text(self) -> str:
+            return str(self._body)
+
+        def json(self) -> Any:
+            return self._body
+
+    class _DegradingHttp:
+        def __init__(self) -> None:
+            self.urls: list[str] = []
+
+        async def get(
+            self, url: str, params: dict[str, Any] | None = None
+        ) -> _StatusResponse:
+            del params
+            self.urls.append(url)
+            if "esearch.fcgi" in url:
+                return _StatusResponse(200, esearch_body)
+            if "esummary.fcgi" in url:
+                return _StatusResponse(200, esummary_body)
+            if efetch_status is None:
+                raise httpx.ConnectError("efetch unavailable")
+            return _StatusResponse(efetch_status, efetch_body or "")
+
+    tool = AcademicSearchTool()
+    http = _DegradingHttp()
+    tool.client = http  # type: ignore[assignment]
+
+    result = await tool.execute(query="resilience", databases=["pubmed"])
+
+    assert result["success"] is True
+    assert any("efetch.fcgi" in url for url in http.urls)
+    (source,) = result["results"]
+    assert source["id"] == "51000001"
+    assert source["title"] == "Resilient PubMed Hit"
+    assert source["doi"] == "10.1016/S0140-6736(24)00001"
+    assert source["abstract"] == ""
+
+
+async def test_pubmed_slow_efetch_returns_summaries_within_timeout() -> None:
+    esearch_body = {"esearchresult": {"idlist": ["61000001"]}}
+    esummary_body = {
+        "result": {
+            "61000001": {
+                "title": "Summary Kept On Slow Efetch",
+                "authors": [{"name": "Patel R"}],
+                "pubdate": "2024 May",
+                "source": "BMJ",
+                "articleids": [{"idtype": "doi", "value": "10.1136/bmj-2024-00001"}],
+            }
+        }
+    }
+    never = asyncio.Event()
+    efetch_called = False
+    efetch_cancelled = False
+
+    class _SlowEfetchHttp:
+        async def get(
+            self, url: str, params: dict[str, Any] | None = None
+        ) -> _Response:
+            nonlocal efetch_called, efetch_cancelled
+            del params
+            if "esearch.fcgi" in url:
+                return _Response(esearch_body)
+            if "esummary.fcgi" in url:
+                return _Response(esummary_body)
+            if "efetch.fcgi" in url:
+                efetch_called = True
+                try:
+                    await never.wait()
+                except asyncio.CancelledError:
+                    efetch_cancelled = True
+                    raise
+                raise AssertionError("unreachable")
+            raise AssertionError(f"unexpected url: {url}")
+
+    tool = AcademicSearchTool()
+    tool.client = _SlowEfetchHttp()  # type: ignore[assignment]
+
+    result = await asyncio.wait_for(
+        tool.execute(
+            query="slow efetch",
+            databases=["pubmed"],
+            timeout_seconds=0.1,
+        ),
+        timeout=0.5,
+    )
+
+    assert result["success"] is True
+    assert "timed_out" not in result
+    assert efetch_called is True
+    assert efetch_cancelled is True
+    (source,) = result["results"]
+    assert source["id"] == "61000001"
+    assert source["title"] == "Summary Kept On Slow Efetch"
+    assert source["doi"] == "10.1136/bmj-2024-00001"
+    assert source["abstract"] == ""
+
+
+async def test_pubmed_fast_efetch_populates_abstract_within_timeout() -> None:
+    esearch_body = {"esearchresult": {"idlist": ["61000002"]}}
+    esummary_body = {
+        "result": {
+            "61000002": {
+                "title": "Fast Efetch Hit",
+                "authors": [{"name": "Chen L"}],
+                "pubdate": "2024 Jun",
+                "source": "JAMA",
+                "articleids": [{"idtype": "doi", "value": "10.1001/jama.2024.1"}],
+            }
+        }
+    }
+    efetch_xml = """<?xml version="1.0"?>
+<!DOCTYPE PubmedArticleSet PUBLIC "-//NLM//DTD PubMedArticle, 1st January 2025//EN" "https://dtd.nlm.nih.gov/ncbi/pubmed/out/pubmed_250101.dtd">
+<PubmedArticleSet>
+  <PubmedArticle>
+    <MedlineCitation>
+      <PMID>61000002</PMID>
+      <Article><Abstract><AbstractText>Completed inside budget.</AbstractText></Abstract></Article>
+    </MedlineCitation>
+  </PubmedArticle>
+</PubmedArticleSet>"""
+
+    class _FastAsyncHttp:
+        async def get(
+            self, url: str, params: dict[str, Any] | None = None
+        ) -> _Response:
+            del params
+            if "esearch.fcgi" in url:
+                return _Response(esearch_body)
+            if "esummary.fcgi" in url:
+                return _Response(esummary_body)
+            if "efetch.fcgi" in url:
+                await asyncio.sleep(0.01)
+                return _Response(efetch_xml)
+            raise AssertionError(f"unexpected url: {url}")
+
+    tool = AcademicSearchTool()
+    tool.client = _FastAsyncHttp()  # type: ignore[assignment]
+
+    result = await tool.execute(
+        query="fast efetch",
+        databases=["pubmed"],
+        timeout_seconds=0.2,
+    )
+
+    assert result["success"] is True
+    (source,) = result["results"]
+    assert source["abstract"] == "Completed inside budget."
 
 
 @pytest.mark.parametrize(
@@ -312,7 +705,7 @@ async def test_multi_provider_search_runs_providers_concurrently() -> None:
         ) -> _Response:
             nonlocal in_flight
             del params
-            if "esummary.fcgi" not in url:
+            if "esummary.fcgi" not in url and "efetch.fcgi" not in url:
                 in_flight += 1
                 if in_flight == 3:
                     all_started.set()
@@ -338,6 +731,13 @@ async def test_multi_provider_search_runs_providers_concurrently() -> None:
                 )
             if "esearch.fcgi" in url:
                 return _Response({"esearchresult": {"idlist": ["101"]}})
+            if "efetch.fcgi" in url:
+                return _Response(
+                    "<PubmedArticleSet><PubmedArticle><MedlineCitation>"
+                    "<PMID>101</PMID><Article><Abstract>"
+                    "<AbstractText>PM abstract</AbstractText>"
+                    "</Abstract></Article></MedlineCitation></PubmedArticle></PubmedArticleSet>"
+                )
             return _Response(
                 {
                     "result": {
@@ -428,6 +828,14 @@ async def test_multi_provider_search_caps_aggregate_results_across_providers() -
                 )
             if "esearch.fcgi" in url:
                 return _Response({"esearchresult": {"idlist": ["1", "2", "3"]}})
+            if "efetch.fcgi" in url:
+                articles = "".join(
+                    f"<PubmedArticle><MedlineCitation><PMID>{i}</PMID>"
+                    f"<Article><Abstract><AbstractText>Abs P{i}</AbstractText>"
+                    f"</Abstract></Article></MedlineCitation></PubmedArticle>"
+                    for i in (1, 2, 3)
+                )
+                return _Response(f"<PubmedArticleSet>{articles}</PubmedArticleSet>")
             return _Response(
                 {
                     "result": {

@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from itertools import zip_longest
 from typing import Any, Final
 from xml.etree import ElementTree as ET
+from xml.parsers import expat
 
 import httpx
 from structlog import get_logger
@@ -26,6 +27,75 @@ from src.core.tools.outbound import (
 from src.mcp.academic_filters import AcademicSearchFilters
 
 logger = get_logger()
+
+_NCBI_PUBMED_DTD_SYSTEM_RE: Final[re.Pattern[str]] = re.compile(
+    r"^https?://dtd\.nlm\.nih\.gov/ncbi/pubmed/out/pubmed_\d+\.dtd$"
+)
+
+
+def _parse_pubmed_xml(xml_text: str) -> ET.Element:
+    """Parse PubMed efetch XML while rejecting entity declarations and non-NLM DOCTYPEs."""
+    builder = ET.TreeBuilder()
+    parser = expat.ParserCreate()
+    parser.buffer_text = True
+    parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+
+    def _check_doctype(
+        name: str,
+        system_id: str | None,
+        public_id: str | None,
+        has_internal_subset: bool,
+    ) -> None:
+        is_ncbi_dtd = (
+            not has_internal_subset
+            and name == "PubmedArticleSet"
+            and bool(public_id and public_id.startswith("-//NLM//DTD PubMedArticle,"))
+            and bool(system_id and _NCBI_PUBMED_DTD_SYSTEM_RE.fullmatch(system_id))
+        )
+        if not is_ncbi_dtd:
+            raise ValueError("Disallowed DOCTYPE declaration in PubMed XML")
+
+    def _forbid_entity(*_args: object) -> None:
+        raise ValueError("Entity declarations are forbidden in PubMed XML")
+
+    parser.StartDoctypeDeclHandler = _check_doctype
+    parser.EntityDeclHandler = _forbid_entity
+    parser.UnparsedEntityDeclHandler = _forbid_entity
+    parser.NotationDeclHandler = _forbid_entity
+    parser.StartElementHandler = builder.start
+    parser.EndElementHandler = builder.end
+    parser.CharacterDataHandler = builder.data
+    parser.Parse(xml_text, True)
+    return builder.close()
+
+
+def _extract_pubmed_abstract(article: ET.Element) -> str:
+    sections: list[str] = []
+    for elem in article.findall(".//Abstract/AbstractText"):
+        text = " ".join("".join(elem.itertext()).split())
+        if not text:
+            continue
+        label = (elem.get("Label") or "").strip()
+        sections.append(f"{label}: {text}" if label else text)
+    return " ".join(sections)
+
+
+def _parse_pubmed_abstracts(xml_text: str) -> dict[str, str]:
+    if not xml_text.strip():
+        return {}
+    root = _parse_pubmed_xml(xml_text)
+    abstracts: dict[str, str] = {}
+    for article in root.findall(".//PubmedArticle"):
+        pmid_elem = article.find("MedlineCitation/PMID")
+        if pmid_elem is None:
+            continue
+        pmid = "".join(pmid_elem.itertext()).strip()
+        if not pmid:
+            continue
+        abstract = _extract_pubmed_abstract(article)
+        if abstract:
+            abstracts[pmid] = abstract
+    return abstracts
 
 
 def _year(value: Any) -> int | None:
@@ -81,11 +151,10 @@ def _raise_first_task_error(
 
 async def _await_provider_tasks(
     tasks: Sequence[tuple[str, asyncio.Task[list[dict[str, Any]]]]],
-    timeout_seconds: float | None,
+    deadline: float | None,
 ) -> tuple[list[tuple[str, list[dict[str, Any]]]], list[str]]:
     pending = {task for _, task in tasks}
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout_seconds if timeout_seconds is not None else None
     try:
         while pending:
             wait_timeout = None if deadline is None else deadline - loop.time()
@@ -131,10 +200,15 @@ class AcademicSearchTool:
         filters: AcademicSearchFilters,
         *,
         allowed_hosts: Sequence[str] | None,
+        deadline: float | None = None,
     ) -> list[dict[str, Any]]:
         if db == "pubmed":
             return await self._search_pubmed(
-                query, max_results, filters, allowed_hosts=allowed_hosts
+                query,
+                max_results,
+                filters,
+                allowed_hosts=allowed_hosts,
+                deadline=deadline,
             )
         if db == "arxiv":
             return await self._search_arxiv(
@@ -172,6 +246,11 @@ class AcademicSearchTool:
         except ValueError as error:
             return {"success": False, "error": f"Invalid filters: {error}"}
 
+        deadline = (
+            asyncio.get_running_loop().time() + timeout_seconds
+            if timeout_seconds is not None
+            else None
+        )
         tasks = [
             (
                 db,
@@ -182,14 +261,13 @@ class AcademicSearchTool:
                         max_results,
                         filters,
                         allowed_hosts=allowed_hosts,
+                        deadline=deadline,
                     )
                 ),
             )
             for db in databases
         ]
-        completed_by_db, timed_out_dbs = await _await_provider_tasks(
-            tasks, timeout_seconds
-        )
+        completed_by_db, timed_out_dbs = await _await_provider_tasks(tasks, deadline)
         if not completed_by_db and timed_out_dbs:
             return {
                 "success": False,
@@ -241,6 +319,7 @@ class AcademicSearchTool:
         filters: AcademicSearchFilters,
         *,
         allowed_hosts: Sequence[str] | None = None,
+        deadline: float | None = None,
     ) -> list[dict[str, Any]]:
         """Search PubMed database.
 
@@ -306,43 +385,101 @@ class AcademicSearchTool:
                 return []
 
             summary_data = response.json()
+            summary_result = summary_data.get("result", {})
+            matched_pmids = [pmid for pmid in id_list if pmid in summary_result]
+            abstracts = await self._fetch_pubmed_abstracts(
+                matched_pmids,
+                allowed_hosts=allowed_hosts,
+                deadline=deadline,
+            )
             results = []
 
-            for pmid in id_list:
-                if pmid in summary_data.get("result", {}):
-                    article = summary_data["result"][pmid]
-                    doi = next(
-                        (
-                            i.get("value")
-                            for i in article.get("articleids", [])
-                            if i.get("idtype") == "doi"
-                        ),
-                        None,
+            for pmid in matched_pmids:
+                article = summary_result[pmid]
+                doi = next(
+                    (
+                        i.get("value")
+                        for i in article.get("articleids", [])
+                        if i.get("idtype") == "doi"
+                    ),
+                    None,
+                )
+                results.append(
+                    _compact(
+                        {
+                            "id": pmid,
+                            "title": article.get("title", ""),
+                            "authors": [
+                                author.get("name", "")
+                                for author in article.get("authors", [])
+                            ],
+                            "abstract": abstracts.get(pmid, ""),
+                            "year": _year(article.get("pubdate")),
+                            "journal": article.get("source", ""),
+                            "doi": doi,
+                            "url": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
+                            "source": "pubmed",
+                        }
                     )
-                    results.append(
-                        _compact(
-                            {
-                                "id": pmid,
-                                "title": article.get("title", ""),
-                                "authors": [
-                                    author.get("name", "")
-                                    for author in article.get("authors", [])
-                                ],
-                                "abstract": article.get("abstract", ""),
-                                "year": _year(article.get("pubdate")),
-                                "journal": article.get("source", ""),
-                                "doi": doi,
-                                "url": f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/",
-                                "source": "pubmed",
-                            }
-                        )
-                    )
+                )
 
             return results
 
         except (httpx.HTTPError, ValueError) as e:
             logger.error(f"PubMed search error: {e!s}")
             return []
+
+    async def _fetch_pubmed_abstracts(
+        self,
+        pmids: Sequence[str],
+        *,
+        allowed_hosts: Sequence[str] | None = None,
+        deadline: float | None = None,
+    ) -> dict[str, str]:
+        if not pmids:
+            return {}
+        efetch_timeout: float | None = None
+        if deadline is not None:
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                logger.warning("pubmed_efetch_failed", error="TimeoutError")
+                return {}
+            # Reserve headroom inside the provider deadline so completed
+            # summaries return before the outer provider wait cancels the task.
+            efetch_timeout = remaining - min(1.0, remaining * 0.2)
+        fetch_url = f"{self.pubmed_base}/efetch.fcgi"
+        fetch_params = {
+            "db": "pubmed",
+            "id": ",".join(pmids),
+            "rettype": "abstract",
+            "retmode": "xml",
+        }
+        try:
+            async with asyncio.timeout(efetch_timeout):
+                response = await checked_get(
+                    self.client,
+                    fetch_url,
+                    declared_hosts=(PUBMED_HOST,),
+                    allowed_hosts=allowed_hosts,
+                    params=fetch_params,
+                )
+            if response.status_code != 200:
+                logger.warning(
+                    "pubmed_efetch_non_200", status_code=response.status_code
+                )
+                return {}
+            abstracts = _parse_pubmed_abstracts(response.text)
+        except (
+            TimeoutError,
+            httpx.HTTPError,
+            expat.ExpatError,
+            ET.ParseError,
+            ValueError,
+        ) as exc:
+            logger.warning("pubmed_efetch_failed", error=type(exc).__name__)
+            return {}
+        else:
+            return abstracts
 
     async def _search_arxiv(
         self,

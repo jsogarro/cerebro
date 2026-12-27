@@ -142,13 +142,25 @@ def _mock_search_transport(captured: list[httpx.Request]) -> httpx.MockTransport
                 return httpx.Response(
                     200, json={"esearchresult": {"idlist": ["39000001"]}}
                 )
+            if "efetch.fcgi" in request.url.path:
+                return httpx.Response(
+                    200,
+                    text=(
+                        '<?xml version="1.0" ?>'
+                        '<!DOCTYPE PubmedArticleSet PUBLIC "-//NLM//DTD PubMedArticle, 1st January 2025//EN" '
+                        '"https://dtd.nlm.nih.gov/ncbi/pubmed/out/pubmed_250101.dtd">'
+                        "<PubmedArticleSet><PubmedArticle><MedlineCitation>"
+                        "<PMID>39000001</PMID><Article><Abstract>"
+                        "<AbstractText>Clinical trial abstract with a Crossref DOI.</AbstractText>"
+                        "</Abstract></Article></MedlineCitation></PubmedArticle></PubmedArticleSet>"
+                    ),
+                )
             return httpx.Response(
                 200,
                 json={
                     "result": {
                         "39000001": {
                             "title": "PubMed Clinical DOI Study",
-                            "abstract": "Clinical trial abstract with a Crossref DOI.",
                             "authors": [{"name": "Bob Med"}],
                             "pubdate": "2024 Feb",
                             "source": "NEJM",
@@ -381,7 +393,6 @@ def _multi_hit_transport(hits_per_provider: int) -> httpx.MockTransport:
     pubmed_result = {
         pmid: {
             "title": f"PubMed Study {idx}",
-            "abstract": f"Abstract for PubMed study {idx} on protein folding.",
             "authors": [{"name": f"Bob {idx}"}],
             "pubdate": "2024 Feb",
             "source": "NEJM",
@@ -392,6 +403,19 @@ def _multi_hit_transport(hits_per_provider: int) -> httpx.MockTransport:
         }
         for idx, pmid in enumerate(pmids, start=1)
     }
+    pubmed_efetch_xml = (
+        '<?xml version="1.0" ?>'
+        '<!DOCTYPE PubmedArticleSet PUBLIC "-//NLM//DTD PubMedArticle, 1st January 2025//EN" '
+        '"https://dtd.nlm.nih.gov/ncbi/pubmed/out/pubmed_250101.dtd">'
+        "<PubmedArticleSet>"
+        + "".join(
+            f"<PubmedArticle><MedlineCitation><PMID>{pmid}</PMID><Article><Abstract>"
+            f"<AbstractText>Abstract for PubMed study {idx} on protein folding.</AbstractText>"
+            "</Abstract></Article></MedlineCitation></PubmedArticle>"
+            for idx, pmid in enumerate(pmids, start=1)
+        )
+        + "</PubmedArticleSet>"
+    )
 
     def handler(request: httpx.Request) -> httpx.Response:
         host = request.url.host
@@ -402,6 +426,8 @@ def _multi_hit_transport(hits_per_provider: int) -> httpx.MockTransport:
         if host == PUBMED_HOST:
             if "esearch.fcgi" in request.url.path:
                 return httpx.Response(200, json={"esearchresult": {"idlist": pmids}})
+            if "efetch.fcgi" in request.url.path:
+                return httpx.Response(200, text=pubmed_efetch_xml)
             return httpx.Response(200, json={"result": pubmed_result})
         raise AssertionError(f"unexpected outbound host: {host}")
 
@@ -617,5 +643,132 @@ async def test_research_search_enforces_aggregate_max_sources_before_recording_e
                 .all()
             )
         assert len(work_rows) == 5
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_pubmed_hit_with_efetch_abstract_is_recorded_as_evidence(
+    tmp_path: Any,
+) -> None:
+    """Real PubMed esummary omits abstract; efetch supplies it so evidence records."""
+    org_id = uuid.UUID("00000000-0000-0000-0000-000000000484")
+    run_id = "run-pubmed-evidence-484"
+    task_id = "task-pubmed-evidence-484"
+    attempt_id = "attempt-pubmed-evidence-484"
+
+    binding = _default_workflow_binding(run_id=run_id)
+    grants = PlanCapabilityIssuer.issue(
+        binding,
+        run_id=run_id,
+        task_id=task_id,
+        issued_at=datetime.now(UTC) - timedelta(seconds=5),
+    )
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'pubmed_484.db'}")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        session_factory = async_sessionmaker(
+            engine, class_=AsyncSession, expire_on_commit=False
+        )
+        async with session_factory() as session:
+            await seed_run_task_attempt(
+                session,
+                organization_id=org_id,
+                run_id=run_id,
+                task_id=task_id,
+                attempt_id=attempt_id,
+            )
+            cap_repo = CapabilityRepository(session)
+            for grant in grants:
+                await cap_repo.create_grant(grant, organization_id=org_id)
+            await session.commit()
+
+        efetch_xml = """<?xml version="1.0" ?>
+<!DOCTYPE PubmedArticleSet PUBLIC "-//NLM//DTD PubMedArticle, 1st January 2025//EN" "https://dtd.nlm.nih.gov/ncbi/pubmed/out/pubmed_250101.dtd">
+<PubmedArticleSet>
+  <PubmedArticle>
+    <MedlineCitation>
+      <PMID Version="1">39000484</PMID>
+      <Article>
+        <Abstract>
+          <AbstractText Label="OBJECTIVE">Evaluate mRNA lipid nanoparticle durability.</AbstractText>
+          <AbstractText Label="RESULTS">Neutralizing titers persisted past 12 months.</AbstractText>
+        </Abstract>
+      </Article>
+    </MedlineCitation>
+  </PubmedArticle>
+</PubmedArticleSet>"""
+
+        def pubmed_handler(request: httpx.Request) -> httpx.Response:
+            assert request.url.host == PUBMED_HOST
+            if "esearch.fcgi" in request.url.path:
+                return httpx.Response(
+                    200, json={"esearchresult": {"idlist": ["39000484"]}}
+                )
+            if "esummary.fcgi" in request.url.path:
+                # Real NCBI esummary payload has no abstract key.
+                return httpx.Response(
+                    200,
+                    json={
+                        "result": {
+                            "39000484": {
+                                "uid": "39000484",
+                                "title": "Lipid Nanoparticle Vaccine Durability",
+                                "authors": [{"name": "Patel R"}],
+                                "pubdate": "2024 May",
+                                "source": "NEJM",
+                                "articleids": [
+                                    {"idtype": "pubmed", "value": "39000484"},
+                                    {"idtype": "doi", "value": "10.1056/NEJMoa2400484"},
+                                ],
+                            }
+                        }
+                    },
+                )
+            if "efetch.fcgi" in request.url.path:
+                return httpx.Response(200, text=efetch_xml)
+            raise AssertionError(f"unexpected PubMed path: {request.url.path}")
+
+        search_tool = AcademicSearchTool()
+        search_tool.client = httpx.AsyncClient(
+            transport=httpx.MockTransport(pubmed_handler)
+        )
+        try:
+            store = FilesystemSnapshotStore(root=tmp_path / "snapshots")
+            audit_store = SessionToolAuditStore(session_factory)
+            recorder = SearchEvidenceRecorder(
+                session_factory=session_factory, store=store
+            )
+            integration = MCPIntegration(
+                mcp_client=ResearchToolSet(academic_search=search_tool),
+                enable_fallback=False,
+                identity=ToolCallIdentity(run_id, task_id, attempt_id, str(org_id)),
+                boundary=build_tool_boundary(audit_store=audit_store),
+                grants=grants,
+                evidence_recorder=recorder,
+                source_recorder=recorder,
+                snapshot_store=store,
+            )
+
+            result = await integration.search_academic_sources(
+                "lipid nanoparticle durability",
+                databases=["pubmed"],
+                max_results=5,
+            )
+        finally:
+            await search_tool.client.aclose()
+
+        assert result["success"] is True
+        (source,) = result["sources"]
+        assert source["id"] == "39000484"
+        assert "Evaluate mRNA lipid nanoparticle durability." in source["abstract"]
+        assert "Neutralizing titers persisted past 12 months." in source["abstract"]
+        evidence_summary = result["source_evidence"]
+        assert evidence_summary["skipped"] == 0
+        assert len(evidence_summary["recorded"]) == 1
+        assert evidence_summary["sources"][0]["disposition"] == "recorded"
+        assert evidence_summary["sources"][0]["reason"] is None
     finally:
         await engine.dispose()

@@ -92,6 +92,16 @@ def _mock_transport(captured: list[httpx.Request]) -> httpx.MockTransport:
                 return httpx.Response(
                     200, json={"esearchresult": {"idlist": ["12345"]}}
                 )
+            if "efetch.fcgi" in request.url.path:
+                return httpx.Response(
+                    200,
+                    text=(
+                        "<PubmedArticleSet><PubmedArticle><MedlineCitation>"
+                        "<PMID>12345</PMID><Article><Abstract>"
+                        "<AbstractText>Mock PubMed abstract.</AbstractText>"
+                        "</Abstract></Article></MedlineCitation></PubmedArticle></PubmedArticleSet>"
+                    ),
+                )
             return httpx.Response(
                 200,
                 json={
