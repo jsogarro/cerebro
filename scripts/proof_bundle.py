@@ -132,7 +132,7 @@ SCREENSHOT_OWNER_BY_NAME: dict[str, str] = {
     "runs-empty-other-tenant.png": WORKFLOWS_OTHER_TENANT_IDENTITY,
     "costs.png": COSTS_SEEDED_IDENTITY,
     "memory-list.png": MEMORY_LISTED_IDENTITY,
-    "memory-empty.png": MEMORY_OTHER_TENANT_IDENTITY,
+    "memory-empty.png": MEMORY_LISTED_IDENTITY,
 }
 
 # The other-tenant spec probes a run it creates at runtime, so its registered

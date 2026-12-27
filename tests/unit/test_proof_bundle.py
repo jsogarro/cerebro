@@ -1766,3 +1766,21 @@ def test_the_totp_spec_cannot_observe_a_different_failure_than_it_registered(
             tmp_path, {TOTP_TITLE: _runtime_evidence_override(observed)}
         )
         assert receipt.status == "fail", observed
+
+
+def test_every_real_spec_screenshot_is_taken_in_its_owner_test() -> None:
+    import re
+
+    real_dir = Path(__file__).resolve().parents[2] / "cerebro/web/tests/e2e/real"
+    taken: dict[str, str] = {}
+    for spec in sorted(real_dir.glob("*.real.spec.ts")):
+        source = spec.read_text(encoding="utf-8")
+        tests = list(re.finditer(r"\btest\(\s*'([^']+)'", source))
+        for i, match in enumerate(tests):
+            end = tests[i + 1].start() if i + 1 < len(tests) else len(source)
+            for shot in re.finditer(
+                r"\bshot\(\s*page,\s*testInfo,\s*'([^']+)'", source[match.end() : end]
+            ):
+                taken[f"{shot.group(1)}.png"] = match.group(1)
+
+    assert taken == pb.SCREENSHOT_OWNER_BY_NAME
