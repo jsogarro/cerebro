@@ -120,6 +120,27 @@ MODEL_PRICING: dict[str, ModelPricing] = {
         output_usd_per_token=Decimal(0),
         max_output_tokens=4_000,
     ),
+    # OpenRouter default tier slugs (OPENROUTER_TIER_MAPPING):
+    # deepseek/deepseek-chat uses the published provider ceiling across
+    # OpenRouter's listed hosts (DeepInfra standard: $0.32 / $0.89 per 1M;
+    # StreamLake undiscounted: $0.286 / $1.143 per 1M, discounted $0.2574 /
+    # $1.029 per 1M) so reservations never under-price; max_output_tokens
+    # matches OpenRouterProvider.validate_request.
+    # Source: https://openrouter.ai/deepseek/deepseek-chat (checked 2026-12-27).
+    "deepseek/deepseek-chat": ModelPricing(
+        input_usd_per_token=Decimal("0.32") / Decimal(1_000_000),
+        output_usd_per_token=Decimal("1.143") / Decimal(1_000_000),
+        max_output_tokens=8_000,
+    ),
+    # anthropic/claude-sonnet-4.6 uses the published OpenRouter standard
+    # routing rate ($3.00 input / $15.00 output per 1M tokens);
+    # max_output_tokens matches OpenRouterProvider.validate_request.
+    # Source: https://openrouter.ai/anthropic/claude-sonnet-4.6 (checked 2026-12-27).
+    "anthropic/claude-sonnet-4.6": ModelPricing(
+        input_usd_per_token=Decimal("3.00") / Decimal(1_000_000),
+        output_usd_per_token=Decimal("15.00") / Decimal(1_000_000),
+        max_output_tokens=8_000,
+    ),
 }
 
 

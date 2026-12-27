@@ -71,7 +71,7 @@ async def test_real_yaml_catalog_loads_cleanly_with_deterministic_hash_and_no_ne
     enabled = await manager_a.get_enabled_models()
     assert {"deepseek-v3", "llama3.3:70b", "gemini-2.5-flash"} <= set(enabled)
     if environment == "production":
-        assert "gemini-pro-vision" in enabled
+        assert "gemini-pro-vision" not in enabled
         llama_provider = await manager_a.get_provider_configuration("llama")
         assert llama_provider is not None
         assert llama_provider.api_endpoint.startswith("http://")

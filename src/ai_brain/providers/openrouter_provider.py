@@ -22,6 +22,7 @@ from .base_provider import (
     ProviderHealthStatus,
     ProviderHttpError,
     log_sanitized_provider_error,
+    resolve_reported_usage,
 )
 
 if TYPE_CHECKING:
@@ -281,6 +282,17 @@ class OpenRouterProvider(BaseProvider):
         )
         return default_model
 
+    def resolve_model_name(
+        self, request: ModelRequest, model_name: str | None = None
+    ) -> str:
+        """Resolve the concrete OpenRouter model slug for a request."""
+        if model_name:
+            return model_name
+        # ModelRequest.metadata is a dataclass field(default_factory=dict), so
+        # it is always a dict — but tolerate metadata=None defensively.
+        metadata = request.metadata or {}
+        return self._select_model_from_tier(metadata.get("tier"))
+
     async def generate(
         self, request: ModelRequest, model_name: str | None = None
     ) -> ModelResponse:
@@ -301,17 +313,7 @@ class OpenRouterProvider(BaseProvider):
                 request, ValueError("Invalid request"), "validation_error"
             )
 
-        # ModelRequest.metadata is a dataclass field(default_factory=dict), so
-        # it is always a dict — but tolerate metadata=None defensively.
-        metadata = request.metadata or {}
-
-        # Determine model to use
-        if model_name:
-            # Explicit model override
-            selected_model = model_name
-        else:
-            # Map from optimization tier if available
-            selected_model = self._select_model_from_tier(metadata.get("tier"))
+        selected_model = self.resolve_model_name(request, model_name)
 
         start_time = datetime.now()
 
@@ -444,10 +446,19 @@ class OpenRouterProvider(BaseProvider):
         content = message.get("content", "")
 
         # Extract token usage
-        usage = response_data.get("usage", {})
-        prompt_tokens = usage.get("prompt_tokens", 0)
-        completion_tokens = usage.get("completion_tokens", 0)
-        total_tokens = usage.get("total_tokens", prompt_tokens + completion_tokens)
+        raw_usage = response_data.get("usage")
+        usage = raw_usage if isinstance(raw_usage, dict) else {}
+        reported_usage = resolve_reported_usage(
+            usage.get("prompt_tokens"),
+            usage.get("completion_tokens"),
+            usage.get("total_tokens"),
+            content=content,
+        )
+        usage_estimated = reported_usage is None
+        if reported_usage is None:
+            prompt_tokens, completion_tokens, total_tokens = 0, 0, 0
+        else:
+            prompt_tokens, completion_tokens, total_tokens = reported_usage
 
         cost = self._calculate_cost(prompt_tokens, completion_tokens, model_name)
 
@@ -465,6 +476,7 @@ class OpenRouterProvider(BaseProvider):
             completion_tokens=completion_tokens,
             prompt_tokens=prompt_tokens,
             total_tokens=total_tokens,
+            usage_estimated=usage_estimated,
             latency_ms=latency_ms,
             processing_time_ms=latency_ms,
             confidence_score=confidence,

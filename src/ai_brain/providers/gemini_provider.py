@@ -21,6 +21,7 @@ from .base_provider import (
     ProviderHealthStatus,
     ProviderHttpError,
     log_sanitized_provider_error,
+    resolve_reported_usage,
 )
 
 if TYPE_CHECKING:
@@ -228,15 +229,19 @@ class GeminiProvider(BaseProvider):
             end_time = datetime.now()
             latency_ms = int((end_time - start_time).total_seconds() * 1000)
 
-            usage_estimated = generated.total_tokens is None
-            if usage_estimated:
+            reported_usage = resolve_reported_usage(
+                generated.prompt_tokens,
+                generated.completion_tokens,
+                generated.total_tokens,
+                content=service_text,
+            )
+            usage_estimated = reported_usage is None
+            if reported_usage is None:
                 prompt_tokens = int(len(prompt.split()) * 1.3)
                 completion_tokens = int(len(service_text.split()) * 1.3)
                 total_tokens = prompt_tokens + completion_tokens
             else:
-                prompt_tokens = generated.prompt_tokens or 0
-                completion_tokens = generated.completion_tokens or 0
-                total_tokens = generated.total_tokens or 0
+                prompt_tokens, completion_tokens, total_tokens = reported_usage
 
             cost = self._calculate_cost(prompt_tokens, completion_tokens, model_name)
             confidence = self._calculate_confidence_score(service_text, request)

@@ -26,6 +26,7 @@ from .base_provider import (
     ProviderHttpError,
     ResponseFormat,
     log_sanitized_provider_error,
+    resolve_reported_usage,
 )
 
 logger = get_logger(__name__)
@@ -328,10 +329,19 @@ class DeepSeekProvider(BaseProvider):
         finish_reason = choices[0].get("finish_reason", "completed")
 
         # Extract usage information
-        usage = response_data.get("usage", {})
-        prompt_tokens = usage.get("prompt_tokens", 0)
-        completion_tokens = usage.get("completion_tokens", 0)
-        total_tokens = usage.get("total_tokens", prompt_tokens + completion_tokens)
+        raw_usage = response_data.get("usage")
+        usage = raw_usage if isinstance(raw_usage, dict) else {}
+        reported_usage = resolve_reported_usage(
+            usage.get("prompt_tokens"),
+            usage.get("completion_tokens"),
+            usage.get("total_tokens"),
+            content=content,
+        )
+        usage_estimated = reported_usage is None
+        if reported_usage is None:
+            prompt_tokens, completion_tokens, total_tokens = 0, 0, 0
+        else:
+            prompt_tokens, completion_tokens, total_tokens = reported_usage
 
         end_time = datetime.now()
         latency_ms = int((end_time - start_time).total_seconds() * 1000)
@@ -358,6 +368,7 @@ class DeepSeekProvider(BaseProvider):
             completion_tokens=completion_tokens,
             prompt_tokens=prompt_tokens,
             total_tokens=total_tokens,
+            usage_estimated=usage_estimated,
             latency_ms=latency_ms,
             processing_time_ms=latency_ms,  # Approximate for now
             confidence_score=confidence_score,

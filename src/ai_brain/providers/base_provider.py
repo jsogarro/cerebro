@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, TypeGuard
 
 import httpx
 import yaml  # type: ignore[import-untyped]
@@ -45,6 +45,31 @@ def _safe_error_token(value: object) -> str | None:
         if stripped and _SAFE_ERROR_TOKEN_RE.match(stripped):
             return stripped
     return None
+
+
+def _is_token_count(value: object) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def resolve_reported_usage(
+    prompt_tokens: object,
+    completion_tokens: object,
+    total_tokens: object,
+    *,
+    content: str,
+) -> tuple[int, int, int] | None:
+    """Return ``(prompt, completion, total)`` only for a complete, consistent breakdown."""
+    if not (
+        _is_token_count(prompt_tokens)
+        and _is_token_count(completion_tokens)
+        and _is_token_count(total_tokens)
+    ):
+        return None
+    if total_tokens <= 0 or prompt_tokens + completion_tokens != total_tokens:
+        return None
+    if content and completion_tokens == 0:
+        return None
+    return prompt_tokens, completion_tokens, total_tokens
 
 
 class ProviderHttpError(RuntimeError):
@@ -686,4 +711,5 @@ __all__ = [
     "ModelResponse",
     "ProviderHealthStatus",
     "ResponseFormat",
+    "resolve_reported_usage",
 ]

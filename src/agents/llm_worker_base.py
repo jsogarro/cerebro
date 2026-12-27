@@ -15,6 +15,7 @@ model answer.
 import hashlib
 import json
 import math
+from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal
@@ -542,6 +543,31 @@ class LLMWorkerAgentBase(BaseAgent):
             return None
         return ModelInvocationContext.for_ledger(ledger)
 
+    @staticmethod
+    def _resolve_routing_decision(
+        route: Any,
+        request: Any,
+        routing_decision: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Resolve an unspecified primary model once before pricing and dispatch."""
+        primary = routing_decision.get("primary_model")
+        if not isinstance(primary, dict) or primary.get("name"):
+            return routing_decision
+        providers = getattr(getattr(route.router, "registry", None), "providers", None)
+        if not isinstance(providers, Mapping):
+            return routing_decision
+        provider = providers.get(primary.get("provider"))
+        resolve = getattr(provider, "resolve_model_name", None)
+        if not callable(resolve):
+            return routing_decision
+        resolved_name = resolve(request, None)
+        if not isinstance(resolved_name, str) or not resolved_name:
+            return routing_decision
+        return {
+            **routing_decision,
+            "primary_model": {**primary, "name": resolved_name},
+        }
+
     async def _route_call(
         self,
         route: Any,
@@ -554,6 +580,9 @@ class LLMWorkerAgentBase(BaseAgent):
         A call with no governing context (legacy endpoints) is dispatched as it
         always was; it gets a typed result but no reservation or journal.
         """
+        effective_decision = self._resolve_routing_decision(
+            route, request, routing_decision
+        )
 
         async def call(remaining: float | None) -> Any:
             if remaining is not None:
@@ -562,7 +591,7 @@ class LLMWorkerAgentBase(BaseAgent):
                     getattr(request, "timeout_seconds", bound), bound
                 )
             return await route.router.route_and_generate(
-                request, routing_decision=routing_decision
+                request, routing_decision=effective_decision
             )
 
         ctx = self._invocation_context(task)
@@ -574,7 +603,7 @@ class LLMWorkerAgentBase(BaseAgent):
             call,
             estimated_tokens=prompt_tokens + request.max_tokens,
             price=self._call_price(
-                route, routing_decision, prompt_tokens, request.max_tokens
+                route, effective_decision, prompt_tokens, request.max_tokens
             ),
         )
 
