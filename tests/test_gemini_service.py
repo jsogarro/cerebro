@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from langchain_core.messages import AIMessage
 
 
 @pytest.fixture(autouse=True)
@@ -49,8 +50,7 @@ class TestGeminiService:
         `result.content`. The mock matches that contract.
         """
         mock_model = MagicMock()
-        mock_response = MagicMock()
-        mock_response.content = "mock response"
+        mock_response = AIMessage(content="mock response")
         mock_model.ainvoke = AsyncMock(return_value=mock_response)
         return mock_model
 
@@ -98,8 +98,7 @@ class TestGeminiService:
             value: int
 
         service = GeminiService(api_key="test-key")
-        bad = MagicMock()
-        bad.content = "not json"
+        bad = AIMessage(content="not json")
         mock_gemini_model.ainvoke.return_value = bad
         service.model = mock_gemini_model
 
@@ -114,8 +113,7 @@ class TestGeminiService:
         from src.services.gemini_service import GeminiService
 
         service = GeminiService(api_key="test-key")
-        message = MagicMock()
-        message.content = "text"
+        message = AIMessage(content="text")
         message.response_metadata = {"finish_reason": "MAX_TOKENS"}
         message.usage_metadata = {
             "input_tokens": 7,
@@ -145,8 +143,7 @@ class TestGeminiService:
         from src.services.gemini_service import GeminiService
 
         service = GeminiService(api_key="test-key", model_name="gemini-pro")
-        message = MagicMock()
-        message.content = "text"
+        message = AIMessage(content="text")
         message.usage_metadata = {
             "input_tokens": 7,
             "output_tokens": 3,
@@ -360,8 +357,7 @@ class TestGeminiService:
 
             async def fake_ainvoke(prompt, **call_kwargs):
                 calls.append((model_id, prompt, call_kwargs))
-                msg = MagicMock()
-                msg.content = f"from-{model_id}"
+                msg = AIMessage(content=f"from-{model_id}")
                 msg.response_metadata = {"finish_reason": "STOP"}
                 msg.usage_metadata = {
                     "input_tokens": 5,
@@ -416,8 +412,7 @@ class TestGeminiService:
             if model_id == "bad-model":
                 raise ValueError("invalid model")
             stub = MagicMock()
-            msg = MagicMock()
-            msg.content = f"from-{model_id}"
+            msg = AIMessage(content=f"from-{model_id}")
             msg.response_metadata = {"finish_reason": "STOP"}
             msg.usage_metadata = None
             stub.ainvoke = AsyncMock(return_value=msg)
@@ -452,10 +447,8 @@ class TestGeminiService:
             value: int
 
         service = GeminiService(api_key="test-key")
-        bad = MagicMock()
-        bad.content = "not json"
-        good = MagicMock()
-        good.content = '{"value": 7}'
+        bad = AIMessage(content="not json")
+        good = AIMessage(content='{"value": 7}')
         mock_gemini_model.ainvoke.side_effect = [bad, good]
         service.model = mock_gemini_model
 

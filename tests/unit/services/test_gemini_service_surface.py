@@ -208,14 +208,13 @@ async def test_generate_content_result_live_path_records_metrics() -> None:
     with patch("src.services.gemini_service.ChatGoogleGenerativeAI"):
         service = GeminiService(api_key="test-key", model_name="gemini-2.5-flash")
 
-    message = MagicMock()
-    message.content = "hello world"
-    message.response_metadata = {"finish_reason": "STOP"}
-    message.usage_metadata = {
-        "input_tokens": 11,
-        "output_tokens": 5,
-        "total_tokens": 16,
-    }
+    from langchain_core.messages import AIMessage
+
+    message = AIMessage(
+        content="hello world",
+        response_metadata={"finish_reason": "STOP"},
+        usage_metadata={"input_tokens": 11, "output_tokens": 5, "total_tokens": 16},
+    )
     stub_model = MagicMock()
     stub_model.ainvoke = AsyncMock(return_value=message)
     service.model = stub_model
@@ -237,3 +236,22 @@ async def test_generate_content_result_live_path_records_metrics() -> None:
     assert metrics.prompt_tokens == 11
     assert metrics.completion_tokens == 5
     assert metrics.success is True
+
+
+async def test_generate_content_result_joins_content_block_text() -> None:
+    # Gemini 2.5 replies arrive as a list of content blocks, not a string.
+    from langchain_core.messages import AIMessage
+
+    with patch("src.services.gemini_service.ChatGoogleGenerativeAI"):
+        service = GeminiService(api_key="test-key", model_name="gemini-2.5-flash")
+
+    message = AIMessage(
+        content=[{"type": "text", "text": '{"a": 1}', "extras": {"signature": "s"}}],
+        response_metadata={"finish_reason": "STOP"},
+    )
+    service.model = MagicMock(ainvoke=AsyncMock(return_value=message))
+
+    with patch("src.services.gemini_service.record_llm_call"):
+        result = await service.generate_content_result("ping")
+
+    assert result.content == '{"a": 1}'

@@ -79,7 +79,7 @@ async def test_multi_domain_routing_decision_unchanged_without_decomposer() -> N
     assert decision.optimization_result.primary_model.name == "deepseek-v3"
     assert [m.name for m in decision.optimization_result.fallback_models] == [
         "llama3.3:70b",
-        "gemini-pro",
+        "gemini-2.5-flash",
     ]
     assert decision.estimated_cost == pytest.approx(0.0039996)
     assert decision.estimated_latency_ms == 200
