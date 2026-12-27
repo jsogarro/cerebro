@@ -1,0 +1,346 @@
+"""Default research workflow searches DOI-bearing sources under host allowlists."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import httpx
+import pytest
+from sqlalchemy import event, select
+from sqlalchemy.ext.asyncio import (
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
+
+from src.agents.integrations.mcp_integration import MCPIntegration
+from src.agents.integrations.mcp_tool_specs import (
+    TOOL_ACADEMIC_SEARCH,
+    ResearchToolSet,
+)
+from src.agents.literature_review_agent import LiteratureReviewAgent
+from src.agents.tools.durable_audit import SessionToolAuditStore
+from src.agents.tools.mediation import ToolCallIdentity, build_tool_boundary
+from src.api.services.workflow_catalog import default_workflow_entries
+from src.core.acquisition.search_evidence import SearchEvidenceRecorder
+from src.core.acquisition.snapshots import FilesystemSnapshotStore
+from src.core.acquisition.work_identity import WorkIdentifierScheme
+from src.core.capabilities.issuer import PlanCapabilityIssuer
+from src.core.contracts import (
+    FallbackMode,
+    ProviderModelPolicy,
+    ProviderModelRoute,
+    WorkerAssignment,
+)
+from src.core.tools.outbound import (
+    ACADEMIC_SEARCH_OUTBOUND_HOSTS,
+    ARXIV_HOST,
+    CROSSREF_HOST,
+    DOI_HOST,
+    OPENALEX_HOST,
+    PUBMED_HOST,
+    SEMANTIC_SCHOLAR_HOST,
+    OutboundHostNotAllowedError,
+    checked_get,
+    require_allowed_outbound_host,
+)
+from src.mcp.tools.academic_search_tool import AcademicSearchTool
+from src.models.db.base import Base
+from src.models.db.work import Work, WorkIdentifier, WorkSnapshot
+from src.models.execution_authority import ExecutionAuthorityBinding
+from src.repositories.capability_repository import CapabilityRepository
+from tests.integration.wave4_helpers import seed_run_task_attempt
+
+ARXIV_XML = """<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>http://arxiv.org/abs/2401.00001</id>
+    <title>ArXiv Preprint Without DOI</title>
+    <summary>Preprint abstract for protein folding benchmarks.</summary>
+    <published>2024-01-10T00:00:00Z</published>
+    <author><name>Alice Preprint</name></author>
+  </entry>
+</feed>"""
+
+SEMANTIC_SCHOLAR_DOI = "10.1038/s41586-024-00001-1"
+PUBMED_DOI = "10.1056/NEJMoa2400002"
+PUBMED_DOI_CANONICAL = "10.1056/nejmoa2400002"
+
+
+def _default_workflow_binding(*, run_id: str) -> ExecutionAuthorityBinding:
+    (entry,) = default_workflow_entries()
+    now = datetime.now(UTC)
+    provider = entry.routing_policy.provider_allowlist[0]
+    return ExecutionAuthorityBinding.create_for_test(
+        authority_id="auth-default-research",
+        authority_version="1",
+        run_id=run_id,
+        workflow_definition_id=entry.workflow.workflow_definition_id,
+        routing_policy_id=entry.routing_policy.routing_policy_id,
+        strategy=entry.routing_policy.strategy,
+        collaboration_mode=entry.routing_policy.collaboration_mode,
+        domains=entry.domains,
+        supervisor_id=None,
+        supervisor_type=None,
+        workers=(
+            WorkerAssignment(
+                worker_id="worker-literature",
+                worker_type=entry.routing_policy.worker_types[0],
+                objective="Review scholarly sources",
+                output_schema={},
+                permission_scopes=entry.permission_scopes,
+                tool_allowlist=entry.tool_allowlist,
+                allowed_outbound_hosts=entry.allowed_outbound_hosts,
+            ),
+        ),
+        edges=(),
+        provider_model_policy=ProviderModelPolicy(
+            primary=ProviderModelRoute(provider=provider, model="test-model"),
+            fallback_mode=FallbackMode.FAIL_CLOSED,
+            fallbacks=(),
+            provider_allowlist=(provider,),
+            model_allowlist=("test-model",),
+        ),
+        budget=entry.budget_ceiling,
+        stop_conditions=("complete",),
+        evaluator_requirements=(),
+        deadline=now + timedelta(minutes=10),
+        compiled_at=now,
+    )
+
+
+def _mock_search_transport(captured: list[httpx.Request]) -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        host = request.url.host
+        if host == ARXIV_HOST:
+            return httpx.Response(200, text=ARXIV_XML)
+        if host == SEMANTIC_SCHOLAR_HOST:
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "paperId": "s2-paper-1",
+                            "title": "Semantic Scholar DOI Study",
+                            "abstract": "Peer-reviewed study with a Crossref DOI.",
+                            "authors": [{"name": "Carol S2"}],
+                            "year": 2024,
+                            "venue": "Nature",
+                            "citationCount": 42,
+                            "url": "https://www.semanticscholar.org/paper/s2-paper-1",
+                            "externalIds": {"DOI": SEMANTIC_SCHOLAR_DOI},
+                        }
+                    ]
+                },
+            )
+        if host == PUBMED_HOST:
+            if "esearch.fcgi" in request.url.path:
+                return httpx.Response(
+                    200, json={"esearchresult": {"idlist": ["39000001"]}}
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "result": {
+                        "39000001": {
+                            "title": "PubMed Clinical DOI Study",
+                            "abstract": "Clinical trial abstract with a Crossref DOI.",
+                            "authors": [{"name": "Bob Med"}],
+                            "pubdate": "2024 Feb",
+                            "source": "NEJM",
+                            "articleids": [
+                                {"idtype": "pubmed", "value": "39000001"},
+                                {"idtype": "doi", "value": PUBMED_DOI},
+                            ],
+                        }
+                    }
+                },
+            )
+        raise AssertionError(f"unexpected outbound host: {host}")
+
+    return httpx.MockTransport(handler)
+
+
+@pytest.mark.asyncio
+async def test_default_research_workflow_outbound_hosts_cover_search_and_deny_others() -> (
+    None
+):
+    (entry,) = default_workflow_entries()
+    assert entry.domains == ("research",)
+    assert set(ACADEMIC_SEARCH_OUTBOUND_HOSTS).issubset(entry.allowed_outbound_hosts)
+
+    binding = _default_workflow_binding(run_id="run-hosts-1")
+    grants = PlanCapabilityIssuer.issue(
+        binding,
+        run_id="run-hosts-1",
+        task_id="task-hosts-1",
+        issued_at=datetime.now(UTC) - timedelta(seconds=5),
+    )
+    (search_grant,) = [g for g in grants if g.tool_name == TOOL_ACADEMIC_SEARCH]
+    assert set(search_grant.allowed_hosts) == {
+        ARXIV_HOST,
+        SEMANTIC_SCHOLAR_HOST,
+        PUBMED_HOST,
+    }
+
+    for host in (ARXIV_HOST, SEMANTIC_SCHOLAR_HOST, PUBMED_HOST):
+        require_allowed_outbound_host(
+            f"https://{host}/probe",
+            declared_hosts=ACADEMIC_SEARCH_OUTBOUND_HOSTS,
+            allowed_hosts=search_grant.allowed_hosts,
+        )
+
+    captured: list[httpx.Request] = []
+    async with httpx.AsyncClient(transport=_mock_search_transport(captured)) as client:
+        for disallowed_host in (
+            "evil.example",
+            OPENALEX_HOST,
+            CROSSREF_HOST,
+            DOI_HOST,
+        ):
+            with pytest.raises(OutboundHostNotAllowedError):
+                await checked_get(
+                    client,
+                    f"https://{disallowed_host}/probe",
+                    declared_hosts=ACADEMIC_SEARCH_OUTBOUND_HOSTS,
+                    allowed_hosts=search_grant.allowed_hosts,
+                )
+    assert captured == []
+
+
+@pytest.mark.asyncio
+async def test_default_research_workflow_persists_s2_and_pubmed_dois_to_work_repository(
+    tmp_path: Any,
+) -> None:
+    (entry,) = default_workflow_entries()
+    org_id = uuid.UUID("00000000-0000-0000-0000-000000000412")
+    run_id = "run-doi-sources-1"
+    task_id = "task-doi-sources-1"
+    attempt_id = "attempt-doi-sources-1"
+
+    binding = _default_workflow_binding(run_id=run_id)
+    grants = PlanCapabilityIssuer.issue(
+        binding,
+        run_id=run_id,
+        task_id=task_id,
+        issued_at=datetime.now(UTC) - timedelta(seconds=5),
+    )
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'doi_sources.db'}")
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _enable_foreign_keys(dbapi_conn: Any, _record: Any) -> None:
+        cursor = dbapi_conn.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        session_factory = async_sessionmaker(
+            engine, class_=AsyncSession, expire_on_commit=False
+        )
+        async with session_factory() as session:
+            await seed_run_task_attempt(
+                session,
+                organization_id=org_id,
+                run_id=run_id,
+                task_id=task_id,
+                attempt_id=attempt_id,
+            )
+            cap_repo = CapabilityRepository(session)
+            for grant in grants:
+                await cap_repo.create_grant(grant, organization_id=org_id)
+            await session.commit()
+
+        captured: list[httpx.Request] = []
+        search_tool = AcademicSearchTool()
+        search_tool.client = httpx.AsyncClient(
+            transport=_mock_search_transport(captured)
+        )
+        try:
+            store = FilesystemSnapshotStore(root=tmp_path / "snapshots")
+            audit_store = SessionToolAuditStore(session_factory)
+            recorder = SearchEvidenceRecorder(
+                session_factory=session_factory, store=store
+            )
+            integration = MCPIntegration(
+                mcp_client=ResearchToolSet(academic_search=search_tool),
+                enable_fallback=False,
+                identity=ToolCallIdentity(run_id, task_id, attempt_id, str(org_id)),
+                boundary=build_tool_boundary(audit_store=audit_store),
+                grants=grants,
+                evidence_recorder=recorder,
+                source_recorder=recorder,
+                snapshot_store=store,
+            )
+            agent = LiteratureReviewAgent(config={"mcp_integration": integration})
+
+            result = await agent._search_academic_sources(
+                {"query": "protein folding", "domains": list(entry.domains)}
+            )
+        finally:
+            await search_tool.client.aclose()
+
+        assert result["success"] is True
+        assert result["databases_searched"] == [
+            "arxiv",
+            "semantic_scholar",
+            "pubmed",
+        ]
+        assert {req.url.host for req in captured} == {
+            ARXIV_HOST,
+            SEMANTIC_SCHOLAR_HOST,
+            PUBMED_HOST,
+        }
+        assert len(result["source_evidence"]["recorded"]) == 3
+
+        async with session_factory() as session:
+            doi_rows = (
+                (
+                    await session.execute(
+                        select(WorkIdentifier).where(
+                            WorkIdentifier.organization_id == org_id,
+                            WorkIdentifier.scheme == WorkIdentifierScheme.DOI.value,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            snapshot_rows = (
+                (
+                    await session.execute(
+                        select(WorkSnapshot).where(
+                            WorkSnapshot.organization_id == org_id
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            work_rows = (
+                (
+                    await session.execute(
+                        select(Work).where(Work.organization_id == org_id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+
+        assert {row.value for row in doi_rows} == {
+            SEMANTIC_SCHOLAR_DOI,
+            PUBMED_DOI_CANONICAL,
+        }
+        assert {row.provider for row in snapshot_rows} == {
+            "arxiv",
+            "semantic_scholar",
+            "pubmed",
+        }
+        assert len(work_rows) == 3
+    finally:
+        await engine.dispose()

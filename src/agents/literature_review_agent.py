@@ -2454,6 +2454,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             "physics": ["arxiv"],
             "engineering": ["arxiv"],
             "general": ["arxiv", "pubmed"],
+            "research": ["arxiv", "semantic_scholar", "pubmed"],
         }
 
         for domain in domains:
@@ -2462,8 +2463,8 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                 if key in domain_lower:
                     databases.extend(dbs)
 
-        # Remove duplicates and return
-        return list(set(databases))
+        # Preserve insertion order while deduplicating so boundary inputs stay deterministic.
+        return list(dict.fromkeys(databases))
 
     def _prepare_sources_for_analysis(
         self,
