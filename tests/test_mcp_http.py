@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import subprocess
 import sys
 import textwrap
@@ -139,6 +141,15 @@ async def seeded_db():
 
     factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     now = datetime(2026, 11, 27, 14, 0, 0, tzinfo=UTC)
+    report_text = json.dumps(
+        {
+            "summary": "Retrieval improves grounding.",
+            "sources": [{"title": "Paper", "abstract": "Text"}],
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    report_digest = hashlib.sha256(report_text.encode("utf-8")).hexdigest()
     async with factory() as session:
         session.add_all(
             [
@@ -185,10 +196,11 @@ async def seeded_db():
                     media_type="application/json",
                     status="final",
                     storage_uri="memory://artifacts/report-a",
-                    content_sha256="b" * 64,
+                    content_sha256=report_digest,
                     trust="derived_untrusted",
                     producer="direct-execution-service",
                     producer_kind="system",
+                    metadata_={"content": report_text},
                 ),
             ]
         )
