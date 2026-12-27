@@ -49,8 +49,27 @@ class TestAcademicSearchTool:
                 }
             }
 
+            # Third call - fetch abstracts XML
+            efetch_response = MagicMock()
+            efetch_response.status_code = 200
+            efetch_response.text = """<?xml version="1.0" ?>
+            <PubmedArticleSet>
+                <PubmedArticle>
+                    <MedlineCitation>
+                        <PMID>12345</PMID>
+                        <Article><Abstract><AbstractText>Vaccine study 1 abstract.</AbstractText></Abstract></Article>
+                    </MedlineCitation>
+                </PubmedArticle>
+                <PubmedArticle>
+                    <MedlineCitation>
+                        <PMID>67890</PMID>
+                        <Article><Abstract><AbstractText>Vaccine study 2 abstract.</AbstractText></Abstract></Article>
+                    </MedlineCitation>
+                </PubmedArticle>
+            </PubmedArticleSet>"""
+
             # Return different responses for each call
-            mock_get.side_effect = [search_response, summary_response]
+            mock_get.side_effect = [search_response, summary_response, efetch_response]
 
             result = await tool.execute(
                 query="COVID-19 vaccines", databases=["pubmed"], max_results=10
@@ -58,7 +77,8 @@ class TestAcademicSearchTool:
 
             assert result["success"]
             assert "results" in result
-            assert len(result["results"]) > 0
+            assert len(result["results"]) == 2
+            assert result["results"][0]["abstract"] == "Vaccine study 1 abstract."
             assert result["source"] == "pubmed"
 
     @pytest.mark.asyncio
@@ -130,6 +150,18 @@ class TestAcademicSearchTool:
             }
         }
 
+        pubmed_efetch_response = MagicMock()
+        pubmed_efetch_response.status_code = 200
+        pubmed_efetch_response.text = """<?xml version="1.0" ?>
+        <PubmedArticleSet>
+            <PubmedArticle>
+                <MedlineCitation>
+                    <PMID>777</PMID>
+                    <Article><Abstract><AbstractText>Marker PubMed abstract.</AbstractText></Abstract></Article>
+                </MedlineCitation>
+            </PubmedArticle>
+        </PubmedArticleSet>"""
+
         arxiv_response = MagicMock()
         arxiv_response.status_code = 200
         arxiv_response.text = f"""<?xml version="1.0"?>
@@ -143,12 +175,17 @@ class TestAcademicSearchTool:
             </entry>
         </feed>"""
 
+        def _dispatch(url: str, **_kwargs: object) -> MagicMock:
+            if "esearch.fcgi" in url:
+                return pubmed_esearch_response
+            if "esummary.fcgi" in url:
+                return pubmed_esummary_response
+            if "efetch.fcgi" in url:
+                return pubmed_efetch_response
+            return arxiv_response
+
         with patch("httpx.AsyncClient.get") as mock_get:
-            mock_get.side_effect = [
-                pubmed_esearch_response,
-                pubmed_esummary_response,
-                arxiv_response,
-            ]
+            mock_get.side_effect = _dispatch
 
             result = await tool.execute(
                 query="artificial intelligence",
@@ -157,7 +194,7 @@ class TestAcademicSearchTool:
             )
 
         assert result["success"]
-        assert mock_get.call_count == 3
+        assert mock_get.call_count == 4
         titles = [r["title"] for r in result["results"]]
         assert pubmed_marker in titles
         assert arxiv_marker in titles

@@ -218,7 +218,7 @@ Trust labels (`TrustClassification`) are ordered `trusted_control`, `application
 
 ## Research tools
 
-The three tool classes in `src/mcp/tools/` are `AcademicSearchTool`, `CitationTool` and `StatisticsTool`. `src/agents/integrations/mcp_tool_specs.py` binds them to their boundary `ToolSpec` definitions (`mcp.academic_search`, `mcp.format_citations`, `citation.resolve_doi`, `mcp.analyze_statistics`), enforcing closed input schemas, capability checks, deadlines, redaction, and audit logging.
+The three tool classes in `src/mcp/tools/` are `AcademicSearchTool`, `CitationTool` and `StatisticsTool`. `src/agents/integrations/mcp_tool_specs.py` binds them to their boundary `ToolSpec` definitions (`mcp.academic_search`, `mcp.format_citations`, `citation.resolve_doi`, `mcp.analyze_statistics`), enforcing closed input schemas, capability checks, deadlines, redaction, and audit logging. `AcademicSearchTool`'s PubMed provider fetches article metadata via `esearch.fcgi` and `esummary.fcgi` and then issues one batched `efetch.fcgi` XML request (`db=pubmed&rettype=abstract&retmode=xml`) through the same host-checked client to populate each hit's `abstract` (joining structured `AbstractText` sections with a space while preserving inline text, rejecting entity declarations and non-NLM DOCTYPEs, and degrading to empty abstracts if `efetch` fails).
 
 ## MCP server
 
