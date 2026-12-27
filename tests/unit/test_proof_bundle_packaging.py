@@ -1135,6 +1135,32 @@ def test_zip_scan_catches_unredacted_nested_resource_when_redaction_is_disabled(
     assert pb.select_upload_dir(publish) == publish / "diagnostic"
 
 
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("secret", ["registered-name-only", "crb_pat_unregistered"])
+def test_secret_in_trace_member_name_refuses_promotion(
+    tmp_path: Path, nested: bool, secret: str
+) -> None:
+    staging, publish = _build_green_staging(tmp_path)
+    (staging / "needles" / "names.txt").write_text("registered-name-only\n")
+    members: dict[str, bytes | str] = {f"resources/{secret}.json": "{}"}
+    if nested:
+        inner = _make_trace_zip(tmp_path / "inner.zip", members)
+        members = {"resources/inner.zip": inner.read_bytes()}
+    slug = pb.TRACE_SLUG_BY_TITLE[pb.COSTS_SEEDED_IDENTITY]
+    _make_trace_zip(
+        staging / "playwright" / "traces" / slug, _clean_trace_members(members)
+    )
+
+    rc = pb.finalize(
+        staging, publish, tier="offline", opener_fn=lambda _p: (True, "ok")
+    )
+
+    assert rc == 4
+    assert not (publish / "bundle").exists()
+    failure = json.loads((publish / "diagnostic" / "finalize-failure.json").read_text())
+    assert failure["reason"] == "secret_scan_failed"
+
+
 def test_compressed_inner_archive_and_unsupported_binary_members(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

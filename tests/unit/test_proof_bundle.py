@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import base64
 import json
+import uuid
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from scripts import proof_bundle as pb
 
@@ -1794,6 +1797,27 @@ def test_collect_registration_passwords_pass_the_server_rules() -> None:
         password = pb._collect_password()
         assert not rules._has_sequential_chars(password), password
         assert not rules._has_repeating_chars(password), password
+
+
+def test_collect_registration_accepts_letter_only_uuid_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.auth.models import RegisterRequest
+    from src.auth.password_service import PasswordService
+
+    fixed = uuid.UUID("abcdefab-cdef-4abc-8abc-abcdefabcdef")
+    monkeypatch.setattr(pb.uuid, "uuid4", lambda: fixed)
+    password = pb._collect_password()
+    RegisterRequest(
+        email="collector@example.com",
+        username="collector",
+        password=password,
+        confirm_password=password,
+        accept_terms=True,
+    )
+    rules = PasswordService.__new__(PasswordService)
+    assert not rules._has_sequential_chars(password)
+    assert not rules._has_repeating_chars(password)
 
 
 def test_a_rejected_collect_registration_is_recorded(tmp_path: Path) -> None:

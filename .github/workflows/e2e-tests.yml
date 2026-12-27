@@ -113,7 +113,7 @@ jobs:
         TRANSFORMERS_OFFLINE: '1'
       run: |
         set +e
-        timeout -k 15 345 pytest tests/e2e/ --no-cov \
+        python scripts/e2e_deadline.py -k 15 345 pytest tests/e2e/ --no-cov \
           --junit-xml="$PROOF_STAGING/junit/python-e2e.xml" -v
         echo $? > "$PROOF_STAGING/exit/python_e2e.code"
         exit 0
@@ -128,7 +128,7 @@ jobs:
         CI: 'true'
       run: |
         set +e
-        timeout -k 15 165 bash scripts/run_e2e_proof.sh --internal-phase playwright \
+        python scripts/e2e_deadline.py -k 15 165 bash scripts/run_e2e_proof.sh --internal-phase playwright \
           "$GITHUB_WORKSPACE/cerebro/web" "$PROOF_STAGING"
         echo $? > "$PROOF_STAGING/exit/playwright.code"
         exit 0
@@ -138,7 +138,7 @@ jobs:
       timeout-minutes: 3
       run: |
         set +e
-        timeout -k 15 60 python scripts/proof_bundle.py collect \
+        python scripts/e2e_deadline.py -k 15 60 python scripts/proof_bundle.py collect \
           --base-url "$BASE_URL" \
           --database-url "$E2E_DATABASE_URL" \
           --app-database-url "$E2E_APP_DATABASE_URL" \
@@ -146,7 +146,7 @@ jobs:
           --control-token "$E2E_CONTROL_TOKEN" \
           --staging "$PROOF_STAGING"
         echo $? > "$PROOF_STAGING/exit/collect.code"
-        timeout -k 15 30 docker compose -f docker-compose.yml -f docker-compose.e2e.yml logs --no-color \
+        python scripts/e2e_deadline.py -k 15 30 docker compose -f docker-compose.yml -f docker-compose.e2e.yml logs --no-color \
           > "$PROOF_STAGING/logs/docker-compose.log"
         echo $? > "$PROOF_STAGING/exit/compose_logs.code"
         exit 0
@@ -156,7 +156,7 @@ jobs:
       timeout-minutes: 4
       run: |
         set +e
-        timeout -k 15 165 scripts/verify_restore.sh > "$PROOF_STAGING/backup/verify_restore.log" 2>&1
+        python scripts/e2e_deadline.py -k 15 165 scripts/verify_restore.sh > "$PROOF_STAGING/backup/verify_restore.log" 2>&1
         rc=$?
         echo "$rc" > "$PROOF_STAGING/exit/restore_drill.code"
         printf '{"exit_code": %s}\n' "$rc" > "$PROOF_STAGING/backup/restore-receipt.json"
@@ -169,7 +169,7 @@ jobs:
       timeout-minutes: 3
       run: |
         set +e
-        timeout -k 15 105 python scripts/proof_bundle.py finalize \
+        python scripts/e2e_deadline.py -k 15 105 python scripts/proof_bundle.py finalize \
           --staging "$PROOF_STAGING" --publish "$PROOF_PUBLISH" \
           --tier offline --expect-clean-tree
         echo $? > "$PROOF_STAGING/exit/finalize.code"

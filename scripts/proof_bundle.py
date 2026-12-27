@@ -2032,11 +2032,12 @@ def _scan_zip_bytes(
         return
 
     with zf:
-        for info in zf.infolist():
+        for index, info in enumerate(zf.infolist()):
+            member_label = f"{label_prefix}!member[{index}]"
+            _scan_text_blob(member_label, info.filename, needles, hits)
             if info.is_dir():
                 continue
-            member_label = f"{label_prefix}!{info.filename}"
-            member_bytes = zf.read(info.filename)
+            member_bytes = zf.read(info)
             kind = _classify_zip_member(info.filename, member_bytes)
             if kind == "image":
                 hits.append(f"{member_label}: unexpected_image_in_zip")
@@ -3330,7 +3331,7 @@ async def _collect_ready_and_egress(
 def _collect_password() -> str:
     # Random hex alone can hold three sequential or repeated characters, which
     # registration rejects; an "x" between hex digits can form neither.
-    return "Proof!" + "x".join(uuid.uuid4().hex[:12])
+    return "Proof7!" + "x".join(uuid.uuid4().hex[:12])
 
 
 async def _collect_register_and_costs(
