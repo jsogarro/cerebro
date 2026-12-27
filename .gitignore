@@ -77,3 +77,8 @@ evals/out/
 
 # Local source snapshots (evidence)
 data/source_snapshots/
+
+# E2E stack runtime handoff and proof artifacts
+/.e2e-run/
+/proof-artifacts/
+/test-results/

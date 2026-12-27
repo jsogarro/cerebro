@@ -27,7 +27,7 @@ async def test_readiness_reports_qdrant():
 
 
 async def test_readiness_reports_grammar_checker():
-    assert (await _checks())["grammar"] in {"ok", "unavailable", "disabled"}
+    assert (await _checks())["grammar"] == "ok"
 
 
 async def test_readiness_reports_observed_provider_state():

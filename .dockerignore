@@ -49,3 +49,6 @@ node_modules/
 # uses selective `COPY src/` so tests/ never reaches the runtime image.
 
 data/source_snapshots/
+.e2e-run/
+proof-artifacts/
+test-results/

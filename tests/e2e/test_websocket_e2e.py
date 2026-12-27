@@ -15,14 +15,25 @@ Run with: pytest tests/e2e/test_websocket_e2e.py --no-cov -v
 
 import asyncio
 import contextlib
+import os
 import uuid
 
 import httpx
 import pytest
 from httpx_ws import WebSocketDisconnect, WebSocketUpgradeError, aconnect_ws
 
-BASE_URL = "http://localhost:8000"
-WS_BASE_URL = "ws://localhost:8000"
+BASE_URL = os.environ.get("BASE_URL", "http://localhost:8000")
+
+
+def _default_ws_url(base_url: str) -> str:
+    if base_url.startswith("https://"):
+        return "wss://" + base_url.removeprefix("https://")
+    if base_url.startswith("http://"):
+        return "ws://" + base_url.removeprefix("http://")
+    return base_url
+
+
+WS_BASE_URL = os.environ.get("WS_BASE_URL") or _default_ws_url(BASE_URL)
 # Password that passes all validation: upper, lower, digit, special, no common patterns
 VALID_PASSWORD = "Xy9!zAbCdEfG"
 

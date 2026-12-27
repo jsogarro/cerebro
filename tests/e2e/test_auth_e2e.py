@@ -11,12 +11,13 @@ These tests require docker-compose to be running:
 Run with: pytest tests/integration/test_auth_e2e.py --no-cov -v
 """
 
+import os
 import uuid
 
 import httpx
 import pytest
 
-BASE_URL = "http://localhost:8000"
+BASE_URL = os.environ.get("BASE_URL", "http://localhost:8000")
 # Password that passes all validation: upper, lower, digit, special, no common patterns
 VALID_PASSWORD = "Xy9!zAbCdEfG"
 

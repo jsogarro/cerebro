@@ -12,12 +12,6 @@ pytestmark = pytest.mark.e2e
 MANUSCRIPT = b"We was testing the claim. The result are clear.\n"
 
 
-def _missing(packet: str, what: str) -> pytest.MarkDecorator:
-    return pytest.mark.xfail(
-        strict=True, raises=AssertionError, reason=f"{packet}: {what}"
-    )
-
-
 async def test_manuscript_upload_is_stored(client, new_account):
     alice = await new_account("alice")
     response = await client.post(
@@ -32,7 +26,6 @@ async def test_manuscript_upload_is_stored(client, new_account):
     assert "text" not in body
 
 
-@_missing("P22", "LanguageTool sidecar is not wired in the e2e stack yet")
 async def test_grammar_findings_have_correct_slices(client, new_account):
     alice = await new_account("alice")
     uploaded = await client.post(

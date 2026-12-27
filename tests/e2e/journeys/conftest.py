@@ -4,7 +4,32 @@ import asyncpg
 import httpx
 import pytest
 
-from tests.e2e.journeys.harness import BASE_URL, DATABASE_DSN, Account, register
+from tests.e2e.journeys.harness import (
+    BASE_URL,
+    DATABASE_DSN,
+    STACK_ID,
+    Account,
+    control_headers,
+    register,
+)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _verify_stack_identity() -> None:
+    response = httpx.get(
+        f"{BASE_URL}/__e2e__/stack-id",
+        headers=control_headers(),
+        timeout=10.0,
+    )
+    if response.status_code != 200:
+        raise AssertionError(
+            f"stack identity probe failed ({response.status_code}): {response.text}"
+        )
+    actual = response.json().get("stack_id")
+    if actual != STACK_ID:
+        raise AssertionError(
+            f"connected to wrong e2e stack: expected {STACK_ID!r}, got {actual!r}"
+        )
 
 
 @pytest.fixture
