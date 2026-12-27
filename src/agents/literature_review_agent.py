@@ -2454,11 +2454,12 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             "physics": ["arxiv"],
             "engineering": ["arxiv"],
             "general": ["arxiv", "pubmed"],
-            "research": ["arxiv", "semantic_scholar", "pubmed"],
         }
 
         for domain in domains:
             domain_lower = domain.lower()
+            if domain_lower == "research":
+                databases.extend(["arxiv", "semantic_scholar", "pubmed"])
             for key, dbs in domain_mapping.items():
                 if key in domain_lower:
                     databases.extend(dbs)

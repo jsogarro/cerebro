@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -342,5 +343,279 @@ async def test_default_research_workflow_persists_s2_and_pubmed_dois_to_work_rep
             "pubmed",
         }
         assert len(work_rows) == 3
+    finally:
+        await engine.dispose()
+
+
+def _multi_hit_transport(hits_per_provider: int) -> httpx.MockTransport:
+    arxiv_entries = "".join(
+        f"""  <entry>
+    <id>http://arxiv.org/abs/2401.{i:05d}</id>
+    <title>ArXiv Paper {i}</title>
+    <summary>Abstract for arXiv paper {i} on protein folding.</summary>
+    <published>2024-01-10T00:00:00Z</published>
+    <author><name>Alice {i}</name></author>
+  </entry>"""
+        for i in range(1, hits_per_provider + 1)
+    )
+    arxiv_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<feed xmlns="http://www.w3.org/2005/Atom">'
+        f"{arxiv_entries}</feed>"
+    )
+    s2_data = [
+        {
+            "paperId": f"s2-paper-{i}",
+            "title": f"S2 DOI Study {i}",
+            "abstract": f"Abstract for S2 study {i} on protein folding.",
+            "authors": [{"name": f"Carol {i}"}],
+            "year": 2024,
+            "venue": "Nature",
+            "citationCount": 10 + i,
+            "url": f"https://www.semanticscholar.org/paper/s2-paper-{i}",
+            "externalIds": {"DOI": f"10.1038/s41586-024-{i:05d}-1"},
+        }
+        for i in range(1, hits_per_provider + 1)
+    ]
+    pmids = [f"3900000{i}" for i in range(1, hits_per_provider + 1)]
+    pubmed_result = {
+        pmid: {
+            "title": f"PubMed Study {idx}",
+            "abstract": f"Abstract for PubMed study {idx} on protein folding.",
+            "authors": [{"name": f"Bob {idx}"}],
+            "pubdate": "2024 Feb",
+            "source": "NEJM",
+            "articleids": [
+                {"idtype": "pubmed", "value": pmid},
+                {"idtype": "doi", "value": f"10.1056/NEJMoa240000{idx}"},
+            ],
+        }
+        for idx, pmid in enumerate(pmids, start=1)
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        if host == ARXIV_HOST:
+            return httpx.Response(200, text=arxiv_xml)
+        if host == SEMANTIC_SCHOLAR_HOST:
+            return httpx.Response(200, json={"data": s2_data})
+        if host == PUBMED_HOST:
+            if "esearch.fcgi" in request.url.path:
+                return httpx.Response(200, json={"esearchresult": {"idlist": pmids}})
+            return httpx.Response(200, json={"result": pubmed_result})
+        raise AssertionError(f"unexpected outbound host: {host}")
+
+    return httpx.MockTransport(handler)
+
+
+@pytest.mark.asyncio
+async def test_research_search_keeps_completed_providers_when_delayed_provider_times_out(
+    tmp_path: Any,
+) -> None:
+    (entry,) = default_workflow_entries()
+    org_id = uuid.UUID("00000000-0000-0000-0000-000000000413")
+    run_id = "run-doi-timeout-1"
+    task_id = "task-doi-timeout-1"
+    attempt_id = "attempt-doi-timeout-1"
+
+    binding = _default_workflow_binding(run_id=run_id)
+    grants = PlanCapabilityIssuer.issue(
+        binding,
+        run_id=run_id,
+        task_id=task_id,
+        issued_at=datetime.now(UTC) - timedelta(seconds=5),
+    )
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'timeout.db'}")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        session_factory = async_sessionmaker(
+            engine, class_=AsyncSession, expire_on_commit=False
+        )
+        async with session_factory() as session:
+            await seed_run_task_attempt(
+                session,
+                organization_id=org_id,
+                run_id=run_id,
+                task_id=task_id,
+                attempt_id=attempt_id,
+            )
+            cap_repo = CapabilityRepository(session)
+            for grant in grants:
+                await cap_repo.create_grant(grant, organization_id=org_id)
+            await session.commit()
+
+        pubmed_cancelled = False
+        never = asyncio.Event()
+
+        async def delayed_handler(request: httpx.Request) -> httpx.Response:
+            nonlocal pubmed_cancelled
+            host = request.url.host
+            if host == ARXIV_HOST:
+                return httpx.Response(200, text=ARXIV_XML)
+            if host == SEMANTIC_SCHOLAR_HOST:
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "paperId": "s2-paper-1",
+                                "title": "Semantic Scholar DOI Study",
+                                "abstract": "Peer-reviewed study with a Crossref DOI.",
+                                "authors": [{"name": "Carol S2"}],
+                                "year": 2024,
+                                "venue": "Nature",
+                                "citationCount": 42,
+                                "url": "https://www.semanticscholar.org/paper/s2-paper-1",
+                                "externalIds": {"DOI": SEMANTIC_SCHOLAR_DOI},
+                            }
+                        ]
+                    },
+                )
+            if host == PUBMED_HOST:
+                try:
+                    await never.wait()
+                except asyncio.CancelledError:
+                    pubmed_cancelled = True
+                    raise
+                raise AssertionError("unreachable")
+            raise AssertionError(f"unexpected outbound host: {host}")
+
+        search_tool = AcademicSearchTool()
+        search_tool.client = httpx.AsyncClient(
+            transport=httpx.MockTransport(delayed_handler)
+        )
+        try:
+            store = FilesystemSnapshotStore(root=tmp_path / "snapshots")
+            audit_store = SessionToolAuditStore(session_factory)
+            recorder = SearchEvidenceRecorder(
+                session_factory=session_factory, store=store
+            )
+            integration = MCPIntegration(
+                mcp_client=ResearchToolSet(academic_search=search_tool),
+                config={"tool_timeout_seconds": 0.2},
+                enable_fallback=False,
+                identity=ToolCallIdentity(run_id, task_id, attempt_id, str(org_id)),
+                boundary=build_tool_boundary(audit_store=audit_store),
+                grants=grants,
+                evidence_recorder=recorder,
+                source_recorder=recorder,
+                snapshot_store=store,
+            )
+            agent = LiteratureReviewAgent(config={"mcp_integration": integration})
+
+            result = await asyncio.wait_for(
+                agent._search_academic_sources(
+                    {"query": "protein folding", "domains": list(entry.domains)}
+                ),
+                timeout=2.0,
+            )
+        finally:
+            await search_tool.client.aclose()
+
+        assert result["success"] is True
+        assert pubmed_cancelled is True
+        assert result["databases_searched"] == ["arxiv", "semantic_scholar"]
+        assert {src["source"] for src in result["sources"]} == {
+            "arxiv",
+            "semantic_scholar",
+        }
+        assert len(result["source_evidence"]["recorded"]) == 2
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_research_search_enforces_aggregate_max_sources_before_recording_evidence(
+    tmp_path: Any,
+) -> None:
+    (entry,) = default_workflow_entries()
+    org_id = uuid.UUID("00000000-0000-0000-0000-000000000414")
+    run_id = "run-doi-cap-1"
+    task_id = "task-doi-cap-1"
+    attempt_id = "attempt-doi-cap-1"
+
+    binding = _default_workflow_binding(run_id=run_id)
+    grants = PlanCapabilityIssuer.issue(
+        binding,
+        run_id=run_id,
+        task_id=task_id,
+        issued_at=datetime.now(UTC) - timedelta(seconds=5),
+    )
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'cap.db'}")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        session_factory = async_sessionmaker(
+            engine, class_=AsyncSession, expire_on_commit=False
+        )
+        async with session_factory() as session:
+            await seed_run_task_attempt(
+                session,
+                organization_id=org_id,
+                run_id=run_id,
+                task_id=task_id,
+                attempt_id=attempt_id,
+            )
+            cap_repo = CapabilityRepository(session)
+            for grant in grants:
+                await cap_repo.create_grant(grant, organization_id=org_id)
+            await session.commit()
+
+        search_tool = AcademicSearchTool()
+        search_tool.client = httpx.AsyncClient(
+            transport=_multi_hit_transport(hits_per_provider=4)
+        )
+        try:
+            store = FilesystemSnapshotStore(root=tmp_path / "snapshots")
+            audit_store = SessionToolAuditStore(session_factory)
+            recorder = SearchEvidenceRecorder(
+                session_factory=session_factory, store=store
+            )
+            integration = MCPIntegration(
+                mcp_client=ResearchToolSet(academic_search=search_tool),
+                enable_fallback=False,
+                identity=ToolCallIdentity(run_id, task_id, attempt_id, str(org_id)),
+                boundary=build_tool_boundary(audit_store=audit_store),
+                grants=grants,
+                evidence_recorder=recorder,
+                source_recorder=recorder,
+                snapshot_store=store,
+            )
+            agent = LiteratureReviewAgent(config={"mcp_integration": integration})
+
+            result = await agent._search_academic_sources(
+                {
+                    "query": "protein folding",
+                    "domains": list(entry.domains),
+                    "max_sources": 5,
+                }
+            )
+        finally:
+            await search_tool.client.aclose()
+
+        assert result["success"] is True
+        assert len(result["sources"]) == 5
+        assert result["total_found"] == 5
+        assert len(result["source_evidence"]["recorded"]) == 5
+        assert {src["source"] for src in result["sources"]} == {
+            "arxiv",
+            "semantic_scholar",
+            "pubmed",
+        }
+
+        async with session_factory() as session:
+            work_rows = (
+                (
+                    await session.execute(
+                        select(Work).where(Work.organization_id == org_id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        assert len(work_rows) == 5
     finally:
         await engine.dispose()

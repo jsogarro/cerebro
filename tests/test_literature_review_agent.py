@@ -612,6 +612,26 @@ class TestDetermineDatabases:
 
         assert set(agent._determine_databases(domains)) == expected
 
+    @pytest.mark.parametrize(
+        ("domains", "expected"),
+        [
+            (["operations research"], ["arxiv"]),
+            (["Operations Research"], ["arxiv"]),
+            (["clinical research"], ["arxiv"]),
+            (["health research"], ["arxiv", "pubmed"]),
+            (["medicine research"], ["arxiv", "pubmed"]),
+            (["RESEARCH"], ["arxiv", "semantic_scholar", "pubmed"]),
+        ],
+    )
+    def test_compound_research_domains_do_not_match_research_entry(
+        self, domains: list[str], expected: list[str]
+    ) -> None:
+        from src.agents.literature_review_agent import LiteratureReviewAgent
+
+        agent = LiteratureReviewAgent()
+
+        assert agent._determine_databases(domains) == expected
+
     @pytest.mark.asyncio
     async def test_search_academic_sources_passes_doi_sources_for_research_domain(
         self,
