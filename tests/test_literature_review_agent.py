@@ -569,3 +569,85 @@ class TestToolPathSearchesForReal:
         assert result.output["sources_found"] == []
         assert result.status == "failed"
         assert result.output["error_code"] == "INSUFFICIENT_EVIDENCE"
+
+
+class TestDetermineDatabases:
+    """Domain-to-database routing for academic searches."""
+
+    @pytest.mark.parametrize("domain", ["research", "Research"])
+    def test_research_domain_searches_arxiv_semantic_scholar_and_pubmed(
+        self, domain: str
+    ) -> None:
+        from src.agents.literature_review_agent import LiteratureReviewAgent
+
+        agent = LiteratureReviewAgent()
+
+        assert agent._determine_databases([domain]) == [
+            "arxiv",
+            "semantic_scholar",
+            "pubmed",
+        ]
+
+    @pytest.mark.parametrize(
+        ("domains", "expected"),
+        [
+            ([], {"arxiv"}),
+            (["ai"], {"arxiv"}),
+            (["computer science"], {"arxiv"}),
+            (["physics"], {"arxiv"}),
+            (["engineering"], {"arxiv"}),
+            (["medicine"], {"arxiv", "pubmed"}),
+            (["health"], {"arxiv", "pubmed"}),
+            (["biology"], {"arxiv", "pubmed"}),
+            (["general"], {"arxiv", "pubmed"}),
+            (["finance"], {"arxiv"}),
+        ],
+    )
+    def test_other_domains_keep_existing_database_mapping(
+        self, domains: list[str], expected: set[str]
+    ) -> None:
+        from src.agents.literature_review_agent import LiteratureReviewAgent
+
+        agent = LiteratureReviewAgent()
+
+        assert set(agent._determine_databases(domains)) == expected
+
+    @pytest.mark.parametrize(
+        ("domains", "expected"),
+        [
+            (["operations research"], ["arxiv"]),
+            (["Operations Research"], ["arxiv"]),
+            (["clinical research"], ["arxiv"]),
+            (["health research"], ["arxiv", "pubmed"]),
+            (["medicine research"], ["arxiv", "pubmed"]),
+            (["RESEARCH"], ["arxiv", "semantic_scholar", "pubmed"]),
+        ],
+    )
+    def test_compound_research_domains_do_not_match_research_entry(
+        self, domains: list[str], expected: list[str]
+    ) -> None:
+        from src.agents.literature_review_agent import LiteratureReviewAgent
+
+        agent = LiteratureReviewAgent()
+
+        assert agent._determine_databases(domains) == expected
+
+    @pytest.mark.asyncio
+    async def test_search_academic_sources_passes_doi_sources_for_research_domain(
+        self,
+    ) -> None:
+        from src.agents.literature_review_agent import LiteratureReviewAgent
+
+        mcp = MagicMock()
+        mcp.search_academic_sources = AsyncMock(
+            return_value={"success": True, "sources": [], "total_found": 0}
+        )
+        agent = LiteratureReviewAgent(config={"mcp_integration": mcp})
+
+        await agent._search_academic_sources(
+            {"query": "protein folding", "domains": ["research"]}
+        )
+
+        mcp.search_academic_sources.assert_awaited_once()
+        call_kwargs = mcp.search_academic_sources.call_args.kwargs
+        assert call_kwargs["databases"] == ["arxiv", "semantic_scholar", "pubmed"]

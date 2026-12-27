@@ -4,6 +4,7 @@ The HTTP client is replaced by a recorder, so these assert what the adapters
 *send* and what they *keep* from the provider's body; nothing touches a network.
 """
 
+import asyncio
 import json
 from typing import Any
 
@@ -297,3 +298,194 @@ async def test_default_tool_set_forwards_filters_to_the_tool() -> None:
         "submittedDate:[202001010000 TO 999912312359]"
         in (http.requests[0][1]["search_query"])
     )
+
+
+async def test_multi_provider_search_runs_providers_concurrently() -> None:
+    """All requested providers must be in flight concurrently rather than serially."""
+    tool = AcademicSearchTool()
+    in_flight = 0
+    all_started = asyncio.Event()
+
+    class _BarrierHttp:
+        async def get(
+            self, url: str, params: dict[str, Any] | None = None
+        ) -> _Response:
+            nonlocal in_flight
+            del params
+            if "esummary.fcgi" not in url:
+                in_flight += 1
+                if in_flight == 3:
+                    all_started.set()
+                await asyncio.wait_for(all_started.wait(), timeout=0.5)
+            if "export.arxiv.org" in url:
+                return _Response(
+                    ATOM.format(entries=_entry("a1", "2024-01-01T00:00:00Z"))
+                )
+            if "api.semanticscholar.org" in url:
+                return _Response(
+                    {
+                        "data": [
+                            {
+                                "paperId": "s1",
+                                "title": "S2 Paper",
+                                "abstract": "S2 abstract",
+                                "year": 2024,
+                                "url": "https://www.semanticscholar.org/paper/s1",
+                                "externalIds": {"DOI": "10.1000/s1"},
+                            }
+                        ]
+                    }
+                )
+            if "esearch.fcgi" in url:
+                return _Response({"esearchresult": {"idlist": ["101"]}})
+            return _Response(
+                {
+                    "result": {
+                        "101": {
+                            "title": "PM Paper",
+                            "pubdate": "2024",
+                            "articleids": [{"idtype": "doi", "value": "10.1000/p1"}],
+                        }
+                    }
+                }
+            )
+
+    tool.client = _BarrierHttp()  # type: ignore[assignment]
+    result = await tool.execute(
+        query="gnn",
+        databases=["arxiv", "semantic_scholar", "pubmed"],
+        max_results=10,
+        timeout_seconds=1.0,
+    )
+
+    assert result["success"] is True
+    assert result["sources"] == ["arxiv", "semantic_scholar", "pubmed"]
+    assert {r["source"] for r in result["results"]} == {
+        "arxiv",
+        "semantic_scholar",
+        "pubmed",
+    }
+
+
+async def test_all_providers_timing_out_returns_failure() -> None:
+    tool = AcademicSearchTool()
+    never = asyncio.Event()
+
+    class _HangingHttp:
+        async def get(
+            self, url: str, params: dict[str, Any] | None = None
+        ) -> _Response:
+            del url, params
+            await never.wait()
+            raise AssertionError("unreachable")
+
+    tool.client = _HangingHttp()  # type: ignore[assignment]
+    result = await asyncio.wait_for(
+        tool.execute(
+            query="gnn",
+            databases=["arxiv", "pubmed"],
+            max_results=5,
+            timeout_seconds=0.05,
+        ),
+        timeout=0.5,
+    )
+
+    assert result["success"] is False
+    assert result["timed_out"] == ["arxiv", "pubmed"]
+
+
+async def test_multi_provider_search_caps_aggregate_results_across_providers() -> None:
+    tool = AcademicSearchTool()
+
+    class _MultiHitHttp:
+        async def get(
+            self, url: str, params: dict[str, Any] | None = None
+        ) -> _Response:
+            del params
+            if "export.arxiv.org" in url:
+                return _Response(
+                    ATOM.format(
+                        entries=_entry("a1", "2024-01-01T00:00:00Z")
+                        + _entry("a2", "2024-01-02T00:00:00Z")
+                        + _entry("a3", "2024-01-03T00:00:00Z")
+                    )
+                )
+            if "api.semanticscholar.org" in url:
+                return _Response(
+                    {
+                        "data": [
+                            {
+                                "paperId": f"s{i}",
+                                "title": f"S{i}",
+                                "abstract": f"Abs S{i}",
+                                "year": 2024,
+                                "url": f"https://www.semanticscholar.org/paper/s{i}",
+                                "externalIds": {"DOI": f"10.1000/s{i}"},
+                            }
+                            for i in (1, 2, 3)
+                        ]
+                    }
+                )
+            if "esearch.fcgi" in url:
+                return _Response({"esearchresult": {"idlist": ["1", "2", "3"]}})
+            return _Response(
+                {
+                    "result": {
+                        str(i): {
+                            "title": f"P{i}",
+                            "pubdate": "2024",
+                            "articleids": [{"idtype": "doi", "value": f"10.1000/p{i}"}],
+                        }
+                        for i in (1, 2, 3)
+                    }
+                }
+            )
+
+    tool.client = _MultiHitHttp()  # type: ignore[assignment]
+    result = await tool.execute(
+        query="gnn",
+        databases=["arxiv", "semantic_scholar", "pubmed"],
+        max_results=4,
+    )
+
+    assert result["success"] is True
+    assert result["total"] == 4
+    assert len(result["results"]) == 4
+    assert [r["source"] for r in result["results"]] == [
+        "arxiv",
+        "semantic_scholar",
+        "pubmed",
+        "arxiv",
+    ]
+
+
+async def test_integration_caps_results_from_custom_client_to_max_results() -> None:
+    class _OverReturningClient:
+        async def health_check(self) -> dict[str, str]:
+            return {"client": "healthy"}
+
+        async def search_academic(self, **_kwargs: Any) -> dict[str, Any]:
+            return {
+                "success": True,
+                "results": [
+                    {
+                        "id": f"id-{i}",
+                        "title": f"Paper {i}",
+                        "abstract": f"Abstract {i}",
+                        "url": f"https://arxiv.org/abs/2401.{i:05d}",
+                        "source": "arxiv",
+                    }
+                    for i in range(10)
+                ],
+            }
+
+    integration = MCPIntegration(
+        mcp_client=_OverReturningClient(), enable_fallback=False
+    )
+    result = await integration.search_academic_sources(
+        "gnn", databases=["arxiv"], max_results=3, identity=_IDENTITY
+    )
+
+    assert result["success"] is True
+    assert len(result["sources"]) == 3
+    assert result["total_found"] == 3
