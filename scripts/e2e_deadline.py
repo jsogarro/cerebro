@@ -8,6 +8,7 @@ import contextlib
 import os
 import signal
 import subprocess
+import time
 
 
 def _kill_group(proc: subprocess.Popen[bytes], sig: int) -> None:
@@ -19,6 +20,25 @@ def _kill_group(proc: subprocess.Popen[bytes], sig: int) -> None:
         if proc.poll() is None:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 proc.send_signal(sig)
+
+
+def _signal_group(pgid: int, sig: int) -> None:
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pgid, sig)
+
+
+def _group_gone(proc: subprocess.Popen[bytes], wait_seconds: float) -> bool:
+    end = time.monotonic() + wait_seconds
+    while True:
+        proc.poll()
+        try:
+            os.killpg(proc.pid, 0)
+        # macOS answers EPERM for a group left holding only exited processes.
+        except (ProcessLookupError, PermissionError):
+            return True
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.05)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -54,18 +74,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         rc = proc.wait(timeout=args.seconds)
     except subprocess.TimeoutExpired:
-        _kill_group(proc, signal.SIGTERM)
-        if args.kill_grace is not None and args.kill_grace > 0:
-            try:
-                proc.wait(timeout=args.kill_grace)
-            except subprocess.TimeoutExpired:
-                _kill_group(proc, signal.SIGKILL)
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    proc.wait(timeout=0.5)
-        else:
-            _kill_group(proc, signal.SIGKILL)
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                proc.wait(timeout=0.5)
+        # Escalate against the whole group: a descendant can outlive the
+        # command itself and keep writing after the deadline.
+        _signal_group(proc.pid, signal.SIGTERM)
+        if not _group_gone(proc, args.kill_grace or 0):
+            _signal_group(proc.pid, signal.SIGKILL)
+            _group_gone(proc, 0.5)
         return 124
 
     if rc < 0:

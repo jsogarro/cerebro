@@ -928,3 +928,22 @@ trap '__inject_finish_entry_signal' DEBUG
         assert any(a and a[0] == "down" for a in stack_calls), (
             f"SIG{sig_name} at finish entry skipped down: {stack_calls}"
         )
+
+
+def test_deadline_kills_descendants_that_outlive_the_command(tmp_path: Path) -> None:
+    # The command exits on SIGTERM; a child that ignores it must still be
+    # stopped before the deadline helper reports 124.
+    late = tmp_path / "late"
+    script = f'(trap "" TERM; sleep 2; echo late > "{late}") & wait'
+    deadline = Path(__file__).resolve().parents[2] / "scripts" / "e2e_deadline.py"
+
+    result = subprocess.run(
+        [sys.executable, str(deadline), "-k", "0.5", "0.3", "sh", "-c", script],
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    __import__("time").sleep(2.5)
+
+    assert result.returncode == 124
+    assert not late.exists()
