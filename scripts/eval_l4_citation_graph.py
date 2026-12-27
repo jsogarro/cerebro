@@ -456,6 +456,7 @@ async def _run_live_part_a(cfg: _LiveCheckConfig) -> dict[str, Any]:
                 artifacts=ArtifactRepository(session),
                 evidence=EvidenceRepository(session),
                 secret_provider=secret_provider,
+                clock=lambda: datetime.now(UTC),
             )
 
             per_paper: list[dict[str, Any]] = []
