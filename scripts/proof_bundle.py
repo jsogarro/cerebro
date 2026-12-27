@@ -201,6 +201,14 @@ TRACE_TEXT_EXTENSIONS: frozenset[str] = frozenset(
 )
 _PNG_METADATA_CHUNKS: frozenset[bytes] = frozenset({b"tEXt", b"zTXt", b"iTXt", b"eXIf"})
 _MAX_ZIP_DEPTH = 5
+_KNOWN_VALUE_ERROR_REASONS: frozenset[str] = frozenset(
+    {
+        "missing_control_needle",
+        "unsupported binary member in trace archive",
+        "zip nesting depth exceeded",
+        "unsupported binary allowlisted file",
+    }
+)
 _KNOWN_DIAGNOSTIC_DIRS: frozenset[str] = frozenset(
     {
         "junit",
@@ -666,6 +674,7 @@ class TraceRewriteResult:
     written: bool
     redactions: int = 0
     dropped_images: int = 0
+    dropped_binary: int = 0
     withheld_reason: str | None = None
 
 
@@ -1832,7 +1841,10 @@ def _sanitize_trace_member(
     ext = Path(filename).suffix.lower()
     if ext not in TRACE_TEXT_EXTENSIONS or b"\x00" in raw_bytes:
         raise ValueError("unsupported binary member in trace archive")
-    text = raw_bytes.decode("utf-8")
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("unsupported binary member in trace archive") from None
     if ext in {".trace", ".network"}:
         cleaned_text, count = _sanitize_ndjson_text(text, needles)
         return cleaned_text.encode("utf-8"), count
@@ -1851,12 +1863,14 @@ def _sanitize_trace_member(
 
 def _classify_zip_member(
     filename: str, member_bytes: bytes
-) -> Literal["image", "zip", "text"]:
+) -> Literal["image", "zip", "binary", "text"]:
     ext = Path(filename).suffix.lower()
     if ext in IMAGE_EXTENSIONS or _is_image_bytes(member_bytes):
         return "image"
     if ext == ".zip" or _is_zip_bytes(member_bytes):
         return "zip"
+    if ext not in TRACE_TEXT_EXTENSIONS:
+        return "binary"
     return "text"
 
 
@@ -1870,7 +1884,7 @@ def _inspect_zip_records(raw_zip: bytes, *, depth: int = 0) -> list[dict[str, An
                 continue
             member_bytes = zin.read(info.filename)
             kind = _classify_zip_member(info.filename, member_bytes)
-            if kind == "image":
+            if kind in {"image", "binary"}:
                 continue
             if kind == "zip":
                 records.extend(_inspect_zip_records(member_bytes, depth=depth + 1))
@@ -1882,12 +1896,13 @@ def _inspect_zip_records(raw_zip: bytes, *, depth: int = 0) -> list[dict[str, An
 
 def _rewrite_zip_bytes(
     raw_zip: bytes, needles: Sequence[str], *, depth: int = 0
-) -> tuple[bytes, int, int]:
+) -> tuple[bytes, int, int, int]:
     if depth > _MAX_ZIP_DEPTH:
         raise ValueError("zip nesting depth exceeded")
     out_buf = io.BytesIO()
     total_redactions = 0
     dropped_images = 0
+    dropped_binary = 0
     with (
         zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zin,
         zipfile.ZipFile(out_buf, "w", compression=zipfile.ZIP_DEFLATED) as zout,
@@ -1900,12 +1915,16 @@ def _rewrite_zip_bytes(
             if kind == "image":
                 dropped_images += 1
                 continue
+            if kind == "binary":
+                dropped_binary += 1
+                continue
             if kind == "zip":
-                inner_bytes, inner_red, inner_imgs = _rewrite_zip_bytes(
+                inner_bytes, inner_red, inner_imgs, inner_bins = _rewrite_zip_bytes(
                     member_bytes, needles, depth=depth + 1
                 )
                 total_redactions += inner_red
                 dropped_images += inner_imgs
+                dropped_binary += inner_bins
                 zout.writestr(info.filename, inner_bytes)
                 continue
             payload, count = _sanitize_trace_member(
@@ -1913,25 +1932,28 @@ def _rewrite_zip_bytes(
             )
             total_redactions += count
             zout.writestr(info.filename, payload)
-    return out_buf.getvalue(), total_redactions, dropped_images
+    return out_buf.getvalue(), total_redactions, dropped_images, dropped_binary
 
 
 def rewrite_trace_zip(
     src: Path, dst: Path, needles: Sequence[str]
 ) -> TraceRewriteResult:
-    """Rewrite a Playwright trace zip: withhold auth traces, drop images, strip headers & needles."""
+    """Rewrite a Playwright trace zip: withhold auth traces, drop images and binaries, strip headers & needles."""
     raw_zip = src.read_bytes()
     all_records = _inspect_zip_records(raw_zip)
     if has_auth_sequence(all_records):
         return TraceRewriteResult(written=False, withheld_reason="auth_sequence")
 
-    rewritten, total_redactions, dropped_images = _rewrite_zip_bytes(raw_zip, needles)
+    rewritten, total_redactions, dropped_images, dropped_binary = _rewrite_zip_bytes(
+        raw_zip, needles
+    )
     dst.parent.mkdir(parents=True, exist_ok=True)
     dst.write_bytes(rewritten)
     return TraceRewriteResult(
         written=True,
         redactions=total_redactions,
         dropped_images=dropped_images,
+        dropped_binary=dropped_binary,
     )
 
 
@@ -1982,8 +2004,7 @@ def _scan_zip_bytes(
                     member_label, member_bytes, needles, hits, depth=depth + 1
                 )
                 continue
-            ext = Path(info.filename).suffix.lower()
-            if ext not in TRACE_TEXT_EXTENSIONS or b"\x00" in member_bytes:
+            if kind == "binary" or b"\x00" in member_bytes:
                 hits.append(f"{member_label}: unsupported_binary_member")
                 continue
             try:
@@ -2284,6 +2305,7 @@ def _write_finalize_failure(
     *,
     needles: Sequence[str] = (),
     error_type: str | None = None,
+    error_reason: str | None = None,
     hit_count: int | None = None,
     hit_categories: Sequence[str] = (),
 ) -> None:
@@ -2298,6 +2320,8 @@ def _write_finalize_failure(
     }
     if error_type:
         payload["error_type"] = error_type
+    if error_reason:
+        payload["error_reason"] = error_reason
     if hit_count is not None:
         payload["hit_count"] = hit_count
     if hit_categories:
@@ -3191,9 +3215,14 @@ def finalize(
         files_info = _list_tree_sizes(sanitized_tmp) if sanitized_tmp.exists() else []
         if sanitized_tmp.exists():
             shutil.rmtree(sanitized_tmp, ignore_errors=True)
+        fixed_error_reason = (
+            str(exc)
+            if type(exc) is ValueError and str(exc) in _KNOWN_VALUE_ERROR_REASONS
+            else None
+        )
         reason = (
             "missing_control_needle"
-            if isinstance(exc, ValueError) and str(exc) == "missing_control_needle"
+            if fixed_error_reason == "missing_control_needle"
             else "packaging_error"
         )
         _write_finalize_failure(
@@ -3201,6 +3230,7 @@ def finalize(
             reason,
             files=files_info,
             error_type=exc.__class__.__name__,
+            error_reason=fixed_error_reason,
         )
         return 4
     else:

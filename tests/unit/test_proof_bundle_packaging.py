@@ -1159,7 +1159,8 @@ def test_compressed_inner_archive_and_unsupported_binary_members(
     assert any("needle" in h or "pat_prefix" in h for h in hits), hits
     assert any("image" in h for h in hits), hits
 
-    # Unsupported binary member in trace must be rejected by scan_tree and finalize
+    # Unrewritten binary member in sanitized tree is still flagged by scan_tree,
+    # while finalize drops non-text binary members so they are never published.
     bin_scan_dir = tmp_path / "bin_scan"
     _make_trace_zip(
         bin_scan_dir / "outer.zip",
@@ -1179,8 +1180,26 @@ def test_compressed_inner_archive_and_unsupported_binary_members(
         tier="offline",
         opener_fn=lambda _p: (True, "ok"),
     )
-    assert rc_bin == 4
-    assert not (publish_bin / "bundle").exists()
+    assert rc_bin == 0
+    with zipfile.ZipFile(
+        publish_bin / "bundle" / "playwright" / "traces" / costs_slug, "r"
+    ) as zf:
+        assert "resources/payload.bin" not in zf.namelist()
+
+    # A member claiming a text extension but containing a NUL is still refused.
+    staging_nul, publish_nul = _build_green_staging(tmp_path / "run_nul_text")
+    _make_trace_zip(
+        staging_nul / "playwright" / "traces" / costs_slug,
+        _clean_trace_members({"resources/payload.json": b"\x00\x01\x02\xffbinary"}),
+    )
+    rc_nul = pb.finalize(
+        staging_nul,
+        publish_nul,
+        tier="offline",
+        opener_fn=lambda _p: (True, "ok"),
+    )
+    assert rc_nul == 4
+    assert not (publish_nul / "bundle").exists()
 
     # Compressed inner archive with redaction disabled must fail finalize with exit 4
     staging_inner, publish_inner = _build_green_staging(
@@ -1692,3 +1711,168 @@ def test_control_needle_is_read_once_during_finalize(
     )
     assert rc == 0
     assert reads == 1
+
+
+def test_real_shaped_playwright_trace_drops_binaries_redacts_text_and_passes_finalize(
+    tmp_path: Path,
+) -> None:
+    fixture_path = REPO_ROOT / "tests" / "fixtures" / "real_shaped_playwright_trace.zip"
+    assert fixture_path.is_file()
+
+    rewritten_dir = tmp_path / "rewritten"
+    rewritten_zip = rewritten_dir / "trace.zip"
+    res = pb.rewrite_trace_zip(fixture_path, rewritten_zip, needles=[SYNTH_PASSWORD])
+
+    assert res.written is True
+    assert res.dropped_images == 1
+    assert res.dropped_binary == 4
+    assert res.redactions > 0
+
+    with zipfile.ZipFile(rewritten_zip, "r") as zf:
+        names = set(zf.namelist())
+        assert {
+            "test.trace",
+            "0-trace.trace",
+            "0-trace.network",
+            "0-trace.stacks",
+            "resources/src@a1b2c3d4e5f60718293a4b5c6d7e8f9012345678.txt",
+            "resources/1111111111111111111111111111111111111111.html",
+            "resources/2222222222222222222222222222222222222222.css",
+            "resources/3333333333333333333333333333333333333333.js",
+            "resources/4444444444444444444444444444444444444444.svg",
+            "resources/5555555555555555555555555555555555555555.json",
+        } == names
+        joined = "\n".join(zf.read(n).decode("utf-8") for n in sorted(names))
+        for secret in (
+            SYNTH_PASSWORD,
+            "opaque-fixture-cookie-123",
+            "opaque-fixture-auth-456",
+            "txt-header-secret-789",
+            "json-cookie-secret-321",
+        ):
+            assert secret not in joined
+
+    assert pb.scan_tree(rewritten_dir, needles=[SYNTH_PASSWORD]) == []
+
+    staging, publish = _build_green_staging(tmp_path / "finalize_real_trace")
+    costs_slug = pb.TRACE_SLUG_BY_TITLE[pb.COSTS_SEEDED_IDENTITY]
+    shutil.copy2(fixture_path, staging / "playwright" / "traces" / costs_slug)
+
+    opened_slugs: list[str] = []
+
+    def _check_opened_trace(paths: list[Path] | tuple[Path, ...]) -> tuple[bool, str]:
+        for path in paths:
+            opened_slugs.append(path.name)
+            with zipfile.ZipFile(path, "r") as zf:
+                member_names = set(zf.namelist())
+                if path.name == costs_slug:
+                    assert "test.trace" in member_names
+                    assert "0-trace.trace" in member_names
+                    events = [
+                        json.loads(line)
+                        for line in zf.read("0-trace.trace")
+                        .decode("utf-8")
+                        .splitlines()
+                        if line.strip()
+                    ]
+                    assert any(ev.get("type") == "context-options" for ev in events)
+                    assert any(ev.get("type") == "before" for ev in events)
+        return True, "ok"
+
+    rc = pb.finalize(
+        staging,
+        publish,
+        tier="offline",
+        opener_fn=_check_opened_trace,
+    )
+    assert rc == 0
+    assert costs_slug in opened_slugs
+    published_trace = publish / "bundle" / "playwright" / "traces" / costs_slug
+    assert published_trace.is_file()
+    with zipfile.ZipFile(published_trace, "r") as zf:
+        assert not any(
+            Path(name).suffix.lower() in {".woff2", ".dat", ".bin", ".jpeg", ""}
+            for name in zf.namelist()
+        )
+
+
+def test_text_extension_member_with_nul_and_fixed_value_error_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    costs_slug = pb.TRACE_SLUG_BY_TITLE[pb.COSTS_SEEDED_IDENTITY]
+
+    # 1. Text extension containing NUL byte is refused with fixed error_reason (no member/content leak)
+    staging_nul, publish_nul = _build_green_staging(tmp_path / "nul_in_text")
+    _make_trace_zip(
+        staging_nul / "playwright" / "traces" / costs_slug,
+        _clean_trace_members(
+            {"resources/SECRET_MEMBER_NUL.json": b'{"ok":true}\x00SECRET_NUL_CONTENT'}
+        ),
+    )
+    rc_nul = pb.finalize(
+        staging_nul,
+        publish_nul,
+        tier="offline",
+        opener_fn=lambda _p: (True, "ok"),
+    )
+    assert rc_nul == 4
+    assert not (publish_nul / "bundle").exists()
+    diag_nul_text = (publish_nul / "diagnostic" / "finalize-failure.json").read_text(
+        encoding="utf-8"
+    )
+    assert "SECRET_MEMBER_NUL" not in diag_nul_text
+    assert "SECRET_NUL_CONTENT" not in diag_nul_text
+    diag_nul = json.loads(diag_nul_text)
+    assert diag_nul["reason"] == "packaging_error"
+    assert diag_nul["error_type"] == "ValueError"
+    assert diag_nul["error_reason"] == "unsupported binary member in trace archive"
+
+    # 2. Nested zip exceeding max depth records its fixed ValueError reason
+    staging_depth, publish_depth = _build_green_staging(tmp_path / "deep_zip")
+    import io
+
+    payload = b'{"ok":true}'
+    for idx in range(pb._MAX_ZIP_DEPTH + 2):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(f"level{idx}.json" if idx == 0 else f"level{idx}.zip", payload)
+        payload = buf.getvalue()
+    (staging_depth / "playwright" / "traces" / costs_slug).write_bytes(payload)
+    rc_depth = pb.finalize(
+        staging_depth,
+        publish_depth,
+        tier="offline",
+        opener_fn=lambda _p: (True, "ok"),
+    )
+    assert rc_depth == 4
+    diag_depth = json.loads(
+        (publish_depth / "diagnostic" / "finalize-failure.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert diag_depth["reason"] == "packaging_error"
+    assert diag_depth["error_type"] == "ValueError"
+    assert diag_depth["error_reason"] == "zip nesting depth exceeded"
+
+    # 3. Arbitrary non-constant ValueError message must NOT be recorded in error_reason
+    staging_arb, publish_arb = _build_green_staging(tmp_path / "arb_value_error")
+
+    def _arb_boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise ValueError("unexpected secret=SECRET_ARBITRARY_VALUE_ERROR")
+
+    monkeypatch.setattr(pb, "rewrite_trace_zip", _arb_boom)
+    rc_arb = pb.finalize(
+        staging_arb,
+        publish_arb,
+        tier="offline",
+        opener_fn=lambda _p: (True, "ok"),
+    )
+    assert rc_arb == 4
+    diag_arb_text = (publish_arb / "diagnostic" / "finalize-failure.json").read_text(
+        encoding="utf-8"
+    )
+    assert "SECRET_ARBITRARY_VALUE_ERROR" not in diag_arb_text
+    diag_arb = json.loads(diag_arb_text)
+    assert diag_arb["reason"] == "packaging_error"
+    assert diag_arb["error_type"] == "ValueError"
+    assert "error_reason" not in diag_arb
