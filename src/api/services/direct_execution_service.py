@@ -165,7 +165,7 @@ from .execution_authority_resolver import (
     serialize_execution_authority_binding,
     tenant_owns_authority,
 )
-from .run_read_service import public_report_content, public_report_text
+from .run_read_service import public_execution_errors, public_report_text
 from .workflow_catalog import ExecutableWorkflowCatalog
 
 logger = get_logger()
@@ -4092,12 +4092,14 @@ class DirectExecutionService:
             return None
 
         if execution.status == "completed":
-            return cast(
-                dict[str, Any] | None,
-                public_report_content(execution.final_output),
-            )
+            return execution.final_output
         elif execution.status == "failed":
-            return {"error": "Execution failed", "details": execution.errors}
+            return {
+                "error": "Execution failed",
+                "details": public_execution_errors(
+                    execution.errors, failure_code=execution.failure_code
+                ),
+            }
         else:
             return {
                 "status": execution.status,

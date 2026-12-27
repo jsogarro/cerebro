@@ -348,7 +348,12 @@ async def test_run_detail_shows_verifier_rounds(client, db, new_account):
         f"/api/v1/research/projects/{project_id}/results", headers=alice.headers
     )
     assert proj_durable_resp.status_code == 200, proj_durable_resp.text
-    assert "artifact_id" in proj_durable_resp.json(), proj_durable_resp.json()
+    proj_durable_body = proj_durable_resp.json()
+    assert "artifact_id" in proj_durable_body, proj_durable_body
+    assert set(proj_durable_body["results"].get("verification", {})) == {
+        "draft",
+        "synthesis",
+    }, proj_durable_body
     assert planted_issue not in proj_durable_resp.text, (
         f"GET /research/projects/{project_id}/results (durable) leaked issue text"
     )
@@ -364,7 +369,18 @@ async def test_run_detail_shows_verifier_rounds(client, db, new_account):
         f"/api/v1/research/projects/{project_id}/results", headers=alice.headers
     )
     assert proj_fallback_resp.status_code == 200, proj_fallback_resp.text
-    assert "artifact_id" not in proj_fallback_resp.json(), proj_fallback_resp.json()
+    proj_fallback_body = proj_fallback_resp.json()
+    assert "artifact_id" not in proj_fallback_body, proj_fallback_body
+    # A verified plan run populates execution.agent_results with worker output
+    # (no verification map) and adds verification only to final_output, so the
+    # fallback route selects agent_results here. The final_output fallback case
+    # (empty agent_results with a verification map in final_output) is unreachable
+    # from this live run and is covered in unit tests
+    # (test_project_results_final_output_fallback_projects_verification_map).
+    assert set(proj_fallback_body["results"]) == {"draft", "synthesis"}, (
+        proj_fallback_body
+    )
+    assert "verification" not in proj_fallback_body["results"], proj_fallback_body
     assert planted_issue not in proj_fallback_resp.text, (
         f"GET /research/projects/{project_id}/results (fallback) leaked issue text"
     )
@@ -434,6 +450,8 @@ async def test_run_detail_shows_verifier_rounds(client, db, new_account):
         }
     assert report_artifact["content_projection"] == "public"
     assert report_artifact["content_sha256"] == stored_sha256
+    assert exec_results_resp.json()["verification"] == projected_verification
+    assert mcp_payload["results"]["verification"] == projected_verification
 
     # Terminal event in event-history carries the same projected rounds.
     terminal_event = next(

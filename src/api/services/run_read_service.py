@@ -12,12 +12,15 @@ import binascii
 import hashlib
 import json
 import uuid
+from collections import deque
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.core.claims.materiality import ClaimInventory, MaterialClaim, build_inventory
 from src.core.claims.run_provenance import (
     build_run_provenance,
     load_run_provenance_records,
@@ -59,12 +62,36 @@ _PUBLIC_REASONS = frozenset(
 )
 _GENERIC_FAILURE = "execution failed"
 _FREE_TEXT_KEYS = frozenset({"error", "errors", "details", "detail", "exception"})
+_PUBLIC_FAILURE_CODES = frozenset(
+    {
+        "BUDGET_EXCEEDED",
+        "DEADLINE_EXCEEDED",
+        "PLAN_PROVIDER_UNAVAILABLE",
+        "PROCESS_INTERRUPTED",
+        "TASK_TIMEOUT",
+        "VERIFIER_FAILED",
+        "VERIFIER_TIMEOUT",
+        "WORKER_FAILED",
+    }
+)
 
 
 def public_reason(reason: str | None) -> str | None:
     if reason is None or reason in _PUBLIC_REASONS:
         return reason
     return _GENERIC_FAILURE
+
+
+def public_execution_errors(
+    errors: object, *, failure_code: object = None
+) -> list[str]:
+    """Return an allowlisted failure code or generic message; never raw error text."""
+    if isinstance(failure_code, str) and failure_code in _PUBLIC_FAILURE_CODES:
+        return [failure_code]
+    has_errors = isinstance(errors, (list, tuple)) and len(errors) > 0
+    if has_errors or (isinstance(failure_code, str) and bool(failure_code)):
+        return [_GENERIC_FAILURE]
+    return []
 
 
 def public_verifier_rounds(value: object) -> list[dict[str, object]]:
@@ -357,12 +384,12 @@ def _limit(limit: int | None) -> int:
     return min(max(limit or DEFAULT_PAGE, 1), MAX_PAGE)
 
 
-def _claim_support_view(row: Any) -> ClaimSupportView:
+def _claim_support_view(row: Any, *, claim_id: str | None = None) -> ClaimSupportView:
     return ClaimSupportView(
         claim_support_id=row.claim_support_id,
         run_id=row.run_id,
         artifact_id=row.artifact_id,
-        claim_id=row.claim_id,
+        claim_id=claim_id if claim_id is not None else row.claim_id,
         claim_text=row.claim_text,
         status=row.status,
         evidence_ids=list(row.evidence_ids or ()),
@@ -375,7 +402,7 @@ def _claim_support_view(row: Any) -> ClaimSupportView:
     )
 
 
-def _verified_report_content(artifact: Any) -> Any | None:
+def _verified_report_raw_and_parsed(artifact: Any) -> tuple[str, Any] | None:
     if (
         artifact.kind != RESEARCH_REPORT_ARTIFACT_KIND
         or artifact.status == ArtifactStatus.INVALIDATED.value
@@ -391,9 +418,126 @@ def _verified_report_content(artifact: Any) -> Any | None:
     if hashlib.sha256(raw_bytes).hexdigest() != artifact.content_sha256:
         return None
     try:
-        return json.loads(raw_content)
+        return raw_content, json.loads(raw_content)
     except ValueError:
         return None
+
+
+def _verified_report_content(artifact: Any) -> Any | None:
+    verified = _verified_report_raw_and_parsed(artifact)
+    return verified[1] if verified is not None else None
+
+
+def match_claim_rows_to_public_inventory(
+    claim_rows: Sequence[Any],
+    *,
+    public_inventory: ClaimInventory,
+    original_text: str,
+    public_text: str,
+) -> dict[str, Any]:
+    """Align persisted claim-support rows to a digest-verified public inventory.
+
+    Direct matches require both ``claim_id`` and ``claim_text`` to agree with
+    the public inventory. When report projection shortened the canonical JSON,
+    historical rows whose ``claim_id`` came from the unprojected text are
+    resolved against the verified original inventory and matched by surviving
+    claim text in document order so shifted claims keep their evidence without
+    allowing offset collisions or verifier text to pass through.
+    """
+    public_by_id = {claim.claim_id: claim for claim in public_inventory.claims}
+    matched: dict[str, Any] = {}
+    remaining: list[Any] = []
+    for row in claim_rows:
+        pub_claim = public_by_id.get(row.claim_id)
+        if pub_claim is not None and pub_claim.text == row.claim_text:
+            matched[pub_claim.claim_id] = row
+        else:
+            remaining.append(row)
+
+    if not remaining or public_text == original_text:
+        return matched
+
+    original_inventory = build_inventory(
+        artifact_id=public_inventory.artifact_id,
+        artifact_kind=public_inventory.artifact_kind,
+        source=original_text,
+    )
+    original_by_id = {claim.claim_id: claim for claim in original_inventory.claims}
+    unmatched_public_by_text: dict[str, deque[MaterialClaim]] = {}
+    for claim in public_inventory.claims:
+        if claim.claim_id not in matched:
+            unmatched_public_by_text.setdefault(claim.text, deque()).append(claim)
+
+    historical: list[tuple[int, MaterialClaim, Any]] = []
+    for row in remaining:
+        orig_claim = original_by_id.get(row.claim_id)
+        if orig_claim is not None and orig_claim.text == row.claim_text:
+            historical.append((orig_claim.span[0], orig_claim, row))
+
+    for _, orig_claim, row in sorted(historical, key=lambda item: item[0]):
+        candidates = unmatched_public_by_text.get(orig_claim.text)
+        if candidates:
+            pub_claim = candidates.popleft()
+            matched[pub_claim.claim_id] = row
+
+    return matched
+
+
+def _public_claim_rows_for_artifact(
+    artifact: Any, rows: Sequence[Any]
+) -> list[tuple[str, Any]]:
+    if artifact.kind != RESEARCH_REPORT_ARTIFACT_KIND:
+        return [(row.claim_id, row) for row in rows]
+    if artifact.status == ArtifactStatus.INVALIDATED.value:
+        return []
+    metadata = artifact.metadata_ if isinstance(artifact.metadata_, dict) else {}
+    raw_content = metadata.get("content")
+    if raw_content is None and "verification_rounds" not in metadata:
+        return [(row.claim_id, row) for row in rows]
+    verified = _verified_report_raw_and_parsed(artifact)
+    if verified is None:
+        return []
+    raw_text, parsed = verified
+    if not (isinstance(parsed, dict) and "verification" in parsed):
+        return [
+            (row.claim_id, row)
+            for row in rows
+            if isinstance(row.claim_text, str) and row.claim_text in raw_text
+        ]
+    public_text = public_report_text(raw_text)
+    public_inventory = build_inventory(
+        artifact_id=artifact.artifact_id,
+        artifact_kind=artifact.kind,
+        source=public_text,
+    )
+    matched = match_claim_rows_to_public_inventory(
+        rows,
+        public_inventory=public_inventory,
+        original_text=raw_text,
+        public_text=public_text,
+    )
+    return [
+        (claim.claim_id, matched[claim.claim_id])
+        for claim in public_inventory.claims
+        if claim.claim_id in matched
+    ]
+
+
+def public_claim_support_rows(
+    claim_rows: Sequence[Any],
+    artifacts_by_id: Mapping[str, Any],
+) -> list[tuple[str, Any]]:
+    """Filter and align persisted claim-support rows against verified public reports."""
+    rows_by_artifact: dict[str, list[Any]] = {}
+    for row in claim_rows:
+        rows_by_artifact.setdefault(row.artifact_id, []).append(row)
+
+    result: list[tuple[str, Any]] = []
+    for artifact_id, rows in rows_by_artifact.items():
+        artifact = artifacts_by_id.get(artifact_id)
+        if artifact is not None:
+            result.extend(_public_claim_rows_for_artifact(artifact, rows))
+    return result
 
 
 class RunReadService:
@@ -547,10 +691,13 @@ class RunReadService:
             latest_per_claim=True,
             limit=MAX_STATE_ROWS,
         )
+        artifacts_by_id = {row.artifact_id: row for row in rows[:size]}
         claims_by_artifact: dict[str, list[ClaimSupportView]] = {}
-        for claim_row in claim_rows:
+        for effective_claim_id, claim_row in public_claim_support_rows(
+            claim_rows, artifacts_by_id
+        ):
             claims_by_artifact.setdefault(claim_row.artifact_id, []).append(
-                _claim_support_view(claim_row)
+                _claim_support_view(claim_row, claim_id=effective_claim_id)
             )
         items: list[ArtifactView] = []
         for row in rows[:size]:
@@ -614,6 +761,15 @@ class RunReadService:
             latest_per_claim=True,
             limit=MAX_STATE_ROWS,
         )
+        artifacts_by_id = (
+            await self._artifacts.get_artifacts_by_ids(
+                [row.artifact_id for row in claim_rows],
+                organization_id=self._org,
+            )
+            if claim_rows
+            else {}
+        )
+        public_claims = public_claim_support_rows(claim_rows, artifacts_by_id)
         rows = canonical[:size]
         registry = await asyncio.to_thread(cached_default_registry)
         states = evaluation_states(registry, canonical)
@@ -647,7 +803,10 @@ class RunReadService:
                 )
                 for (evaluator, version, dimension), status in states.items()
             ],
-            claim_supports=[_claim_support_view(row) for row in claim_rows],
+            claim_supports=[
+                _claim_support_view(row, claim_id=effective_claim_id)
+                for effective_claim_id, row in public_claims
+            ],
         )
 
     async def event_history(
@@ -773,6 +932,9 @@ __all__ = [
     "RunReadService",
     "RunSummary",
     "TaskView",
+    "match_claim_rows_to_public_inventory",
+    "public_claim_support_rows",
+    "public_execution_errors",
     "public_reason",
     "public_report_content",
     "public_report_text",

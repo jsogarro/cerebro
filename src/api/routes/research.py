@@ -1129,6 +1129,25 @@ async def refine_research_scope(
     return _db_project_to_response(db_project, scope=merged_scope)
 
 
+def _project_persisted_project_results(
+    rows: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    projected: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            projected.append(row)
+            continue
+        item = public_report_content(row)
+        if not isinstance(item, dict):
+            projected.append(row)
+            continue
+        content = item.get("content")
+        if isinstance(content, dict) and "verification" in content:
+            item = {**item, "content": public_report_content(content)}
+        projected.append(item)
+    return projected
+
+
 @router.get("/projects/{project_id}/results")
 async def get_research_results(
     project_id: UUID,
@@ -1151,10 +1170,13 @@ async def get_research_results(
 
     if db_project.results:
         # Rows persisted before verification fabrication was removed are still
-        # served verbatim; flag them rather than present them as evidence.
+        # served verbatim; flag them rather than present them as evidence, and
+        # project any stored verification map on report-shaped rows.
         return {
             "project_id": str(project_id),
-            "results": annotate_legacy_results(jsonable_encoder(db_project.results)),
+            "results": annotate_legacy_results(
+                _project_persisted_project_results(jsonable_encoder(db_project.results))
+            ),
         }
 
     # Prefer the durable persisted ``research_report`` artifact so results survive
