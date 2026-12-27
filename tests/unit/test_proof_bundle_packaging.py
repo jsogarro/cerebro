@@ -1135,6 +1135,32 @@ def test_zip_scan_catches_unredacted_nested_resource_when_redaction_is_disabled(
     assert pb.select_upload_dir(publish) == publish / "diagnostic"
 
 
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("secret", ["registered-name-only", "crb_pat_unregistered"])
+def test_secret_in_trace_member_name_refuses_promotion(
+    tmp_path: Path, nested: bool, secret: str
+) -> None:
+    staging, publish = _build_green_staging(tmp_path)
+    (staging / "needles" / "names.txt").write_text("registered-name-only\n")
+    members: dict[str, bytes | str] = {f"resources/{secret}.json": "{}"}
+    if nested:
+        inner = _make_trace_zip(tmp_path / "inner.zip", members)
+        members = {"resources/inner.zip": inner.read_bytes()}
+    slug = pb.TRACE_SLUG_BY_TITLE[pb.COSTS_SEEDED_IDENTITY]
+    _make_trace_zip(
+        staging / "playwright" / "traces" / slug, _clean_trace_members(members)
+    )
+
+    rc = pb.finalize(
+        staging, publish, tier="offline", opener_fn=lambda _p: (True, "ok")
+    )
+
+    assert rc == 4
+    assert not (publish / "bundle").exists()
+    failure = json.loads((publish / "diagnostic" / "finalize-failure.json").read_text())
+    assert failure["reason"] == "secret_scan_failed"
+
+
 def test_compressed_inner_archive_and_unsupported_binary_members(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1876,3 +1902,148 @@ def test_text_extension_member_with_nul_and_fixed_value_error_diagnostics(
     assert diag_arb["reason"] == "packaging_error"
     assert diag_arb["error_type"] == "ValueError"
     assert "error_reason" not in diag_arb
+
+
+def _rewrite_screenshot_attachments(staging: Path, make: Any) -> None:
+    results = staging / "playwright" / "results.json"
+    payload = json.loads(results.read_text(encoding="utf-8"))
+    for suite in payload["suites"]:
+        for spec in suite["specs"]:
+            owned = [
+                shot
+                for shot in pb.EXPECTED_SCREENSHOTS
+                if pb.SCREENSHOT_OWNER_BY_NAME[shot] == spec["title"]
+            ]
+            result = spec["tests"][0]["results"][0]
+            result["attachments"] = [
+                att
+                for att in result["attachments"]
+                if not str(att.get("name", "")).startswith("screenshot")
+            ]
+            for shot in owned:
+                result["attachments"].extend(make(staging, shot))
+    results.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def _withheld(publish: Path) -> list[str]:
+    manifest = json.loads(
+        (publish / "bundle" / "verification-manifest.json").read_text(encoding="utf-8")
+    )
+    return manifest["sanitization"]["withheld"]
+
+
+def test_screenshots_attached_by_path_only_are_withheld_as_untrusted(
+    tmp_path: Path,
+) -> None:
+    # The shape CI's shot() produced: a path-based PNG attachment, no digest receipt.
+    staging, publish = _build_green_staging(tmp_path)
+
+    def path_only(root: Path, shot: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "name": f"screenshot-{Path(shot).stem}",
+                "contentType": "image/png",
+                "path": str(root / "playwright" / "screenshots" / shot),
+            }
+        ]
+
+    _rewrite_screenshot_attachments(staging, path_only)
+    rc = pb.finalize(
+        staging, publish, tier="offline", opener_fn=lambda _p: (True, "ok")
+    )
+
+    assert rc == 1
+    assert {
+        f"playwright/screenshots/{shot}: untrusted_capture"
+        for shot in pb.EXPECTED_SCREENSHOTS
+    } <= set(_withheld(publish))
+
+
+def test_screenshots_with_a_per_capture_digest_receipt_are_published(
+    tmp_path: Path,
+) -> None:
+    # The shape shot() attaches: one `screenshot-receipt:<name>` JSON body per capture.
+    staging, publish = _build_green_staging(tmp_path)
+
+    def per_capture_receipt(root: Path, shot: str) -> list[dict[str, Any]]:
+        raw = (root / "playwright" / "screenshots" / shot).read_bytes()
+        return [
+            {
+                "name": f"screenshot-receipt:{Path(shot).stem}",
+                "contentType": "application/json",
+                "body": _b64_json(
+                    {"name": shot, "sha256": hashlib.sha256(raw).hexdigest()}
+                ),
+            }
+        ]
+
+    _rewrite_screenshot_attachments(staging, per_capture_receipt)
+    rc = pb.finalize(
+        staging, publish, tier="offline", opener_fn=lambda _p: (True, "ok")
+    )
+
+    assert rc == 0
+    published = publish / "bundle" / "playwright" / "screenshots"
+    assert sorted(p.name for p in published.iterdir()) == sorted(
+        pb.EXPECTED_SCREENSHOTS
+    )
+
+
+def test_auth_traces_recorded_as_trace_attachments_are_withheld_by_content(
+    tmp_path: Path,
+) -> None:
+    # `--trace=on` leaves each trace as a `trace` attachment path, not under staging/traces.
+    staging, publish = _build_green_staging(tmp_path)
+    traces_dir = staging / "playwright" / "traces"
+    recorded = tmp_path / "test-results"
+    auth_slugs = {pb.TRACE_SLUG_BY_TITLE[t]: t for t in pb.AUTH_SEQUENCE_IDENTITIES}
+    for slug in auth_slugs:
+        _make_trace_zip(recorded / slug, _auth_trace_members())
+        (traces_dir / slug).unlink()
+
+    results = staging / "playwright" / "results.json"
+    payload = json.loads(results.read_text(encoding="utf-8"))
+    for suite in payload["suites"]:
+        for spec in suite["specs"]:
+            slug = pb.TRACE_SLUG_BY_TITLE.get(spec["title"])
+            if slug in auth_slugs:
+                spec["tests"][0]["results"][0]["attachments"].append(
+                    {
+                        "name": "trace",
+                        "contentType": "application/zip",
+                        "path": str(recorded / slug),
+                    }
+                )
+    results.write_text(json.dumps(payload), encoding="utf-8")
+
+    rc = pb.finalize(
+        staging, publish, tier="offline", opener_fn=lambda _p: (True, "ok")
+    )
+
+    assert rc == 0
+    for slug in auth_slugs:
+        assert f"playwright/traces/{slug}: auth_sequence" in _withheld(publish)
+        assert not (publish / "bundle" / "playwright" / "traces" / slug).exists()
+
+
+def test_auth_traces_that_were_never_recorded_fail_browser_artifacts(
+    tmp_path: Path,
+) -> None:
+    staging, publish = _build_green_staging(tmp_path)
+    for title in pb.AUTH_SEQUENCE_IDENTITIES:
+        (staging / "playwright" / "traces" / pb.TRACE_SLUG_BY_TITLE[title]).unlink()
+
+    rc = pb.finalize(
+        staging, publish, tier="offline", opener_fn=lambda _p: (True, "ok")
+    )
+
+    assert rc == 1
+    manifest = json.loads(
+        (publish / "bundle" / "verification-manifest.json").read_text(encoding="utf-8")
+    )
+    detail = manifest["receipts"]["browser_artifacts"]["detail"]
+    for title in pb.AUTH_SEQUENCE_IDENTITIES:
+        assert (
+            f"auth-sequence trace not listed as withheld(auth_sequence): "
+            f"{pb.TRACE_SLUG_BY_TITLE[title]}"
+        ) in detail

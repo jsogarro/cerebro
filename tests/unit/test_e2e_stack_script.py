@@ -763,6 +763,23 @@ def test_the_deadline_helper_ends_a_hung_command_with_124() -> None:
         assert "e2e_deadline.py" in line and "-k" in line, line
 
 
+def test_proof_workflow_runs_each_phase_under_the_deadline_helper() -> None:
+    workflow = (_REPO_ROOT / ".github/workflows/e2e-tests.yml").read_text()
+    for command in (
+        "pytest tests/e2e/",
+        "bash scripts/run_e2e_proof.sh",
+        "python scripts/proof_bundle.py collect",
+        "docker compose -f docker-compose.yml -f docker-compose.e2e.yml logs",
+        "scripts/verify_restore.sh",
+        "python scripts/proof_bundle.py finalize",
+    ):
+        assert re.search(
+            rf"^ +python scripts/e2e_deadline\.py -k \d+ \d+ {re.escape(command)} ",
+            workflow,
+            re.MULTILINE,
+        ), command
+
+
 def test_a_hung_container_probe_releases_the_mutex(h: _Harness) -> None:
     up_a = h.run("up")
     assert up_a.returncode == 0, up_a.stderr

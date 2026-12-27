@@ -132,11 +132,32 @@ SCREENSHOT_OWNER_BY_NAME: dict[str, str] = {
     "runs-empty-other-tenant.png": WORKFLOWS_OTHER_TENANT_IDENTITY,
     "costs.png": COSTS_SEEDED_IDENTITY,
     "memory-list.png": MEMORY_LISTED_IDENTITY,
-    "memory-empty.png": MEMORY_OTHER_TENANT_IDENTITY,
+    "memory-empty.png": MEMORY_LISTED_IDENTITY,
 }
 
+# The other-tenant spec probes a run it creates at runtime, so its registered
+# failures name the run by placeholder; `_bind_run_id` maps the observed id onto it.
+RUN_ID_PLACEHOLDER = "{run_id}"
+_RUN_PATH_ID_RE = re.compile(r"(?<=/api/v1/runs/)[^/\s]+")
+_LOGIN_REJECTED = "POST /api/v1/auth/login — 401"
+# Each RunDetail query retries twice, so every path is observed three times.
+_OTHER_TENANT_RUN_SUFFIXES: tuple[str, ...] = (
+    "",
+    "/artifacts",
+    "/evaluations",
+    "/event-history",
+    "/evidence",
+    "/tasks",
+)
+
 EXPECTED_HTTP_FAILURES: dict[str, list[str]] = {
-    SIGN_IN_WRONG_CREDENTIAL_IDENTITY: ["POST /api/v1/auth/login — 401"],
+    SIGN_IN_WRONG_CREDENTIAL_IDENTITY: [_LOGIN_REJECTED],
+    SIGN_IN_TOTP_IDENTITY: [_LOGIN_REJECTED, _LOGIN_REJECTED],
+    WORKFLOWS_OTHER_TENANT_IDENTITY: [
+        f"GET /api/v1/runs/{RUN_ID_PLACEHOLDER}{suffix} — 404"
+        for suffix in _OTHER_TENANT_RUN_SUFFIXES
+        for _ in range(3)
+    ],
 }
 
 EXPECTED_API_HEALTH_RECEIPT: dict[str, Any] = {
@@ -1007,6 +1028,16 @@ def _check_health_identity(
     return []
 
 
+def _bind_run_id(failures: Any) -> Any:
+    """Replace the one run id a spec probed with the registered placeholder."""
+    if not isinstance(failures, list) or not all(isinstance(f, str) for f in failures):
+        return failures
+    run_ids = {m.group(0) for f in failures if (m := _RUN_PATH_ID_RE.search(f))}
+    if len(run_ids) != 1:
+        return failures
+    return [_RUN_PATH_ID_RE.sub(RUN_ID_PLACEHOLDER, f) for f in failures]
+
+
 def _check_page_driven_identity(
     title: str,
     spec: PlaywrightSpecResult | None,
@@ -1038,7 +1069,7 @@ def _check_page_driven_identity(
     ]
     expected_list = list(registered.get(title, []))
     actual_list = ev.get("expectedHttpFailures")
-    if actual_list != expected_list:
+    if _bind_run_id(actual_list) != expected_list:
         issues.append(
             f"{title}: expectedHttpFailures={actual_list!r}, registered={expected_list!r}"
         )
@@ -2001,11 +2032,12 @@ def _scan_zip_bytes(
         return
 
     with zf:
-        for info in zf.infolist():
+        for index, info in enumerate(zf.infolist()):
+            member_label = f"{label_prefix}!member[{index}]"
+            _scan_text_blob(member_label, info.filename, needles, hits)
             if info.is_dir():
                 continue
-            member_label = f"{label_prefix}!{info.filename}"
-            member_bytes = zf.read(info.filename)
+            member_bytes = zf.read(info)
             kind = _classify_zip_member(info.filename, member_bytes)
             if kind == "image":
                 hits.append(f"{member_label}: unexpected_image_in_zip")
@@ -3296,6 +3328,12 @@ async def _collect_ready_and_egress(
         )
 
 
+def _collect_password() -> str:
+    # Random hex alone can hold three sequential or repeated characters, which
+    # registration rejects; an "x" between hex digits can form neither.
+    return "Proof7!" + "x".join(uuid.uuid4().hex[:12])
+
+
 async def _collect_register_and_costs(
     client: Any, staging: Path, password: str
 ) -> tuple[dict[str, str], str]:
@@ -3334,7 +3372,15 @@ async def _collect_register_and_costs(
         )
         return auth_headers, org_id
 
-    if auth_headers:
+    if not auth_headers:
+        (staging / "snapshots" / "costs.json").write_text(
+            json.dumps(
+                {"http_status": reg.status_code, "error": "register returned no token"}
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    else:
         try:
             costs_resp = await client.get("/api/v1/costs", headers=auth_headers)
             ct = costs_resp.headers.get("content-type", "")
@@ -3661,7 +3707,7 @@ async def _run_collect(args: argparse.Namespace) -> None:
 
     control_headers = {"X-E2E-Control-Token": args.control_token}
     _append_needle(staging, args.control_token)
-    password = f"Proof!{uuid.uuid4().hex[:12]}"
+    password = _collect_password()
     _append_needle(staging, password)
 
     run_id = ""

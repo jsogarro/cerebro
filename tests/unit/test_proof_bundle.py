@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import base64
 import json
+import uuid
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from scripts import proof_bundle as pb
 
@@ -109,7 +112,12 @@ def _green_playwright_payload(
         elif title == pb.PRICED_PROVIDER_IDENTITY:
             attachments = []
         else:
-            expected_http = list(pb.EXPECTED_HTTP_FAILURES.get(title, []))
+            expected_http = [
+                failure.replace(
+                    pb.RUN_ID_PLACEHOLDER, "602bdbca-ff1b-4743-9481-3ae6605752d7"
+                )
+                for failure in pb.EXPECTED_HTTP_FAILURES.get(title, [])
+            ]
             attachments = [
                 {
                     "name": "runtime-evidence",
@@ -1644,3 +1652,192 @@ def test_redact_text_removes_session_tokens_the_scan_would_reject() -> None:
     assert hits == []
     assert jwt not in redacted
     assert count >= 2
+
+
+CI_OTHER_TENANT_RUN_ID = "602bdbca-ff1b-4743-9481-3ae6605752d7"
+OTHER_TENANT_TITLE = "another tenant sees no runs and cannot open the run"
+TOTP_TITLE = "TOTP sign-in requires and accepts a code"
+_OTHER_TENANT_RUN_SUFFIXES = (
+    "",
+    "/artifacts",
+    "/evaluations",
+    "/event-history",
+    "/evidence",
+    "/tasks",
+)
+
+
+def _other_tenant_failures(run_id: str = CI_OTHER_TENANT_RUN_ID) -> list[str]:
+    # Every RunDetail query retries twice, so each path is observed three times.
+    return [
+        f"GET /api/v1/runs/{run_id}{suffix} — 404"
+        for suffix in _OTHER_TENANT_RUN_SUFFIXES
+        for _ in range(3)
+    ]
+
+
+def _runtime_evidence_override(expected_http: list[str]) -> dict[str, Any]:
+    return {
+        "attachments": [
+            {
+                "name": "runtime-evidence",
+                "contentType": "application/json",
+                "body": _b64_json(
+                    {
+                        "consoleErrors": [],
+                        "pageErrors": [],
+                        "requestFailures": [],
+                        "unexpectedHttpFailures": [],
+                        "expectedHttpFailures": expected_http,
+                    }
+                ),
+            }
+        ]
+    }
+
+
+def _browser_runtime_status(tmp_path: Path, overrides: dict[str, Any]) -> pb.Receipt:
+    pw = pb.parse_playwright_json(
+        _write_playwright_json(
+            tmp_path / "pw.json", _green_playwright_payload(overrides=overrides)
+        )
+    )
+    return pb.browser_runtime_receipt(pw)
+
+
+def test_the_totp_spec_expected_failures_registered_in_the_packager_pass(
+    tmp_path: Path,
+) -> None:
+    receipt = _browser_runtime_status(
+        tmp_path,
+        {
+            TOTP_TITLE: _runtime_evidence_override(
+                ["POST /api/v1/auth/login — 401", "POST /api/v1/auth/login — 401"]
+            )
+        },
+    )
+    assert receipt.status == "pass", receipt.detail
+
+
+def test_the_other_tenant_spec_expected_failures_pass_for_whichever_run_it_probed(
+    tmp_path: Path,
+) -> None:
+    for run_id in (CI_OTHER_TENANT_RUN_ID, "11111111-2222-4333-8444-555555555555"):
+        receipt = _browser_runtime_status(
+            tmp_path,
+            {
+                OTHER_TENANT_TITLE: _runtime_evidence_override(
+                    _other_tenant_failures(run_id)
+                )
+            },
+        )
+        assert receipt.status == "pass", receipt.detail
+
+
+def test_the_other_tenant_expected_failures_must_match_the_registration_exactly(
+    tmp_path: Path,
+) -> None:
+    complete = _other_tenant_failures()
+    two_runs = [
+        *complete[:-1],
+        complete[-1].replace(CI_OTHER_TENANT_RUN_ID, "other-run"),
+    ]
+    wrong_status = [f.replace("404", "403") for f in complete]
+    for observed in (
+        complete[:-1],
+        complete + complete[-1:],
+        two_runs,
+        wrong_status,
+        [],
+    ):
+        receipt = _browser_runtime_status(
+            tmp_path, {OTHER_TENANT_TITLE: _runtime_evidence_override(observed)}
+        )
+        assert receipt.status == "fail", observed
+        assert OTHER_TENANT_TITLE in receipt.detail
+
+
+def test_the_totp_spec_cannot_observe_a_different_failure_than_it_registered(
+    tmp_path: Path,
+) -> None:
+    for observed in (
+        ["POST /api/v1/auth/login — 401"],
+        ["POST /api/v1/auth/login — 401", "POST /api/v1/auth/login — 500"],
+        [],
+    ):
+        receipt = _browser_runtime_status(
+            tmp_path, {TOTP_TITLE: _runtime_evidence_override(observed)}
+        )
+        assert receipt.status == "fail", observed
+
+
+def test_every_real_spec_screenshot_is_taken_in_its_owner_test() -> None:
+    import re
+
+    real_dir = Path(__file__).resolve().parents[2] / "cerebro/web/tests/e2e/real"
+    taken: dict[str, str] = {}
+    for spec in sorted(real_dir.glob("*.real.spec.ts")):
+        source = spec.read_text(encoding="utf-8")
+        tests = list(re.finditer(r"\btest\(\s*'([^']+)'", source))
+        for i, match in enumerate(tests):
+            end = tests[i + 1].start() if i + 1 < len(tests) else len(source)
+            for shot in re.finditer(
+                r"\bshot\(\s*page,\s*testInfo,\s*'([^']+)'", source[match.end() : end]
+            ):
+                taken[f"{shot.group(1)}.png"] = match.group(1)
+
+    assert taken == pb.SCREENSHOT_OWNER_BY_NAME
+
+
+def test_collect_registration_passwords_pass_the_server_rules() -> None:
+    from src.auth.password_service import PasswordService
+
+    rules = PasswordService.__new__(PasswordService)
+    for _ in range(5000):
+        password = pb._collect_password()
+        assert not rules._has_sequential_chars(password), password
+        assert not rules._has_repeating_chars(password), password
+
+
+def test_collect_registration_accepts_letter_only_uuid_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.auth.models import RegisterRequest
+    from src.auth.password_service import PasswordService
+
+    fixed = uuid.UUID("abcdefab-cdef-4abc-8abc-abcdefabcdef")
+    monkeypatch.setattr(pb.uuid, "uuid4", lambda: fixed)
+    password = pb._collect_password()
+    RegisterRequest(
+        email="collector@example.com",
+        username="collector",
+        password=password,
+        confirm_password=password,
+        accept_terms=True,
+    )
+    rules = PasswordService.__new__(PasswordService)
+    assert not rules._has_sequential_chars(password)
+    assert not rules._has_repeating_chars(password)
+
+
+def test_a_rejected_collect_registration_is_recorded(tmp_path: Path) -> None:
+    import asyncio
+
+    class Rejected:
+        status_code = 400
+
+        def json(self) -> dict[str, Any]:
+            return {"detail": "Password contains sequential characters"}
+
+    class Client:
+        async def post(self, *_: Any, **__: Any) -> Rejected:
+            return Rejected()
+
+    (tmp_path / "snapshots").mkdir()
+    (tmp_path / "needles").mkdir()
+
+    asyncio.run(pb._collect_register_and_costs(Client(), tmp_path, "pw"))
+
+    costs = json.loads((tmp_path / "snapshots" / "costs.json").read_text())
+    assert costs["http_status"] == 400
+    assert "register" in costs["error"]
