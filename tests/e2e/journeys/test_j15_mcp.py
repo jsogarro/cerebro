@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
+import asyncpg
 import httpx
 import pytest
 from fastmcp import Client
@@ -166,7 +168,7 @@ async def _template(org_id: str) -> tuple[str, str]:
     return authority_id, authority_version
 
 
-def _mcp(pat: str) -> Client:
+def _mcp(pat: str) -> Client[Any]:
     transport = StreamableHttpTransport(
         url=f"{BASE_URL.rstrip('/')}/mcp",
         headers={"Authorization": f"Bearer {pat}"},
@@ -175,7 +177,7 @@ def _mcp(pat: str) -> Client:
 
 
 async def _wait_for_execution_completion(
-    mcp_client: Client, execution_id: str
+    mcp_client: Client[Any], execution_id: str
 ) -> dict[str, Any]:
     deadline = time.monotonic() + _EXECUTION_POLL_TIMEOUT_S
     last_payload: dict[str, Any] = {}
@@ -198,7 +200,7 @@ async def _wait_for_execution_completion(
     )
 
 
-async def test_mcp_requires_authentication(client):
+async def test_mcp_requires_authentication(client: httpx.AsyncClient) -> None:
     response = await client.post(
         "/mcp",
         json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
@@ -206,7 +208,10 @@ async def test_mcp_requires_authentication(client):
     assert response.status_code == 401, response.text
 
 
-async def test_a_foreign_origin_is_refused(client, new_account):
+async def test_a_foreign_origin_is_refused(
+    client: httpx.AsyncClient,
+    new_account: Callable[[str], Awaitable[Account]],
+) -> None:
     alice = await new_account("j15origin")
     pat = await _pat(client, alice, ["mcp:read"])
     response = await client.post(
@@ -221,7 +226,10 @@ async def test_a_foreign_origin_is_refused(client, new_account):
     assert response.status_code == 403, response.text
 
 
-async def test_a_pat_is_refused_outside_mcp(client, new_account):
+async def test_a_pat_is_refused_outside_mcp(
+    client: httpx.AsyncClient,
+    new_account: Callable[[str], Awaitable[Account]],
+) -> None:
     alice = await new_account("j15pat")
     pat = await _pat(client, alice, ["mcp:read"])
     response = await client.get(
@@ -234,7 +242,10 @@ async def test_a_pat_is_refused_outside_mcp(client, new_account):
     assert message == "Personal access tokens are only accepted on /mcp", body
 
 
-async def test_an_initialized_client_lists_the_four_tools(client, new_account):
+async def test_an_initialized_client_lists_the_four_tools(
+    client: httpx.AsyncClient,
+    new_account: Callable[[str], Awaitable[Account]],
+) -> None:
     alice = await new_account("j15list")
     pat = await _pat(client, alice, ["mcp:read"])
     async with _mcp(pat) as mcp_client:
@@ -244,8 +255,10 @@ async def test_an_initialized_client_lists_the_four_tools(client, new_account):
 
 
 async def test_scope_decides_whether_start_research_is_admitted(
-    client, db, new_account
-):
+    client: httpx.AsyncClient,
+    db: asyncpg.Connection,
+    new_account: Callable[[str], Awaitable[Account]],
+) -> None:
     alice = await new_account("j15scope")
     read_pat = await _pat(client, alice, ["mcp:read"])
     start_pat = await _pat(client, alice, ["mcp:read", "mcp:start"])
@@ -283,8 +296,9 @@ async def test_scope_decides_whether_start_research_is_admitted(
 
 
 async def test_start_research_replays_and_rejects_changed_parameters(
-    client, new_account
-):
+    client: httpx.AsyncClient,
+    new_account: Callable[[str], Awaitable[Account]],
+) -> None:
     alice = await new_account("j15replay")
     start_pat = await _pat(client, alice, ["mcp:read", "mcp:start"])
     template_id, template_version = await _template(alice.org_id)
@@ -317,9 +331,13 @@ async def test_start_research_replays_and_rejects_changed_parameters(
         assert "RUN_PARAMS_CONFLICT" in str(conflict_err.value)
 
 
-async def test_status_results_and_evidence_are_owner_only(client, new_account):
+async def test_status_results_and_evidence_enforce_tenant_isolation(
+    client: httpx.AsyncClient,
+    new_account: Callable[[str], Awaitable[Account]],
+) -> None:
     alice = await new_account("j15alice")
     bob = await new_account("j15bob")
+    assert alice.org_id != bob.org_id
     alice_pat = await _pat(client, alice, ["mcp:read", "mcp:start"])
     bob_pat = await _pat(client, bob, ["mcp:read"])
     template_id, template_version = await _template(alice.org_id)
@@ -330,7 +348,7 @@ async def test_status_results_and_evidence_are_owner_only(client, new_account):
             {
                 "template_authority_id": template_id,
                 "template_authority_version": template_version,
-                "request_id": f"j15-owner-{uuid.uuid4().hex[:12]}",
+                "request_id": f"j15-tenant-{uuid.uuid4().hex[:12]}",
                 "query": "Summarize recent literature on sleep and memory",
             },
         )

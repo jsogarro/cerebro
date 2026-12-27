@@ -6,7 +6,7 @@ import asyncio
 import shutil
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -219,11 +219,11 @@ async def test_model_catalog_control_routes_and_isolation(
         await service.initialize()
         product.state.model_config_service = service
 
-        dispatcher = build_dispatcher(product, control)
+        dispatcher = build_dispatcher(cast(Any, product), cast(Any, control))
         headers = {"X-E2E-Control-Token": token}
 
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=dispatcher),
+            transport=httpx.ASGITransport(app=cast(Any, dispatcher)),
             base_url="http://test",
         ) as client:
             # Unauthorized mutation routes return 404.
@@ -305,6 +305,37 @@ async def test_model_catalog_control_routes_and_isolation(
             assert bad_body["error"] == "reload_rejected"
             assert bad_body["manager_hash"] == h1
             assert bad_body["router_hash"] == h1
+
+            # Syntactically valid catalog with every model disabled is also rejected.
+            base_resp = await client.get(
+                "/__e2e__/model-catalog/files/base.yaml", headers=headers
+            )
+            assert base_resp.status_code == 200, base_resp.text
+            base_parsed = yaml.safe_load(base_resp.json()["content"]) or {}
+            disabled_dev = yaml.safe_load(orig_content) or {}
+            disabled_models = dict(disabled_dev.get("models") or {})
+            for name in sorted(
+                set(base_parsed.get("models") or {}) | set(disabled_models)
+            ):
+                entry = dict(disabled_models.get(name) or {})
+                entry["enabled"] = False
+                disabled_models[name] = entry
+            disabled_dev["models"] = disabled_models
+
+            disabled_put = await client.put(
+                "/__e2e__/model-catalog/files/development.yaml",
+                headers=headers,
+                json={"content": yaml.safe_dump(disabled_dev, sort_keys=False)},
+            )
+            assert disabled_put.status_code == 200
+            disabled_reload = await client.post(
+                "/__e2e__/model-catalog/reload", headers=headers
+            )
+            assert disabled_reload.status_code == 409, disabled_reload.text
+            disabled_body = disabled_reload.json()
+            assert disabled_body["error"] == "reload_rejected"
+            assert disabled_body["manager_hash"] == h1
+            assert disabled_body["router_hash"] == h1
 
             # Restore original content -> hash returns to H0.
             restore_put = await client.put(

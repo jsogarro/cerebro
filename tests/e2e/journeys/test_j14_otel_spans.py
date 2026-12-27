@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import time
+import uuid
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import httpx
@@ -23,10 +25,20 @@ pytestmark = pytest.mark.e2e
 _EXPECTED_SERVICE_NAME = "cerebro-api-e2e"
 _ALLOWED_HTTP_HOSTS = frozenset({"languagetool-e2e", "qdrant", "otlp-sink"})
 _MANUSCRIPT = b"We was testing the claim. The result are clear.\n"
+_WARMUP_MANUSCRIPT = b"We was warming up.\n"
 _SPAN_POLL_TIMEOUT_S = 15.0
 _SPAN_POLL_INTERVAL_S = 0.5
+_WARMUP_TIMEOUT_S = 90.0
+_WARMUP_RETRY_INTERVAL_S = 1.0
 
 _FIRST_RUN_TRACE: dict[str, str] = {}
+_WARMUP_STATE: dict[str, bool] = {"languagetool": False}
+
+
+def _new_traceparent() -> tuple[str, str]:
+    trace_id = uuid.uuid4().hex
+    parent_span_id = uuid.uuid4().hex[:16]
+    return trace_id, f"00-{trace_id}-{parent_span_id}-01"
 
 
 def _http_client_spans(spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -82,11 +94,75 @@ async def _run_and_collect_workflow_spans(
     )
 
 
+async def _wait_for_trace_server_span(trace_id: str) -> list[dict[str, Any]]:
+    """Wait for the request's SERVER span so all synchronous child spans are exported."""
+    deadline = time.monotonic() + _SPAN_POLL_TIMEOUT_S
+    last_spans: list[dict[str, Any]] = []
+    while time.monotonic() < deadline:
+        last_spans = await _fetch_spans(trace_id=trace_id)
+        if any(
+            span.get("kind") == "SERVER" and span.get("trace_id") == trace_id
+            for span in last_spans
+        ):
+            return last_spans
+        await asyncio.sleep(_SPAN_POLL_INTERVAL_S)
+    raise AssertionError(
+        f"timed out waiting for SERVER span for trace_id={trace_id}; "
+        f"saw {len(last_spans)} spans: {[s.get('name') for s in last_spans]}"
+    )
+
+
+async def _warm_languagetool(client: httpx.AsyncClient, account: Account) -> None:
+    """Complete one /v2/check before opening the measured request window.
+
+    LanguageTool's healthcheck calls /v2/languages, so the first /v2/check on a
+    cold JVM can hit the grammar route's 30-second deadline and return 503.
+    """
+    if _WARMUP_STATE["languagetool"]:
+        return
+
+    uploaded = await client.post(
+        "/api/v1/documents",
+        headers=account.headers,
+        files={"file": ("j14_warmup.txt", _WARMUP_MANUSCRIPT, "text/plain")},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    warmup_doc_id = uploaded.json()["id"]
+
+    deadline = time.monotonic() + _WARMUP_TIMEOUT_S
+    last_status = 0
+    last_text = ""
+    while time.monotonic() < deadline:
+        resp = await client.get(
+            f"/api/v1/documents/{warmup_doc_id}/grammar",
+            headers=account.headers,
+            timeout=60.0,
+        )
+        last_status = resp.status_code
+        last_text = resp.text
+        if resp.status_code == 200:
+            assert resp.json()["findings"], resp.text
+            _WARMUP_STATE["languagetool"] = True
+            return
+        if resp.status_code not in {429, 503}:
+            raise AssertionError(
+                f"unexpected grammar warmup status {resp.status_code}: {resp.text}"
+            )
+        await asyncio.sleep(_WARMUP_RETRY_INTERVAL_S)
+
+    raise AssertionError(
+        f"LanguageTool warmup did not succeed within {_WARMUP_TIMEOUT_S}s; "
+        f"last status={last_status}: {last_text}"
+    )
+
+
 async def _trigger_grammar_and_wait_for_span(
     client: httpx.AsyncClient, account: Account
 ) -> list[dict[str, Any]]:
     expected_chunks = len(annotate_plain(_MANUSCRIPT.decode("utf-8")).chunks)
     assert expected_chunks == 1
+
+    await _warm_languagetool(client, account)
 
     uploaded = await client.post(
         "/api/v1/documents",
@@ -96,41 +172,35 @@ async def _trigger_grammar_and_wait_for_span(
     assert uploaded.status_code == 201, uploaded.text
     document_id = uploaded.json()["id"]
 
-    window_start_ns = time.time_ns()
+    trace_id, traceparent = _new_traceparent()
     grammar_resp = await client.get(
         f"/api/v1/documents/{document_id}/grammar",
-        headers=account.headers,
+        headers={**account.headers, "traceparent": traceparent},
         timeout=60.0,
     )
-    window_end_ns = time.time_ns()
     assert grammar_resp.status_code == 200, grammar_resp.text
     assert grammar_resp.json()["findings"], grammar_resp.text
 
-    deadline = time.monotonic() + _SPAN_POLL_TIMEOUT_S
-    matched: list[dict[str, Any]] = []
-    while time.monotonic() < deadline:
-        all_spans = await _fetch_spans()
-        matched = [
-            span
-            for span in _http_client_spans(all_spans)
-            if (span.get("attributes") or {}).get("server.address")
-            == "languagetool-e2e"
-            and (span.get("attributes") or {}).get("http.request.method") == "POST"
-            and (span.get("attributes") or {}).get("url.path") == "/v2/check"
-            and window_start_ns <= int(span.get("start_unix_nano", 0)) <= window_end_ns
-        ]
-        if len(matched) >= expected_chunks:
-            break
-        await asyncio.sleep(_SPAN_POLL_INTERVAL_S)
+    trace_spans = await _wait_for_trace_server_span(trace_id)
+    matched = [
+        span
+        for span in _http_client_spans(trace_spans)
+        if (span.get("attributes") or {}).get("server.address") == "languagetool-e2e"
+        and (span.get("attributes") or {}).get("http.request.method") == "POST"
+        and (span.get("attributes") or {}).get("url.path") == "/v2/check"
+    ]
 
     assert len(matched) == expected_chunks, (
         f"expected {expected_chunks} POST /v2/check client span(s) to languagetool-e2e "
-        f"in [{window_start_ns}, {window_end_ns}], found {len(matched)}: {matched}"
+        f"for trace_id={trace_id}, found {len(matched)}: {matched}"
     )
     return matched
 
 
-async def test_a_run_exports_workflow_and_agent_spans(client, new_account):
+async def test_a_run_exports_workflow_and_agent_spans(
+    client: httpx.AsyncClient,
+    new_account: Callable[[str], Awaitable[Account]],
+) -> None:
     alice = await new_account("j14run")
     run_id, spans = await _run_and_collect_workflow_spans(client, alice)
 
@@ -149,16 +219,18 @@ async def test_a_run_exports_workflow_and_agent_spans(client, new_account):
 
 
 async def test_a_grammar_check_exports_a_client_span_to_the_sidecar(
-    client, new_account
-):
+    client: httpx.AsyncClient,
+    new_account: Callable[[str], Awaitable[Account]],
+) -> None:
     alice = await new_account("j14gram")
     matched = await _trigger_grammar_and_wait_for_span(client, alice)
     assert matched[0].get("service_name") == _EXPECTED_SERVICE_NAME
 
 
 async def test_http_client_spans_after_the_positive_control_name_only_stack_hosts(
-    client, new_account
-):
+    client: httpx.AsyncClient,
+    new_account: Callable[[str], Awaitable[Account]],
+) -> None:
     alice = await new_account("j14hosts")
     await _trigger_grammar_and_wait_for_span(client, alice)
 
@@ -173,7 +245,10 @@ async def test_http_client_spans_after_the_positive_control_name_only_stack_host
         )
 
 
-async def test_database_spans_are_exported_and_are_not_http_spans(client, new_account):
+async def test_database_spans_are_exported_and_are_not_http_spans(
+    client: httpx.AsyncClient,
+    new_account: Callable[[str], Awaitable[Account]],
+) -> None:
     if "trace_id" not in _FIRST_RUN_TRACE:
         alice = await new_account("j14db")
         await _run_and_collect_workflow_spans(client, alice)
@@ -201,23 +276,19 @@ async def test_database_spans_are_exported_and_are_not_http_spans(client, new_ac
     assert _http_client_spans(db_spans) == []
 
 
-async def test_exported_spans_carry_no_credentials(client, new_account):
+async def test_exported_spans_carry_no_credentials(
+    client: httpx.AsyncClient,
+    new_account: Callable[[str], Awaitable[Account]],
+) -> None:
     alice = await new_account("j14cred")
-    window_start_ns = time.time_ns()
-    resp = await client.get("/api/v1/workflows", headers=alice.headers)
+    trace_id, traceparent = _new_traceparent()
+    resp = await client.get(
+        "/api/v1/workflows",
+        headers={**alice.headers, "traceparent": traceparent},
+    )
     assert resp.status_code == 200, resp.text
 
-    # Wait until the authenticated request's server span has been exported to the sink.
-    deadline = time.monotonic() + _SPAN_POLL_TIMEOUT_S
-    while time.monotonic() < deadline:
-        spans = await _fetch_spans()
-        if any(
-            span.get("kind") == "SERVER"
-            and int(span.get("start_unix_nano", 0)) >= window_start_ns
-            for span in spans
-        ):
-            break
-        await asyncio.sleep(_SPAN_POLL_INTERVAL_S)
+    await _wait_for_trace_server_span(trace_id)
 
     async with httpx.AsyncClient(base_url=SINK_URL, timeout=10.0) as sink:
         raw_response = await sink.get("/spans")

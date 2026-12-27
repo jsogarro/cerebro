@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -25,7 +25,7 @@ _REJECTED_YAML = "models: [unterminated\n"
 async def _model_catalog_state(client: httpx.AsyncClient) -> dict[str, Any]:
     response = await client.get("/__e2e__/model-catalog", headers=control_headers())
     assert response.status_code == 200, response.text
-    return response.json()
+    return dict(response.json())
 
 
 async def _model_hashes(client: httpx.AsyncClient) -> tuple[str, str]:
@@ -46,7 +46,7 @@ async def _preview(client: httpx.AsyncClient, account: Account) -> dict[str, Any
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["eligible"] is True, body
-    return body["routing_recommendation"]["pricing_provenance"]
+    return dict(body["routing_recommendation"]["pricing_provenance"])
 
 
 async def _read_file(client: httpx.AsyncClient, name: str) -> str:
@@ -97,7 +97,43 @@ async def _find_rate_file(
 def _with_rate(raw_yaml: str, model_name: str, new_rate: float) -> str:
     parsed = yaml.safe_load(raw_yaml)
     parsed["models"][model_name]["cost_per_1k_tokens"] = new_rate
-    return yaml.safe_dump(parsed, sort_keys=False)
+    return str(yaml.safe_dump(parsed, sort_keys=False))
+
+
+def _with_all_models_disabled(base_yaml: str, dev_yaml: str) -> str:
+    base_parsed = yaml.safe_load(base_yaml) or {}
+    dev_parsed = yaml.safe_load(dev_yaml) or {}
+    all_models = sorted(
+        set(base_parsed.get("models") or {}) | set(dev_parsed.get("models") or {})
+    )
+    assert all_models, "expected at least one model in catalog"
+    dev_models = dict(dev_parsed.get("models") or {})
+    for name in all_models:
+        entry = dict(dev_models.get(name) or {})
+        entry["enabled"] = False
+        dev_models[name] = entry
+    dev_parsed["models"] = dev_models
+    return str(yaml.safe_dump(dev_parsed, sort_keys=False))
+
+
+async def _assert_reload_rejected(
+    client: httpx.AsyncClient,
+    account: Account,
+    h0: tuple[str, str],
+    r0: float,
+) -> None:
+    rejected = await _reload(client)
+    assert rejected.status_code == 409, rejected.text
+    body = rejected.json()
+    assert body["error"] == "reload_rejected"
+    assert (body["manager_hash"], body["router_hash"]) == h0
+
+    assert await _model_hashes(client) == h0
+    p1 = await _preview(client, account)
+    assert float(p1["cost_per_1k_tokens_usd"]) == r0
+
+    run_id = await launch_run(client, account)
+    assert run_id
 
 
 @asynccontextmanager
@@ -113,8 +149,9 @@ async def _restoring_file(
 
 
 async def test_a_reload_moves_manager_and_router_to_the_same_new_hash(
-    client, new_account
-):
+    client: httpx.AsyncClient,
+    new_account: Callable[[str], Awaitable[Account]],
+) -> None:
     alice = await new_account("j13hash")
     h0_mgr, h0_rtr = await _model_hashes(client)
     assert h0_mgr == h0_rtr
@@ -137,8 +174,9 @@ async def test_a_reload_moves_manager_and_router_to_the_same_new_hash(
 
 
 async def test_the_next_routing_preview_is_priced_from_the_reloaded_catalogue(
-    client, new_account
-):
+    client: httpx.AsyncClient,
+    new_account: Callable[[str], Awaitable[Account]],
+) -> None:
     alice = await new_account("j13price")
     p0 = await _preview(client, alice)
     model_name = str(p0["model"])
@@ -157,7 +195,10 @@ async def test_the_next_routing_preview_is_priced_from_the_reloaded_catalogue(
         assert p1["catalog_hash"] == p0["catalog_hash"]
 
 
-async def test_a_rejected_reload_keeps_the_last_good_catalogue(client, new_account):
+async def test_a_rejected_reload_keeps_the_last_good_catalogue(
+    client: httpx.AsyncClient,
+    new_account: Callable[[str], Awaitable[Account]],
+) -> None:
     alice = await new_account("j13reject")
     h0 = await _model_hashes(client)
     assert h0[0] == h0[1]
@@ -169,21 +210,24 @@ async def test_a_rejected_reload_keeps_the_last_good_catalogue(client, new_accou
 
     async with _restoring_file(client, target_file, original):
         await _write_file(client, target_file, _REJECTED_YAML)
-        rejected = await _reload(client)
-        assert rejected.status_code == 409, rejected.text
-        body = rejected.json()
-        assert body["error"] == "reload_rejected"
-        assert (body["manager_hash"], body["router_hash"]) == h0
+        await _assert_reload_rejected(client, alice, h0, r0)
 
-        assert await _model_hashes(client) == h0
-        p1 = await _preview(client, alice)
-        assert float(p1["cost_per_1k_tokens_usd"]) == r0
+    # Also exercise post-parse validation: valid YAML with every model disabled.
+    base_raw = await _read_file(client, "base.yaml")
+    dev_raw = await _read_file(client, "development.yaml")
+    async with _restoring_file(client, "development.yaml", dev_raw):
+        await _write_file(
+            client,
+            "development.yaml",
+            _with_all_models_disabled(base_raw, dev_raw),
+        )
+        await _assert_reload_rejected(client, alice, h0, r0)
 
-        run_id = await launch_run(client, alice)
-        assert run_id
 
-
-async def test_restoring_the_file_restores_the_hash(client, new_account):
+async def test_restoring_the_file_restores_the_hash(
+    client: httpx.AsyncClient,
+    new_account: Callable[[str], Awaitable[Account]],
+) -> None:
     alice = await new_account("j13restore")
     h0 = await _model_hashes(client)
     assert h0[0] == h0[1]
@@ -208,7 +252,9 @@ async def test_restoring_the_file_restores_the_hash(client, new_account):
         assert await _model_hashes(client) == h0
 
 
-async def test_the_mutation_routes_refuse_a_caller_without_the_control_token(client):
+async def test_the_mutation_routes_refuse_a_caller_without_the_control_token(
+    client: httpx.AsyncClient,
+) -> None:
     h0 = await _model_hashes(client)
 
     put_resp = await client.put(
