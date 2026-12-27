@@ -39,6 +39,7 @@ class _RevisionBarrierState:
         self.generator_calls = 0
         self.verifier_calls = 0
         self.released = False
+        self._waiting: dict[BarrierRole, int] = {"generator": 0, "verifier": 0}
         self._release_event = asyncio.Event()
         self._release_event.set()
 
@@ -60,6 +61,7 @@ class _RevisionBarrierState:
         self.generator_calls = 0
         self.verifier_calls = 0
         self.released = False
+        self._waiting = {"generator": 0, "verifier": 0}
         self._release_event = asyncio.Event()
         self._release_event.set()
 
@@ -78,7 +80,13 @@ class _RevisionBarrierState:
     async def wait_if_armed(self, role: BarrierRole) -> None:
         if self.hold == role:
             self.record_entered(role)
-            await self._release_event.wait()
+            waiting = self._waiting
+            release_event = self._release_event
+            waiting[role] += 1
+            try:
+                await release_event.wait()
+            finally:
+                waiting[role] -= 1
 
     def active_revision_tasks(self) -> list[str]:
         jobs = getattr(self._product.state, "document_jobs", None)
@@ -95,6 +103,8 @@ class _RevisionBarrierState:
             "hold": self.hold,
             "generator_entered": self.generator_entered,
             "verifier_entered": self.verifier_entered,
+            "generator_blocked": self._waiting["generator"] > 0,
+            "verifier_blocked": self._waiting["verifier"] > 0,
             "generator_calls": self.generator_calls,
             "verifier_calls": self.verifier_calls,
             "released": self.released,

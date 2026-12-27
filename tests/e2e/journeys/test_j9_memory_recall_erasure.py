@@ -84,13 +84,25 @@ async def test_recall_returns_the_matching_entry_and_only_the_callers(
     alice_second = await _store_semantic(client, alice, other_content)
     bob_entry = await _store_semantic(client, bob, shared_content)
 
-    response = await client.get(
+    for query_text, expected_id in (
+        (shared_content, alice_first),
+        (other_content, alice_second),
+    ):
+        top = await client.get(
+            "/api/v1/memory",
+            headers=alice.headers,
+            params={"tier": "semantic", "q": query_text, "limit": 1},
+        )
+        assert top.status_code == 200, top.text
+        assert [item["id"] for item in top.json()["items"]] == [expected_id]
+
+    broad = await client.get(
         "/api/v1/memory",
         headers=alice.headers,
         params={"tier": "semantic", "q": shared_content},
     )
-    assert response.status_code == 200, response.text
-    returned_ids = [item["id"] for item in response.json()["items"]]
+    assert broad.status_code == 200, broad.text
+    returned_ids = [item["id"] for item in broad.json()["items"]]
     assert alice_first in returned_ids, returned_ids
     assert set(returned_ids) <= {alice_first, alice_second}, returned_ids
     assert bob_entry not in returned_ids

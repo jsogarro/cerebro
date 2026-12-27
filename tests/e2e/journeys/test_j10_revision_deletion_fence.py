@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -11,7 +13,12 @@ import asyncpg
 import httpx
 import pytest
 
-from tests.e2e.journeys.harness import Account, control_headers
+from tests.e2e.journeys.harness import (
+    PASSWORD,
+    Account,
+    control_headers,
+    record_secret,
+)
 
 NewAccount = Callable[[str], Awaitable[Account]]
 
@@ -54,21 +61,28 @@ async def _barrier_release(client: httpx.AsyncClient) -> dict[str, Any]:
     return dict(resp.json())
 
 
+def _revision_task_name(critique_id: str, revision_id: str) -> str:
+    return f"revision:{critique_id}:{revision_id}"
+
+
+def _active_tasks(barrier: dict[str, Any]) -> list[str]:
+    tasks = barrier["active_revision_tasks"]
+    assert isinstance(tasks, list), barrier
+    return [str(name) for name in tasks]
+
+
 async def _wait_for_task_end(
-    client: httpx.AsyncClient, revision_id: str, timeout_s: float = 30.0
+    client: httpx.AsyncClient, task_name: str, timeout_s: float = 30.0
 ) -> dict[str, Any]:
     deadline = time.monotonic() + timeout_s
-    suffix = f":{revision_id}"
     last: dict[str, Any] = {}
     while time.monotonic() < deadline:
         last = await _barrier_status(client)
-        if not any(
-            name.endswith(suffix) for name in last.get("active_revision_tasks", [])
-        ):
+        if task_name not in _active_tasks(last):
             return last
         await asyncio.sleep(0.1)
     raise TimeoutError(
-        f"revision task for {revision_id} still active after {timeout_s}s: {last}"
+        f"revision task {task_name!r} still active after {timeout_s}s: {last}"
     )
 
 
@@ -76,24 +90,34 @@ async def _wait_for_barrier_and_running(
     client: httpx.AsyncClient,
     account: Account,
     revision_id: str,
-    entered_key: str,
+    role: str,
+    *,
+    task_name: str,
     timeout_s: float = 30.0,
 ) -> dict[str, Any]:
+    entered_key = f"{role}_entered"
+    blocked_key = f"{role}_blocked"
     deadline = time.monotonic() + timeout_s
     last_barrier: dict[str, Any] = {}
     last_status: str | None = None
     while time.monotonic() < deadline:
         last_barrier = await _barrier_status(client)
+        tasks = _active_tasks(last_barrier)
         rev_resp = await client.get(
             f"/api/v1/revisions/{revision_id}", headers=account.headers
         )
         if rev_resp.status_code == 200:
             last_status = str(rev_resp.json().get("status"))
-        if last_barrier.get(entered_key) == 1 and last_status == "running":
+        if (
+            last_barrier[entered_key] == 1
+            and last_barrier[blocked_key] is True
+            and task_name in tasks
+            and last_status == "running"
+        ):
             return last_barrier
         await asyncio.sleep(0.1)
     raise TimeoutError(
-        f"revision {revision_id} did not reach {entered_key}==1 and running "
+        f"revision {revision_id} did not hold at {role} with active task {task_name!r} "
         f"within {timeout_s}s; barrier={last_barrier}, status={last_status!r}"
     )
 
@@ -216,9 +240,9 @@ async def test_revision_applies_only_the_accepted_edit(
         },
     )
     assert mismatch.status_code == 409, mismatch.text
-    detail = mismatch.json()["detail"]
-    assert detail["code"] == "consent_mismatch", detail
-    server_values = detail["details"]
+    error = mismatch.json()["error"]
+    assert error["code"] == "consent_mismatch", error
+    server_values = error["details"]
 
     revision_id = await _start_revision(
         client,
@@ -272,8 +296,9 @@ async def test_deleting_the_document_while_a_revision_is_running_leaves_nothing_
         revision_id = await _start_revision(
             client, alice, critique_id, _valid_revision_payload(config)
         )
+        task_name = _revision_task_name(critique_id, revision_id)
         await _wait_for_barrier_and_running(
-            client, alice, revision_id, "generator_entered"
+            client, alice, revision_id, "generator", task_name=task_name
         )
 
         deleted = await client.delete(
@@ -282,9 +307,7 @@ async def test_deleting_the_document_while_a_revision_is_running_leaves_nothing_
         assert deleted.status_code == 204, deleted.text
 
         await _barrier_release(client)
-        await asyncio.sleep(3.0)
-
-        barrier = await _barrier_status(client)
+        barrier = await _wait_for_task_end(client, task_name)
         assert barrier["verifier_calls"] == 0, barrier
 
         after = await client.get(
@@ -314,8 +337,9 @@ async def test_the_provider_call_fence_stops_the_next_call(
         revision_id = await _start_revision(
             client, alice, critique_id, _valid_revision_payload(config)
         )
+        task_name = _revision_task_name(critique_id, revision_id)
         await _wait_for_barrier_and_running(
-            client, alice, revision_id, "generator_entered"
+            client, alice, revision_id, "generator", task_name=task_name
         )
 
         # Bump deletion_generation directly while keeping the document and revision rows.
@@ -326,7 +350,7 @@ async def test_the_provider_call_fence_stops_the_next_call(
         )
 
         await _barrier_release(client)
-        barrier = await _wait_for_task_end(client, revision_id)
+        barrier = await _wait_for_task_end(client, task_name)
 
         assert barrier["verifier_calls"] == 0, barrier
         assert barrier["generator_calls"] == 1, barrier
@@ -370,8 +394,9 @@ async def test_the_commit_checks_discard_a_completed_result(
         revision_id = await _start_revision(
             client, alice, critique_id, _valid_revision_payload(config)
         )
+        task_name = _revision_task_name(critique_id, revision_id)
         before = await _wait_for_barrier_and_running(
-            client, alice, revision_id, "verifier_entered"
+            client, alice, revision_id, "verifier", task_name=task_name
         )
         gen_before = before["generator_calls"]
         ver_before = before["verifier_calls"]
@@ -384,7 +409,7 @@ async def test_the_commit_checks_discard_a_completed_result(
         )
 
         await _barrier_release(client)
-        after = await _wait_for_task_end(client, revision_id)
+        after = await _wait_for_task_end(client, task_name)
 
         item_count = await db.fetchval(
             "SELECT count(*) FROM revision_items WHERE revision_id = $1::uuid",
@@ -418,11 +443,49 @@ async def test_the_commit_checks_discard_a_completed_result(
         await _barrier_reset(client)
 
 
+async def _same_org_account(
+    client: httpx.AsyncClient,
+    db: asyncpg.Connection,
+    new_account: NewAccount,
+    org_id: str,
+    prefix: str,
+) -> Account:
+    account = await new_account(prefix)
+    await db.execute(
+        "UPDATE users SET organization_id = $1::uuid WHERE id = $2::uuid",
+        org_id,
+        account.user_id,
+    )
+    login = await client.post(
+        "/api/v1/auth/login",
+        json={"email": account.email, "password": PASSWORD},
+    )
+    assert login.status_code == 200, login.text
+    tokens = login.json()["tokens"]
+    token = str(tokens["access_token"])
+    record_secret(token)
+    if tokens.get("refresh_token"):
+        record_secret(str(tokens["refresh_token"]))
+    payload = token.split(".")[1]
+    claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    assert claims["organization_id"] == org_id, claims
+    return Account(
+        email=account.email,
+        user_id=account.user_id,
+        org_id=org_id,
+        headers={"Authorization": f"Bearer {token}"},
+        token=token,
+    )
+
+
 async def test_revisions_are_invisible_across_organizations(
-    client: httpx.AsyncClient, new_account: NewAccount
+    client: httpx.AsyncClient, db: asyncpg.Connection, new_account: NewAccount
 ) -> None:
     await _barrier_reset(client)
     alice, bob = await new_account("alice"), await new_account("bob")
+    coworker = await _same_org_account(client, db, new_account, alice.org_id, "carol")
+    assert coworker.org_id == alice.org_id and coworker.user_id != alice.user_id
+
     _document_id, critique_id, config = await _upload_and_critique(client, alice)
     payload = _valid_revision_payload(config)
     revision_id = await _start_revision(client, alice, critique_id, payload)
@@ -437,9 +500,16 @@ async def test_revisions_are_invisible_across_organizations(
         ("GET", f"/api/v1/revisions/{revision_id}/revised", None),
         ("DELETE", f"/api/v1/revisions/{revision_id}", None),
     )
-    for method, path, body in routes:
-        resp = await client.request(method, path, headers=bob.headers, json=body)
-        assert resp.status_code == 404, (method, path, resp.status_code, resp.text)
+    for caller in (bob, coworker):
+        for method, path, body in routes:
+            resp = await client.request(method, path, headers=caller.headers, json=body)
+            assert resp.status_code == 404, (
+                caller.email,
+                method,
+                path,
+                resp.status_code,
+                resp.text,
+            )
 
     own = await client.get(f"/api/v1/revisions/{revision_id}", headers=alice.headers)
     assert own.status_code == 200, own.text
