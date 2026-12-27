@@ -4,9 +4,11 @@
 Offline dry-run (default, no network or external database):
     CEREBRO_DISABLE_DOTENV=1 .venv/bin/python scripts/eval_c1_crossref_citations.py
 
-Live owner check (lists up to 30 minted citations from real runs for publisher-page
-comparison, reports lookup/coverage counts across real runs, and prints before/after
-reference counts for completed projects with no run id):
+Live owner check (lists up to --max-citations minted citations and, independently,
+up to --max-citations confirmed citations from real runs for publisher-page
+comparison, reports lookup/coverage counts including coverage.confirmed_dois
+counting distinct confirmed DOIs across screened runs before the --max-citations
+cap, and prints before/after reference counts for completed projects with no run id):
     .venv/bin/python scripts/eval_c1_crossref_citations.py \\
         --live --database-url "$DATABASE_URL" \\
         --organization-id "$ORGANIZATION_ID" \\
@@ -75,7 +77,7 @@ from src.agents.integrations.mcp_tool_specs import (  # noqa: E402
 )
 from src.api.routes import reports as report_routes  # noqa: E402
 from src.api.routes.reports import CreateReportRequest, ReportResponse  # noqa: E402
-from src.core.acquisition.doi import normalize_doi  # noqa: E402
+from src.core.acquisition.doi import encode_doi_path, normalize_doi  # noqa: E402
 from src.core.acquisition.service import SourceAcquisitionService  # noqa: E402
 from src.core.acquisition.snapshots import (  # noqa: E402
     FilesystemSnapshotStore,
@@ -218,6 +220,10 @@ def _dedupe_rows_by_doi(
     return deduped
 
 
+def _publisher_url(doi: str) -> str:
+    return f"https://doi.org/{encode_doi_path(doi)}" if doi else ""
+
+
 def _minted_rows_from_response(
     run_id: str,
     response: ReportResponse,
@@ -243,7 +249,7 @@ def _minted_rows_from_response(
                 "title": title,
                 "year": year,
                 "first_author": first_author,
-                "publisher_url": f"https://doi.org/{doi}" if doi else "",
+                "publisher_url": _publisher_url(doi),
             }
         )
     return rows
@@ -351,7 +357,7 @@ def _minted_rows_from_bound(
                 "title": title,
                 "year": year,
                 "first_author": first_author,
-                "publisher_url": f"https://doi.org/{doi}" if doi else "",
+                "publisher_url": _publisher_url(doi),
             }
         )
     return rows
@@ -802,12 +808,23 @@ async def _load_crossref_records_by_evidence_id(
     return records
 
 
+@dataclass(frozen=True)
+class _ConfirmedEntry:
+    attempt_id: str
+    entry: Mapping[str, Any]
+    ref_to_search_eid: Mapping[str, str]
+
+
 def _invocation_crossref_record_for_doi(
-    inv_rows: Sequence[AgentToolInvocation], canon_doi: str
+    inv_rows: Sequence[AgentToolInvocation],
+    canon_doi: str,
+    *,
+    attempt_id: str,
 ) -> Mapping[str, Any] | None:
     for inv in inv_rows:
         if (
-            inv.tool_name != TOOL_RESOLVE_DOI
+            inv.attempt_id != attempt_id
+            or inv.tool_name != TOOL_RESOLVE_DOI
             or inv.status != ToolInvocationStatus.SUCCEEDED.value
             or not isinstance(inv.output, Mapping)
             or not inv.output.get("resolved")
@@ -845,7 +862,7 @@ def _extract_worker_confirmations(
 
 async def _load_confirmed_entries_for_run(
     session: AsyncSession, *, run_id: str, organization_id: UUID
-) -> list[tuple[Mapping[str, Any], dict[str, str]]]:
+) -> list[_ConfirmedEntry]:
     attempt_rows = list(
         (
             await session.execute(
@@ -864,7 +881,7 @@ async def _load_confirmed_entries_for_run(
         .scalars()
         .all()
     )
-    confirmed_entries: list[tuple[Mapping[str, Any], dict[str, str]]] = []
+    confirmed_entries: list[_ConfirmedEntry] = []
     for attempt in attempt_rows:
         journaled = attempt.journaled_result
         if not isinstance(journaled, Mapping):
@@ -874,20 +891,31 @@ async def _load_confirmed_entries_for_run(
             continue
         for worker_out in worker_map.values():
             if isinstance(worker_out, Mapping):
-                confirmed_entries.extend(_extract_worker_confirmations(worker_out))
+                for entry, ref_to_search_eid in _extract_worker_confirmations(
+                    worker_out
+                ):
+                    confirmed_entries.append(
+                        _ConfirmedEntry(
+                            attempt_id=attempt.attempt_id,
+                            entry=entry,
+                            ref_to_search_eid=ref_to_search_eid,
+                        )
+                    )
     return confirmed_entries
 
 
 def _build_confirmed_rows(
     run_id: str,
-    confirmed_entries: Sequence[tuple[Mapping[str, Any], Mapping[str, str]]],
+    confirmed_entries: Sequence[_ConfirmedEntry],
     *,
     crossref_by_eid: Mapping[str, Mapping[str, Any]],
     inv_rows: Sequence[AgentToolInvocation],
     evidence_titles: Mapping[str, str],
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    for entry, ref_to_search_eid in confirmed_entries:
+    for confirmed in confirmed_entries:
+        entry = confirmed.entry
+        ref_to_search_eid = confirmed.ref_to_search_eid
         raw_doi = entry.get("doi")
         canon_doi = normalize_doi(raw_doi) if isinstance(raw_doi, str) else None
         if canon_doi is None:
@@ -896,16 +924,18 @@ def _build_confirmed_rows(
         crossref_eid = (
             raw_cr_eid if isinstance(raw_cr_eid, str) and raw_cr_eid else None
         )
+        record: Mapping[str, Any] | None = None
         if crossref_eid is not None:
-            record = crossref_by_eid.get(crossref_eid)
+            candidate = crossref_by_eid.get(crossref_eid)
+            if (
+                isinstance(candidate, Mapping)
+                and crossref_record_matches_doi(candidate, canon_doi)[0]
+            ):
+                record = candidate
         else:
-            record = _invocation_crossref_record_for_doi(inv_rows, canon_doi)
-        raw_cr_doi = record.get("crossref_doi") if isinstance(record, Mapping) else None
-        display_doi = (
-            raw_cr_doi.strip()
-            if isinstance(raw_cr_doi, str) and normalize_doi(raw_cr_doi)
-            else canon_doi
-        )
+            record = _invocation_crossref_record_for_doi(
+                inv_rows, canon_doi, attempt_id=confirmed.attempt_id
+            )
         year, first_author = _extract_confirmation_year_and_author(record)
         raw_ref = entry.get("ref")
         search_eid = (
@@ -919,13 +949,11 @@ def _build_confirmed_rows(
                 "run_id": run_id,
                 "evidence_id": search_eid,
                 "crossref_evidence_id": crossref_eid,
-                "doi": display_doi,
+                "doi": canon_doi,
                 "title": title,
                 "year": year,
                 "first_author": first_author,
-                "publisher_url": f"https://doi.org/{display_doi}"
-                if display_doi
-                else "",
+                "publisher_url": _publisher_url(canon_doi),
             }
         )
     return rows
@@ -1227,7 +1255,16 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Organization UUID to scope PostgreSQL RLS and queries in --live mode (required with --live).",
     )
-    parser.add_argument("--max-citations", type=int, default=30)
+    parser.add_argument(
+        "--max-citations",
+        type=int,
+        default=30,
+        help=(
+            "Maximum deduplicated rows emitted per citation table "
+            "(caps minted_citations and confirmed_citations independently; "
+            "coverage.minted and coverage.confirmed_dois report pre-cap totals)."
+        ),
+    )
     parser.add_argument("--max-runs", type=int, default=10)
     parser.add_argument("--max-projects", type=int, default=20)
     parser.add_argument("--json-out", type=Path, default=None)

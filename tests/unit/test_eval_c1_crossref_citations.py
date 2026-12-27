@@ -244,6 +244,8 @@ async def _seed_minted_source(
     title: str,
     author_family: str,
     now: datetime,
+    year: int = 2024,
+    attempt_id: str = "attempt-1",
     crossref_title: str | None = None,
     crossref_snapshot_metadata: dict[str, Any] | None = None,
 ) -> str:
@@ -293,7 +295,7 @@ async def _seed_minted_source(
         "title": crossref_title if crossref_title is not None else title,
         "author_families": [author_family],
         "authors": [f"{author_family}, A."],
-        "year": 2024,
+        "year": year,
         "journal": "Journal of Tests",
     }
     cr_bytes = json.dumps(
@@ -308,7 +310,7 @@ async def _seed_minted_source(
             tool_invocation_id=inv_id,
             run_id=run_id,
             task_id="task-1",
-            attempt_id="attempt-1",
+            attempt_id=attempt_id,
             tool_name=TOOL_RESOLVE_DOI,
             tool_version="1.0.0",
             status=ToolInvocationStatus.SUCCEEDED,
@@ -1728,6 +1730,7 @@ async def test_live_confirmed_citations_ignores_failed_attempts_maps_ref_and_han
             doi="10.1000/succ.ref",
             title="Mapped Ref Search Title",
             author_family="Shor",
+            attempt_id=f"att-{run_id}-succeeded-2",
             now=now,
             crossref_title="Crossref Title Ignored",
         )
@@ -1807,3 +1810,339 @@ async def test_live_confirmed_citations_ignores_failed_attempts_maps_ref_and_han
     assert confirmed[0]["evidence_id"] == ev1
     assert confirmed[0]["crossref_evidence_id"] is None
     assert payload["coverage"]["confirmed_dois"] == 1
+
+
+@pytest.mark.asyncio
+async def test_live_confirmed_citations_keeps_journaled_doi_when_crossref_evidence_mismatches(
+    tmp_path: Path,
+) -> None:
+    """Mismatched Crossref evidence_id must not overwrite the journaled DOI or leak wrong metadata."""
+    mod = _load_script_module()
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    db_file = tmp_path / "live_confirmed_mismatch.db"
+    db_url = f"sqlite+aiosqlite:///{db_file}"
+    snapshot_dir = tmp_path / "snapshots"
+    store = FilesystemSnapshotStore(root=snapshot_dir)
+    org_id = uuid4()
+    run_id = "run-conf-mismatch"
+
+    engine = create_async_engine(db_url)
+    factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all, tables=_LIVE_SCHEMA_TABLES)
+
+    async with factory() as session:
+        session.add(
+            AgentRun(
+                run_id=run_id,
+                tenant_id=str(org_id),
+                organization_id=org_id,
+                workflow_definition_id="research.single-worker",
+                workflow_definition_version="1.0.0",
+                routing_policy_id="default",
+                routing_policy_version="1.0.0",
+                idempotency_key="idem-conf-mismatch",
+                requested_by="eval-c1-test",
+                status="succeeded",
+            )
+        )
+        await session.flush()
+
+        ev_a = await _seed_minted_source(
+            session,
+            store,
+            run_id=run_id,
+            org_id=org_id,
+            idx=1,
+            doi="10.1000/a",
+            title="Paper A Search Title",
+            author_family="AuthorA",
+            now=now,
+            year=2020,
+        )
+        ev_b = await _seed_minted_source(
+            session,
+            store,
+            run_id=run_id,
+            org_id=org_id,
+            idx=2,
+            doi="10.1000/b",
+            title="Paper B Search Title",
+            author_family="AuthorB",
+            now=now,
+            year=2024,
+        )
+        await _seed_succeeded_attempt(
+            session,
+            run_id=run_id,
+            org_id=org_id,
+            journaled_result={
+                "agent_results": {
+                    "literature_review": {
+                        "doi_confirmation": [
+                            {
+                                "ref": ev_a,
+                                "doi": "10.1000/a",
+                                "status": "confirmed",
+                                "evidence_id": f"ev-cr-{run_id}-2",
+                            },
+                            {
+                                "ref": ev_b,
+                                "doi": "10.1000/b",
+                                "status": "confirmed",
+                                "evidence_id": f"ev-cr-{run_id}-2",
+                            },
+                        ]
+                    }
+                }
+            },
+        )
+        await session.commit()
+    await engine.dispose()
+
+    payload = await mod._run_live_owner_check(
+        mod._LiveCheckConfig(
+            database_url=db_url,
+            snapshot_dir=snapshot_dir,
+            organization_id=org_id,
+            max_citations=30,
+            max_runs=10,
+            max_projects=20,
+        )
+    )
+
+    confirmed = payload["confirmed_citations"]
+    assert [row["doi"] for row in confirmed] == ["10.1000/a", "10.1000/b"]
+    assert confirmed[0]["title"] == "Paper A Search Title"
+    assert confirmed[0]["year"] == ""
+    assert confirmed[0]["first_author"] == ""
+    assert confirmed[0]["publisher_url"] == "https://doi.org/10.1000/a"
+    assert confirmed[1]["title"] == "Paper B Search Title"
+    assert confirmed[1]["year"] == "2024"
+    assert confirmed[1]["first_author"] == "AuthorB"
+    assert payload["coverage"]["confirmed_dois"] == 2
+
+
+@pytest.mark.asyncio
+async def test_live_confirmed_citations_fallback_scopes_to_entry_attempt_id(
+    tmp_path: Path,
+) -> None:
+    """When crossref evidence_id is absent, fallback only uses invocations from the entry's attempt."""
+    mod = _load_script_module()
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    db_file = tmp_path / "live_confirmed_attempt_scope.db"
+    db_url = f"sqlite+aiosqlite:///{db_file}"
+    snapshot_dir = tmp_path / "snapshots"
+    store = FilesystemSnapshotStore(root=snapshot_dir)
+    org_id = uuid4()
+    run_id = "run-conf-attempt-scope"
+    failed_attempt_id = f"att-{run_id}-failed-1"
+    succeeded_attempt_id = f"att-{run_id}-succeeded-2"
+
+    engine = create_async_engine(db_url)
+    factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all, tables=_LIVE_SCHEMA_TABLES)
+
+    async with factory() as session:
+        session.add(
+            AgentRun(
+                run_id=run_id,
+                tenant_id=str(org_id),
+                organization_id=org_id,
+                workflow_definition_id="research.single-worker",
+                workflow_definition_version="1.0.0",
+                routing_policy_id="default",
+                routing_policy_version="1.0.0",
+                idempotency_key="idem-conf-attempt-scope",
+                requested_by="eval-c1-test",
+                status="succeeded",
+            )
+        )
+        await session.flush()
+
+        # Attempt 1 (failed) ran resolve_doi first and returned stale/different metadata.
+        await _seed_succeeded_attempt(
+            session,
+            run_id=run_id,
+            org_id=org_id,
+            attempt_suffix="failed-1",
+            ordinal=1,
+            status="failed",
+            journaled_result={},
+        )
+        await _seed_minted_source(
+            session,
+            store,
+            run_id=run_id,
+            org_id=org_id,
+            idx=1,
+            doi="10.1000/shared.doi",
+            title="Shared Paper Title",
+            author_family="FailedAttemptAuthor",
+            year=1999,
+            attempt_id=failed_attempt_id,
+            now=now,
+        )
+        await _seed_minted_source(
+            session,
+            store,
+            run_id=run_id,
+            org_id=org_id,
+            idx=2,
+            doi="10.1000/failed.only",
+            title="Failed Only Paper Title",
+            author_family="LeakedFromFailed",
+            year=1998,
+            attempt_id=failed_attempt_id,
+            now=now,
+        )
+
+        # Attempt 2 (succeeded) resolved 10.1000/shared.doi with updated metadata,
+        # and did not resolve 10.1000/failed.only.
+        ev_shared = await _seed_minted_source(
+            session,
+            store,
+            run_id=run_id,
+            org_id=org_id,
+            idx=3,
+            doi="10.1000/shared.doi",
+            title="Shared Paper Title",
+            author_family="SucceededAttemptAuthor",
+            year=2025,
+            attempt_id=succeeded_attempt_id,
+            now=now,
+        )
+        await _seed_succeeded_attempt(
+            session,
+            run_id=run_id,
+            org_id=org_id,
+            attempt_suffix="succeeded-2",
+            ordinal=2,
+            status="succeeded",
+            journaled_result={
+                "agent_results": {
+                    "literature_review": {
+                        "doi_confirmation": [
+                            {
+                                "ref": ev_shared,
+                                "doi": "10.1000/shared.doi",
+                                "status": "confirmed",
+                                "evidence_id": None,
+                            },
+                            {
+                                "ref": f"ev-search-{run_id}-2",
+                                "doi": "10.1000/failed.only",
+                                "status": "confirmed",
+                                "evidence_id": None,
+                            },
+                        ]
+                    }
+                }
+            },
+        )
+        await session.commit()
+    await engine.dispose()
+
+    payload = await mod._run_live_owner_check(
+        mod._LiveCheckConfig(
+            database_url=db_url,
+            snapshot_dir=snapshot_dir,
+            organization_id=org_id,
+            max_citations=30,
+            max_runs=10,
+            max_projects=20,
+        )
+    )
+
+    confirmed = payload["confirmed_citations"]
+    assert [row["doi"] for row in confirmed] == [
+        "10.1000/shared.doi",
+        "10.1000/failed.only",
+    ]
+    assert confirmed[0]["year"] == "2025"
+    assert confirmed[0]["first_author"] == "SucceededAttemptAuthor"
+    assert confirmed[1]["year"] == ""
+    assert confirmed[1]["first_author"] == ""
+
+
+def test_publisher_url_encodes_doi_suffix_special_characters() -> None:
+    """DOI suffixes containing URL-special characters like '#' must be percent-encoded in publisher_url."""
+    from types import SimpleNamespace
+
+    mod = _load_script_module()
+    doi = "10.1000/a#part"
+    expected_url = "https://doi.org/10.1000/a%23part"
+
+    confirmed_rows = mod._build_confirmed_rows(
+        "run-hash",
+        [
+            mod._ConfirmedEntry(
+                attempt_id="att-hash-1",
+                entry={
+                    "ref": "ev-1",
+                    "doi": doi,
+                    "status": "confirmed",
+                    "evidence_id": "ev-cr-1",
+                },
+                ref_to_search_eid={"ev-1": "ev-1"},
+            )
+        ],
+        crossref_by_eid={
+            "ev-cr-1": {
+                "crossref_doi": doi,
+                "year": 2024,
+                "author_families": ["Smith"],
+            }
+        },
+        inv_rows=[],
+        evidence_titles={"ev-1": "Hash Suffix Paper"},
+    )
+    assert confirmed_rows[0]["doi"] == doi
+    assert confirmed_rows[0]["publisher_url"] == expected_url
+
+    fake_response = SimpleNamespace(
+        citations=[
+            {
+                "status": "minted",
+                "citation_id": "c-1",
+                "evidence_id": "ev-1",
+                "doi": doi,
+                "year": "2024",
+                "authors": ["Smith"],
+            }
+        ]
+    )
+    response_rows = mod._minted_rows_from_response(
+        "run-hash", fake_response, evidence_titles={"ev-1": "Hash Suffix Paper"}
+    )
+    assert response_rows[0]["publisher_url"] == expected_url
+
+    fake_bound = SimpleNamespace(
+        minted=[
+            SimpleNamespace(
+                citation_id="c-2",
+                evidence_id="ev-1",
+                metadata=SimpleNamespace(
+                    authors=[SimpleNamespace(value="Smith")],
+                    year=SimpleNamespace(value="2024"),
+                    doi=SimpleNamespace(value=doi, evidence_id="ev-cr-1"),
+                ),
+            )
+        ]
+    )
+    bound_rows = mod._minted_rows_from_bound(
+        "run-hash", fake_bound, evidence_titles={"ev-1": "Hash Suffix Paper"}
+    )
+    assert bound_rows[0]["publisher_url"] == expected_url
+
+
+def test_cli_help_documents_confirmed_citations_cap_and_coverage_count() -> None:
+    """--help must document both citation tables, their independent --max-citations cap, and coverage.confirmed_dois."""
+    proc = _run_script("--help")
+    assert proc.returncode == 0, proc.stderr
+    help_text = proc.stdout.lower()
+    assert "confirmed_citations" in help_text
+    assert "minted_citations" in help_text
+    assert "independent" in help_text
+    assert "coverage.confirmed_dois" in help_text
