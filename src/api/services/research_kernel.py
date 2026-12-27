@@ -25,6 +25,11 @@ from src.api.services.execution_authority_resolver import (
     ExecutionAuthorityError,
     ExecutionAuthorityUnavailableError,
 )
+from src.api.services.run_read_service import (
+    public_claim_support_rows,
+    public_execution_errors,
+    public_report_content,
+)
 from src.core.contracts.trust import TrustClassification
 from src.core.kernel import (
     ResearchKernel,
@@ -592,9 +597,12 @@ async def get_kernel_execution_results(
 ) -> dict[str, Any] | None:
     """Read results through the adapter owned by the canonical kernel."""
 
-    return await _execution_adapter(kernel).get_execution_results(
+    raw = await _execution_adapter(kernel).get_execution_results(
         execution_id, organization_id=organization_id
     )
+    if raw is None:
+        return None
+    return cast(dict[str, Any], public_report_content(raw))
 
 
 async def resume_kernel_execution(
@@ -654,7 +662,10 @@ def execution_status_payload(
         "routing_decision": exec_status.routing_decision,
         "execution_plan": _recorded_plan_summary(exec_status),
         "execution_time_seconds": exec_status.execution_time_seconds,
-        "errors": exec_status.errors,
+        "errors": public_execution_errors(
+            getattr(exec_status, "errors", None),
+            failure_code=getattr(exec_status, "failure_code", None),
+        ),
         "timestamp": datetime.now(UTC).isoformat(),
     }
 
@@ -680,7 +691,7 @@ def _label_external_content(value: Any) -> Any:
     return deepcopy(value)
 
 
-def _summarize_claim_verdicts(rows: list[Any]) -> dict[str, Any]:
+def _summarize_claim_verdicts(rows: list[tuple[str, Any]]) -> dict[str, Any]:
     counts = {
         "supported": 0,
         "partially_supported": 0,
@@ -697,13 +708,13 @@ def _summarize_claim_verdicts(rows: list[Any]) -> dict[str, Any]:
         }
 
     claims: list[dict[str, Any]] = []
-    for row in rows:
+    for claim_id, row in rows:
         row_status = str(row.status)
         if row_status in counts:
             counts[row_status] += 1
         claims.append(
             {
-                "claim_id": row.claim_id,
+                "claim_id": claim_id,
                 "claim_text": row.claim_text,
                 "status": row_status,
                 "absent_evidence_reason": row.absent_evidence_reason,
@@ -743,9 +754,10 @@ async def build_research_results_payload(
         getattr(exec_status, "run_id", None) if exec_status is not None else None
     )
 
-    claim_rows: list[Any] = []
+    public_claims: list[tuple[str, Any]] = []
     if session_factory is not None and run_id:
         from src.models.db.session import tenant_session
+        from src.repositories.artifact_repository import ArtifactRepository
         from src.repositories.claim_support_repository import ClaimSupportRepository
         from src.repositories.tenant_scope import normalize_organization_id
 
@@ -758,13 +770,22 @@ async def build_research_results_payload(
                 organization_id=normalized_org,
                 latest_per_claim=True,
             )
+            artifacts_by_id = (
+                await ArtifactRepository(session).get_artifacts_by_ids(
+                    [row.artifact_id for row in claim_rows],
+                    organization_id=normalized_org,
+                )
+                if claim_rows
+                else {}
+            )
+            public_claims = public_claim_support_rows(claim_rows, artifacts_by_id)
 
     return {
         "execution_id": execution_id,
         "run_id": run_id,
         "content_trust": TrustClassification.EXTERNAL_UNTRUSTED.value,
         "results": _label_external_content(results),
-        "claim_verdicts": _summarize_claim_verdicts(claim_rows),
+        "claim_verdicts": _summarize_claim_verdicts(public_claims),
     }
 
 
