@@ -109,7 +109,7 @@ if [[ -n "${E2E_PYTHON_CMD:-}" ]]; then
 elif [[ -x "${REPO_ROOT}/.venv/bin/python" ]]; then
     PYTHON_CMD=("${REPO_ROOT}/.venv/bin/python")
 elif command -v uv >/dev/null 2>&1; then
-    PYTHON_CMD=("uv" "run" "python")
+    PYTHON_CMD=("uv" "run" "--project" "${REPO_ROOT}" "python")
 elif command -v python >/dev/null 2>&1; then
     PYTHON_CMD=("python")
 else
@@ -122,7 +122,7 @@ if [[ -n "${E2E_PYTEST_CMD:-}" ]]; then
 elif [[ -x "${REPO_ROOT}/.venv/bin/pytest" ]]; then
     PYTEST_CMD=("${REPO_ROOT}/.venv/bin/pytest")
 elif command -v uv >/dev/null 2>&1; then
-    PYTEST_CMD=("uv" "run" "pytest")
+    PYTEST_CMD=("uv" "run" "--project" "${REPO_ROOT}" "--extra" "dev" "pytest")
 elif command -v pytest >/dev/null 2>&1; then
     PYTEST_CMD=("pytest")
 else
@@ -186,13 +186,13 @@ run_finalize() {
 }
 
 finish() {
+    # Ignore INT/TERM before mutating cleanup state so teardown cannot be skipped.
+    trap '' INT TERM
     if [[ "${FINISH_RAN}" -eq 1 ]]; then
         return 0
     fi
     FINISH_RAN=1
-    # Keep teardown protected from INT/TERM through completion.
     trap - EXIT
-    trap '' INT TERM
     if [[ -f "${OWNER_FILE}" ]]; then
         if [[ "${FINALIZED}" -eq 0 ]]; then
             run_finalize

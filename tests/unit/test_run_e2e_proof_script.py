@@ -724,9 +724,9 @@ from pathlib import Path
 args = sys.argv[1:]
 with Path({str(log2)!r}).open("a", encoding="utf-8") as fh:
     fh.write(json.dumps({{"selected": "uv", "args": args}}) + "\\n")
-# Expected: uv run python ...
-assert args[:2] == ["run", "python"], args
-sys.exit(subprocess.run([{real_py!r}, *args[2:]], check=False).returncode)
+# Expected: uv run --project <repo2> python ...
+assert args[:4] == ["run", "--project", {str(repo2.resolve())!r}, "python"], args
+sys.exit(subprocess.run([{real_py!r}, *args[4:]], check=False).returncode)
 """,
     )
     _make_executable(
@@ -757,3 +757,174 @@ sys.exit(99)
     assert proc2.returncode == 75, proc2.stderr
     calls2 = _read_calls(log2)
     assert calls2 and all(c["selected"] == "uv" for c in calls2), calls2
+
+
+def test_uv_fallback_targets_repo_project_with_dev_extra_from_another_cwd(
+    tmp_path: Path,
+) -> None:
+    real_py = sys.executable
+
+    repo = tmp_path / "target_repo"
+    (repo / "scripts").mkdir(parents=True)
+    (repo / "cerebro" / "web").mkdir(parents=True)
+    (repo / "tests" / "e2e").mkdir(parents=True)
+    for name in ("run_e2e_proof.sh", "proof_bundle.py", "e2e_deadline.py"):
+        shutil.copy2(REPO_ROOT / "scripts" / name, repo / "scripts" / name)
+
+    caller_dir = tmp_path / "caller_project"
+    caller_dir.mkdir()
+    (caller_dir / "pyproject.toml").write_text(
+        '[project]\nname = "unrelated-caller"\nversion = "0.0.1"\n', encoding="utf-8"
+    )
+
+    log_file = tmp_path / "uv_phase_calls.jsonl"
+    stub_dir = tmp_path / "stubs"
+    stub_dir.mkdir()
+
+    stub_compose = _make_executable(
+        stub_dir / "stub-compose", "#!/usr/bin/env bash\necho compose-ok\n"
+    )
+    _make_executable(
+        stub_dir / "e2e_stack.sh",
+        f"""#!/usr/bin/env python3
+import shlex, sys
+from pathlib import Path
+args = sys.argv[1:]
+if args and args[0] == "up":
+    owner_file = Path(args[args.index("--owner-file") + 1])
+    owner_file.parent.mkdir(parents=True, exist_ok=True)
+    entries = [
+        ("COMPOSE_PROJECT_NAME", "cerebro-e2e-uv"),
+        ("E2E_COMPOSE", {str(stub_compose)!r}),
+        ("E2E_COMPOSE_FILE_BASE", "/tmp/a.yml"),
+        ("E2E_COMPOSE_FILE_E2E", "/tmp/b.yml"),
+        ("BASE_URL", "http://127.0.0.1:18000"),
+        ("E2E_DATABASE_URL", "postgresql://u:p@127.0.0.1:15432/db"),
+        ("E2E_APP_DATABASE_URL", "postgresql://a:p@127.0.0.1:15432/db"),
+        ("E2E_OTLP_SINK_URL", "http://127.0.0.1:14319"),
+        ("E2E_CONTROL_TOKEN", {STUB_CONTROL_TOKEN!r}),
+    ]
+    owner_file.write_text("".join(f"{{k}}={{shlex.quote(v)}}\\n" for k, v in entries), encoding="utf-8")
+sys.exit(0)
+""",
+    )
+    _make_executable(
+        stub_dir / "uv",
+        f"""#!/usr/bin/env python3
+import json, os, subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+with Path({str(log_file)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "uv", "cwd": os.getcwd(), "args": args}}) + "\\n")
+if "pytest" in args:
+    sys.exit(0)
+if "python" in args:
+    py_idx = args.index("python")
+    py_args = args[py_idx + 1:]
+    if len(py_args) >= 2 and py_args[0].endswith("proof_bundle.py") and py_args[1] == "collect":
+        sys.exit(0)
+    sys.exit(subprocess.run([{real_py!r}, *py_args], check=False).returncode)
+sys.exit(98)
+""",
+    )
+    _make_executable(stub_dir / "npx", "#!/usr/bin/env bash\nexit 0\n")
+    _make_executable(
+        stub_dir / "python",
+        f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+with Path({str(log_file)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "poison_python", "args": sys.argv[1:]}}) + "\\n")
+sys.exit(99)
+""",
+    )
+    _make_executable(
+        stub_dir / "pytest",
+        f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+with Path({str(log_file)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "poison_pytest", "args": sys.argv[1:]}}) + "\\n")
+sys.exit(99)
+""",
+    )
+
+    env = {
+        "PATH": _path_without_timeout(stub_dir),
+        "HOME": os.environ.get("HOME", str(tmp_path)),
+        "TMPDIR": str(tmp_path),
+        "E2E_PROOF_ROOT": str(tmp_path / "proof"),
+    }
+    subprocess.run(
+        ["bash", str(repo / "scripts" / "run_e2e_proof.sh"), "--skip-restore-drill"],
+        cwd=str(caller_dir),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    calls = _read_calls(log_file)
+    assert not any(c["tool"].startswith("poison_") for c in calls), calls
+    uv_calls = [c for c in calls if c["tool"] == "uv"]
+    assert uv_calls, "expected uv invocations"
+
+    expected_repo = str(repo.resolve())
+    python_uv_calls = [c for c in uv_calls if "python" in c["args"]]
+    pytest_uv_calls = [c for c in uv_calls if "pytest" in c["args"]]
+    assert python_uv_calls, uv_calls
+    assert pytest_uv_calls, uv_calls
+
+    for call in python_uv_calls:
+        assert call["args"][:4] == ["run", "--project", expected_repo, "python"], call
+    for call in pytest_uv_calls:
+        assert call["args"][:6] == [
+            "run",
+            "--project",
+            expected_repo,
+            "--extra",
+            "dev",
+            "pytest",
+        ], call
+
+
+def test_signal_at_finish_entry_before_trap_clear_still_calls_down(
+    tmp_path: Path,
+) -> None:
+    for sig_name in ("TERM", "INT"):
+        case_dir = tmp_path / f"sig_{sig_name.lower()}"
+        case_dir.mkdir()
+        _stub_dir, log_file, _, env = _setup_stubs(case_dir)
+
+        # Deliver the signal via DEBUG trap right before `trap - EXIT` inside finish().
+        # Before the fix, FINISH_RAN is already 1 and INT/TERM are not ignored yet,
+        # so the signal handler exits before down runs.
+        hook = case_dir / "bash_env.sh"
+        hook.write_text(
+            f"""set -o functrace
+__inject_finish_entry_signal() {{
+    if [[ "${{FUNCNAME[1]:-}}" == "finish" && "${{BASH_COMMAND}}" == "trap - EXIT" && "${{__SIGNAL_SENT:-0}}" -eq 0 ]]; then
+        __SIGNAL_SENT=1
+        kill -{sig_name} "$$"
+    fi
+}}
+trap '__inject_finish_entry_signal' DEBUG
+""",
+            encoding="utf-8",
+        )
+        env["BASH_ENV"] = str(hook)
+
+        subprocess.run(
+            ["bash", str(RUNNER_SCRIPT), "--skip-restore-drill"],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        calls = _read_calls(log_file)
+        stack_calls = [c["args"] for c in calls if c["tool"] == "e2e_stack"]
+        assert any(a and a[0] == "up" for a in stack_calls), (sig_name, stack_calls)
+        assert any(a and a[0] == "down" for a in stack_calls), (
+            f"SIG{sig_name} at finish entry skipped down: {stack_calls}"
+        )

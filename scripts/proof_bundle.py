@@ -1561,23 +1561,39 @@ def backup_restore_receipt(exit_code: int | None, log_text: str | None) -> Recei
     return Receipt("pass", "Disposable restore verification PASSED")
 
 
-def load_needles(needles_dir: Path, *, extra_needles: Sequence[str] = ()) -> list[str]:
+def load_needles(
+    needles_dir: Path,
+    *,
+    extra_needles: Sequence[str] = (),
+    require_control: bool = True,
+) -> list[str]:
     """Load raw needles from needles_dir/*.txt plus URL-encoded and base64 variants."""
     raw: list[str] = []
-    if needles_dir.exists():
-        if not needles_dir.is_dir():
-            raise OSError(f"needles path is not a directory: {needles_dir.name}")
+    control_present = False
+    try:
         with os.scandir(needles_dir) as entries:
             txt_paths = sorted(
                 (Path(entry.path) for entry in entries if entry.name.endswith(".txt")),
                 key=lambda p: p.name,
             )
-        for path in txt_paths:
-            raw.extend(
-                line.strip()
-                for line in path.read_text(encoding="utf-8").splitlines()
-                if line.strip()
-            )
+    except FileNotFoundError:
+        if require_control:
+            raise ValueError("missing_control_needle") from None
+        txt_paths = []
+
+    for path in txt_paths:
+        lines = [
+            line.strip()
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        if path.name == "control.txt" and lines:
+            control_present = True
+        raw.extend(lines)
+
+    if require_control and not control_present:
+        raise ValueError("missing_control_needle")
+
     raw.extend(item.strip() for item in extra_needles if item.strip())
 
     expanded: set[str] = set()
@@ -2555,10 +2571,15 @@ def _offline_staging_receipts(
     return receipts
 
 
+_LIVE_SPEND_OWNER_KINDS: frozenset[str] = frozenset(
+    {"research_run", "evaluation_job", "document_job"}
+)
+
+
 def _spend_run_entry(
-    spend_data: Mapping[str, Any] | None, owner_id: str
+    spend_data: Mapping[str, Any] | None, owner_kind: str, owner_id: str
 ) -> Mapping[str, Any] | None:
-    if not isinstance(spend_data, Mapping) or not owner_id:
+    if not isinstance(spend_data, Mapping) or not owner_kind or not owner_id:
         return None
     runs = spend_data.get("runs")
     if not isinstance(runs, list):
@@ -2566,7 +2587,9 @@ def _spend_run_entry(
     matches = [
         entry
         for entry in runs
-        if isinstance(entry, Mapping) and entry.get("owner_id") == owner_id
+        if isinstance(entry, Mapping)
+        and entry.get("owner_kind") == owner_kind
+        and entry.get("owner_id") == owner_id
     ]
     return matches[0] if len(matches) == 1 else None
 
@@ -2574,6 +2597,7 @@ def _spend_run_entry(
 def _check_live_call_accounting(
     data: Mapping[str, Any],
     spend_data: Mapping[str, Any] | None,
+    owner_kind: str,
     owner_id: str,
     min_calls: int,
 ) -> list[str]:
@@ -2586,9 +2610,11 @@ def _check_live_call_accounting(
         problems.append("missing owner_id for spend corroboration")
         return problems
 
-    spend_entry = _spend_run_entry(spend_data, owner_id)
+    spend_entry = _spend_run_entry(spend_data, owner_kind, owner_id)
     if spend_entry is None:
-        problems.append(f"missing corroborating spend entry for owner_id={owner_id!r}")
+        problems.append(
+            f"missing corroborating spend entry for owner_kind={owner_kind!r}, owner_id={owner_id!r}"
+        )
         return problems
 
     call_count = spend_entry.get("call_count")
@@ -2632,7 +2658,11 @@ def live_research_receipt(
     if cost is None or cost < 0:
         problems.append(f"cost_usd={data.get('cost_usd')!r}")
     run_id = str(data.get("run_id") or "")
-    problems.extend(_check_live_call_accounting(data, spend_data, run_id, min_calls=1))
+    problems.extend(
+        _check_live_call_accounting(
+            data, spend_data, "research_run", run_id, min_calls=1
+        )
+    )
     if problems:
         return Receipt("fail", "; ".join(problems))
     return Receipt(
@@ -2664,7 +2694,9 @@ def live_critique_receipt(
         problems.append(f"cost_usd={data.get('cost_usd')!r}")
     critique_id = str(data.get("critique_id") or "")
     problems.extend(
-        _check_live_call_accounting(data, spend_data, critique_id, min_calls=5)
+        _check_live_call_accounting(
+            data, spend_data, "document_job", critique_id, min_calls=5
+        )
     )
     if problems:
         return Receipt("fail", "; ".join(problems))
@@ -2678,18 +2710,29 @@ def _check_live_spend_runs(runs: Any) -> list[str]:
     if not isinstance(runs, list) or not runs:
         return ["runs list missing or empty"]
     problems: list[str] = []
-    seen_owners: set[str] = set()
+    seen_owners: set[tuple[str, str]] = set()
     for idx, entry in enumerate(runs):
         if not isinstance(entry, Mapping):
             problems.append(f"runs[{idx}] malformed")
             continue
+        owner_kind = entry.get("owner_kind")
         owner_id = entry.get("owner_id")
-        if not isinstance(owner_id, str) or not owner_id.strip():
+        valid_kind = (
+            isinstance(owner_kind, str) and owner_kind in _LIVE_SPEND_OWNER_KINDS
+        )
+        valid_id = isinstance(owner_id, str) and bool(owner_id.strip())
+        if not valid_kind:
+            problems.append(f"runs[{idx}] invalid owner_kind={owner_kind!r}")
+        if not valid_id:
             problems.append(f"runs[{idx}] missing owner_id")
-        elif owner_id in seen_owners:
-            problems.append(f"runs[{idx}] duplicate owner_id={owner_id!r}")
-        else:
-            seen_owners.add(owner_id)
+        if valid_kind and valid_id:
+            owner_key = (str(owner_kind), str(owner_id))
+            if owner_key in seen_owners:
+                problems.append(
+                    f"runs[{idx}] duplicate owner=({owner_kind!r}, {owner_id!r})"
+                )
+            else:
+                seen_owners.add(owner_key)
         call_count = entry.get("call_count")
         if not _is_strict_int(call_count) or call_count < 1:
             problems.append(f"runs[{idx}] call_count={call_count!r}")
@@ -3015,23 +3058,11 @@ def _write_manifest_and_promote(
     return 0 if manifest["verdict"] == "pass" else 1
 
 
-def _validate_finalize_preconditions(
-    staging: Path, publish: Path, tier: str
-) -> str | None:
+def _validate_finalize_preconditions(publish: Path, tier: str) -> str | None:
     if tier not in REQUIRED:
         return "unknown_tier"
-    bundle_dst = publish / "bundle"
-    if bundle_dst.exists():
+    if (publish / "bundle").exists():
         return "publish_bundle_already_exists"
-    control_needle_file = staging / "needles" / "control.txt"
-    if not control_needle_file.is_file():
-        return "missing_control_needle"
-    try:
-        content = control_needle_file.read_text(encoding="utf-8").strip()
-    except (OSError, UnicodeDecodeError):
-        return "needle_read_error"
-    if not content:
-        return "missing_control_needle"
     return None
 
 
@@ -3139,7 +3170,7 @@ def finalize(
     opener_fn: Callable[[Sequence[Path]], tuple[bool, str]] | None = None,
 ) -> int:
     """Sanitize, verify, decide verdict, and atomically promote publish/bundle."""
-    refusal = _validate_finalize_preconditions(staging, publish, tier)
+    refusal = _validate_finalize_preconditions(publish, tier)
     if refusal is not None:
         _write_finalize_failure(publish, refusal)
         return 4
@@ -3160,9 +3191,14 @@ def finalize(
         files_info = _list_tree_sizes(sanitized_tmp) if sanitized_tmp.exists() else []
         if sanitized_tmp.exists():
             shutil.rmtree(sanitized_tmp, ignore_errors=True)
+        reason = (
+            "missing_control_needle"
+            if isinstance(exc, ValueError) and str(exc) == "missing_control_needle"
+            else "packaging_error"
+        )
         _write_finalize_failure(
             publish,
-            "packaging_error",
+            reason,
             files=files_info,
             error_type=exc.__class__.__name__,
         )

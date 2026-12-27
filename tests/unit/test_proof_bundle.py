@@ -1240,12 +1240,14 @@ def test_live_receipts_reject_status_pass_without_observations(tmp_path: Path) -
                 "open_calls": 0,
                 "runs": [
                     {
+                        "owner_kind": "research_run",
                         "owner_id": "run-live-1",
                         "call_count": 1,
                         "unknown_call_count": 0,
                         "open_call_count": 0,
                     },
                     {
+                        "owner_kind": "document_job",
                         "owner_id": "crit-live-1",
                         "call_count": 5,
                         "unknown_call_count": 0,
@@ -1386,12 +1388,14 @@ def test_live_receipts_require_explicit_research_success_and_spend_corroboration
         "open_calls": 0,
         "runs": [
             {
+                "owner_kind": "research_run",
                 "owner_id": "run-live-1",
                 "call_count": 1,
                 "unknown_call_count": 0,
                 "open_call_count": 0,
             },
             {
+                "owner_kind": "document_job",
                 "owner_id": "crit-live-1",
                 "call_count": 5,
                 "unknown_call_count": 0,
@@ -1453,7 +1457,12 @@ def test_live_receipts_require_explicit_research_success_and_spend_corroboration
     spend_missing_owner_id = {
         **base_spend,
         "runs": [
-            {"call_count": 1, "unknown_call_count": 0, "open_call_count": 0},
+            {
+                "owner_kind": "research_run",
+                "call_count": 1,
+                "unknown_call_count": 0,
+                "open_call_count": 0,
+            },
             base_spend["runs"][1],
         ],
     }
@@ -1488,3 +1497,128 @@ def test_viewer_rejection_removes_only_rejected_trace_and_records_withheld(
         if slug != rejected_slug:
             assert (traces_dir / slug).is_file()
     assert f"playwright/traces/{rejected_slug}: trace_open_failed" in withheld
+
+
+def test_live_receipts_require_matching_owner_kind_in_spend_rows() -> None:
+    base_spend: dict[str, Any] = {
+        "cap_usd": "0.05",
+        "daily_budget_limit_usd": "0.05",
+        "total_counted_cost_usd": "0.02",
+        "total_counted_tokens": 500,
+        "known_calls": 6,
+        "unknown_calls": 0,
+        "open_calls": 0,
+        "runs": [
+            {
+                "owner_kind": "research_run",
+                "owner_id": "run-live-1",
+                "call_count": 1,
+                "unknown_call_count": 0,
+                "open_call_count": 0,
+            },
+            {
+                "owner_kind": "document_job",
+                "owner_id": "crit-live-1",
+                "call_count": 5,
+                "unknown_call_count": 0,
+                "open_call_count": 0,
+            },
+        ],
+    }
+    base_research: dict[str, Any] = {
+        "run_id": "run-live-1",
+        "workflow_id": "research.single-worker",
+        "model": "gemini-2.5-flash",
+        "serving_model": "gemini-3.5-flash-lite",
+        "status": "succeeded",
+        "provider_calls": 1,
+        "tokens": 100,
+        "cost_usd": "0.005",
+        "citation_verified": True,
+    }
+    base_critique: dict[str, Any] = {
+        "critique_id": "crit-live-1",
+        "model": "gemini-2.5-flash",
+        "serving_model": "gemini-3.5-flash-lite",
+        "status": "succeeded",
+        "provider_calls": 5,
+        "tokens": 400,
+        "cost_usd": "0.015",
+        "findings": 2,
+    }
+
+    assert pb.live_research_receipt(base_research, base_spend).status == "pass"
+    assert pb.live_critique_receipt(base_critique, base_spend).status == "pass"
+    assert pb.live_spend_receipt(base_spend).status == "pass"
+
+    # Changing only owner_kind on the research spend row must fail live_research_receipt.
+    wrong_kind_for_research = {
+        **base_spend,
+        "runs": [
+            {**base_spend["runs"][0], "owner_kind": "document_job"},
+            base_spend["runs"][1],
+        ],
+    }
+    assert (
+        pb.live_research_receipt(base_research, wrong_kind_for_research).status
+        == "fail"
+    )
+
+    # Changing only owner_kind on the critique spend row must fail live_critique_receipt.
+    wrong_kind_for_critique = {
+        **base_spend,
+        "runs": [
+            base_spend["runs"][0],
+            {**base_spend["runs"][1], "owner_kind": "research_run"},
+        ],
+    }
+    assert (
+        pb.live_critique_receipt(base_critique, wrong_kind_for_critique).status
+        == "fail"
+    )
+
+    # Missing owner_kind must fail live_spend_receipt, live_research_receipt, and live_critique_receipt.
+    missing_kind_spend = {
+        **base_spend,
+        "runs": [
+            {k: v for k, v in base_spend["runs"][0].items() if k != "owner_kind"},
+            {k: v for k, v in base_spend["runs"][1].items() if k != "owner_kind"},
+        ],
+    }
+    assert pb.live_spend_receipt(missing_kind_spend).status == "fail"
+    assert pb.live_research_receipt(base_research, missing_kind_spend).status == "fail"
+    assert pb.live_critique_receipt(base_critique, missing_kind_spend).status == "fail"
+
+    # Two rows with the same owner_id under different owner_kinds must each corroborate only their own kind.
+    shared_id_spend = {
+        **base_spend,
+        "runs": [
+            {
+                "owner_kind": "research_run",
+                "owner_id": "shared-owner-1",
+                "call_count": 1,
+                "unknown_call_count": 0,
+                "open_call_count": 0,
+            },
+            {
+                "owner_kind": "document_job",
+                "owner_id": "shared-owner-1",
+                "call_count": 5,
+                "unknown_call_count": 0,
+                "open_call_count": 0,
+            },
+        ],
+    }
+    assert pb.live_spend_receipt(shared_id_spend).status == "pass"
+    assert (
+        pb.live_research_receipt(
+            {**base_research, "run_id": "shared-owner-1"}, shared_id_spend
+        ).status
+        == "pass"
+    )
+    assert (
+        pb.live_critique_receipt(
+            {**base_critique, "critique_id": "shared-owner-1"}, shared_id_spend
+        ).status
+        == "pass"
+    )

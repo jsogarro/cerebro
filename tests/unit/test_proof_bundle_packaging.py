@@ -1625,3 +1625,70 @@ def test_nested_zip_disguised_with_network_extension_still_withholds_auth_sequen
         assert res.written is False
         assert res.withheld_reason == "auth_sequence"
         assert not dst.exists()
+
+
+def test_disappearing_needles_dir_between_precheck_and_load_aborts_packaging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Direct load_needles must fail closed when directory or control.txt is absent.
+    missing_dir = tmp_path / "no_such_needles"
+    with pytest.raises((OSError, ValueError)):
+        pb.load_needles(missing_dir)
+
+    no_control_dir = tmp_path / "no_control"
+    no_control_dir.mkdir()
+    (no_control_dir / "other.txt").write_text("some-other-secret\n", encoding="utf-8")
+    with pytest.raises((OSError, ValueError)):
+        pb.load_needles(no_control_dir)
+
+    # Simulate needles/ disappearing after finalize starts (e.g., during sanitized.tmp cleanup).
+    run_dir = tmp_path / "toctou"
+    staging, publish = _build_green_staging(run_dir)
+    control_token = "control-only-token-value-1234567890"
+    (staging / "needles" / "control.txt").write_text(
+        f"{control_token}\n", encoding="utf-8"
+    )
+    log_path = staging / "logs" / "docker-compose.log"
+    log_path.write_text(f"leaked value: {control_token}\n", encoding="utf-8")
+    sanitized_tmp = staging / "sanitized.tmp"
+    sanitized_tmp.mkdir(parents=True, exist_ok=True)
+
+    real_rmtree = shutil.rmtree
+
+    def _rmtree_and_drop_needles(path: Any, *args: Any, **kwargs: Any) -> Any:
+        result = real_rmtree(path, *args, **kwargs)
+        if Path(path) == sanitized_tmp and (staging / "needles").exists():
+            real_rmtree(staging / "needles")
+        return result
+
+    monkeypatch.setattr(pb.shutil, "rmtree", _rmtree_and_drop_needles)
+
+    rc = pb.finalize(
+        staging, publish, tier="offline", opener_fn=lambda _p: (True, "ok")
+    )
+    assert rc == 4
+    assert not (publish / "bundle").exists()
+    assert (publish / "diagnostic" / "finalize-failure.json").is_file()
+    assert pb.select_upload_dir(publish) == publish / "diagnostic"
+
+
+def test_control_needle_is_read_once_during_finalize(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    staging, publish = _build_green_staging(tmp_path)
+    control_path = (staging / "needles" / "control.txt").resolve()
+    reads = 0
+    real_read_text = Path.read_text
+
+    def _counting_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        nonlocal reads
+        if self.resolve() == control_path:
+            reads += 1
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _counting_read_text)
+    rc = pb.finalize(
+        staging, publish, tier="offline", opener_fn=lambda _p: (True, "ok")
+    )
+    assert rc == 0
+    assert reads == 1
