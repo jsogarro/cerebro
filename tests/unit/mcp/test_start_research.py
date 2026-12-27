@@ -1400,10 +1400,9 @@ async def test_mcp_start_research_end_to_end_canary(
                 ),
             ),
         )
-        # Template 2: ONLY export.arxiv.org approved (computer_science domain searches arxiv+s2;
-        # use domains=["arxiv_only"]? LiteratureReviewAgent maps default/ml -> arxiv+semantic_scholar,
-        # so approve export.arxiv.org & api.semanticscholar.org for the allowed run and assert
-        # ONLY approved hosts are contacted, while unapproved run contacts ZERO hosts).
+        # Template 2: approve the research-domain academic-search hosts so the
+        # allowed run contacts only approved hosts while the unapproved run
+        # contacts zero hosts.
         tpl_approved = _make_template_binding(
             authority_id="tpl-canary-allowed",
             authority_version="1",
@@ -1418,6 +1417,7 @@ async def test_mcp_start_research_end_to_end_canary(
                     allowed_outbound_hosts=(
                         "export.arxiv.org",
                         "api.semanticscholar.org",
+                        "eutils.ncbi.nlm.nih.gov",
                     ),
                 ),
             ),
@@ -1533,7 +1533,11 @@ async def test_mcp_start_research_end_to_end_canary(
                         },
                     )
                     await _await_settled(service, allowed.data["execution_id"])
-                    approved_hosts = {"export.arxiv.org", "api.semanticscholar.org"}
+                    approved_hosts = {
+                        "export.arxiv.org",
+                        "api.semanticscholar.org",
+                        "eutils.ncbi.nlm.nih.gov",
+                    }
                     assert len(captured) > 0
                     assert {r.url.host for r in captured}.issubset(approved_hosts)
         finally:

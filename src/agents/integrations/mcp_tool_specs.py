@@ -574,6 +574,9 @@ def build_specs(
     ) -> dict[str, JsonValue]:
         assert isinstance(params, AcademicSearchInput)
         connected = await client()
+        # Leave headroom inside the boundary timeout so a slow provider cancels
+        # and returns finished siblings before the boundary aborts the call.
+        provider_timeout = timeout_seconds - min(1.0, timeout_seconds * 0.2)
         if isinstance(connected, ResearchToolSet):
             raw = await connected.academic_search.execute(
                 query=params.query,
@@ -581,6 +584,7 @@ def build_specs(
                 max_results=params.max_results,
                 filters=params.filters,
                 allowed_hosts=context.allowed_hosts,
+                timeout_seconds=provider_timeout,
             )
         else:
             raw = await connected.search_academic(
@@ -590,8 +594,16 @@ def build_specs(
                 filters=params.filters,
             )
         result = _require_success(raw, operation="academic search")
-        sources = sanitize(sanitizer, result.get("results", []))
-        databases = list(params.databases)
+        raw_results = result.get("results", [])
+        if isinstance(raw_results, list):
+            raw_results = raw_results[: max(0, params.max_results)]
+        sources = sanitize(sanitizer, raw_results)
+        reported_sources = result.get("sources")
+        databases = (
+            list(reported_sources)
+            if isinstance(reported_sources, list)
+            else list(params.databases)
+        )
         return {
             "sources": sources,
             "total_found": len(sources),
