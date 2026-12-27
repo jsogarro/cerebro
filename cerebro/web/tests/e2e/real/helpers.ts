@@ -126,6 +126,14 @@ export async function shot(
     path: targetPath,
     contentType: 'image/png',
   });
+  // The packager publishes a screenshot only when the owning spec recorded its digest inline.
+  await testInfo.attach(`screenshot-receipt:${name}`, {
+    body: JSON.stringify({
+      name: `${name}.png`,
+      sha256: crypto.createHash('sha256').update(readFileSync(targetPath)).digest('hex'),
+    }),
+    contentType: 'application/json',
+  });
   return targetPath;
 }
 

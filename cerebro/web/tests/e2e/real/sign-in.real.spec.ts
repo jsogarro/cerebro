@@ -13,8 +13,6 @@ import {
   totp,
 } from './helpers';
 
-test.use({ trace: 'off' });
-
 test.describe('real-backend sign-in', () => {
   test.use({ storageState: SIGNED_OUT });
   skipUnlessRealBackend();

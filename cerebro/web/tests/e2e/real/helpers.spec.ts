@@ -1,9 +1,10 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import crypto from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { expect, test, type Response } from '@playwright/test';
-import { buildRegistrationPassword, recordAuthResponseTokens } from './helpers';
+import { buildRegistrationPassword, recordAuthResponseTokens, shot } from './helpers';
 
 const ASCII_PUNCTUATION = '!"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~';
 const COMMON_PASSWORD_PATTERNS = [
@@ -114,6 +115,27 @@ test.describe('real-backend helper contracts', () => {
     await expect(recordAuthResponseTokens(response)).rejects.toThrow(
       /refresh_token/i,
     );
+  });
+
+  test('shot attaches a receipt carrying the digest of the file it wrote', async ({
+    page,
+  }, testInfo) => {
+    await page.setContent('<p>receipt probe</p>');
+    const name = `receipt-probe-${crypto.randomBytes(4).toString('hex')}`;
+    const written = await shot(page, testInfo, name);
+    try {
+      const receipt = testInfo.attachments.find(
+        (attachment) => attachment.name === `screenshot-receipt:${name}`,
+      );
+      expect(receipt?.contentType).toBe('application/json');
+      expect(JSON.parse(receipt?.body?.toString('utf-8') ?? 'null')).toEqual({
+        name: `${name}.png`,
+        sha256: crypto.createHash('sha256').update(readFileSync(written)).digest('hex'),
+      });
+    } finally {
+      rmSync(written, { force: true });
+      expect(existsSync(written)).toBe(false);
+    }
   });
 
   test('buildRegistrationPassword satisfies backend password policy across 5,000 samples', () => {

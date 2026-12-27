@@ -109,7 +109,12 @@ def _green_playwright_payload(
         elif title == pb.PRICED_PROVIDER_IDENTITY:
             attachments = []
         else:
-            expected_http = list(pb.EXPECTED_HTTP_FAILURES.get(title, []))
+            expected_http = [
+                failure.replace(
+                    pb.RUN_ID_PLACEHOLDER, "602bdbca-ff1b-4743-9481-3ae6605752d7"
+                )
+                for failure in pb.EXPECTED_HTTP_FAILURES.get(title, [])
+            ]
             attachments = [
                 {
                     "name": "runtime-evidence",
@@ -1644,3 +1649,120 @@ def test_redact_text_removes_session_tokens_the_scan_would_reject() -> None:
     assert hits == []
     assert jwt not in redacted
     assert count >= 2
+
+
+CI_OTHER_TENANT_RUN_ID = "602bdbca-ff1b-4743-9481-3ae6605752d7"
+OTHER_TENANT_TITLE = "another tenant sees no runs and cannot open the run"
+TOTP_TITLE = "TOTP sign-in requires and accepts a code"
+_OTHER_TENANT_RUN_SUFFIXES = (
+    "",
+    "/artifacts",
+    "/evaluations",
+    "/event-history",
+    "/evidence",
+    "/tasks",
+)
+
+
+def _other_tenant_failures(run_id: str = CI_OTHER_TENANT_RUN_ID) -> list[str]:
+    # Every RunDetail query retries twice, so each path is observed three times.
+    return [
+        f"GET /api/v1/runs/{run_id}{suffix} — 404"
+        for suffix in _OTHER_TENANT_RUN_SUFFIXES
+        for _ in range(3)
+    ]
+
+
+def _runtime_evidence_override(expected_http: list[str]) -> dict[str, Any]:
+    return {
+        "attachments": [
+            {
+                "name": "runtime-evidence",
+                "contentType": "application/json",
+                "body": _b64_json(
+                    {
+                        "consoleErrors": [],
+                        "pageErrors": [],
+                        "requestFailures": [],
+                        "unexpectedHttpFailures": [],
+                        "expectedHttpFailures": expected_http,
+                    }
+                ),
+            }
+        ]
+    }
+
+
+def _browser_runtime_status(tmp_path: Path, overrides: dict[str, Any]) -> pb.Receipt:
+    pw = pb.parse_playwright_json(
+        _write_playwright_json(
+            tmp_path / "pw.json", _green_playwright_payload(overrides=overrides)
+        )
+    )
+    return pb.browser_runtime_receipt(pw)
+
+
+def test_the_totp_spec_expected_failures_registered_in_the_packager_pass(
+    tmp_path: Path,
+) -> None:
+    receipt = _browser_runtime_status(
+        tmp_path,
+        {
+            TOTP_TITLE: _runtime_evidence_override(
+                ["POST /api/v1/auth/login — 401", "POST /api/v1/auth/login — 401"]
+            )
+        },
+    )
+    assert receipt.status == "pass", receipt.detail
+
+
+def test_the_other_tenant_spec_expected_failures_pass_for_whichever_run_it_probed(
+    tmp_path: Path,
+) -> None:
+    for run_id in (CI_OTHER_TENANT_RUN_ID, "11111111-2222-4333-8444-555555555555"):
+        receipt = _browser_runtime_status(
+            tmp_path,
+            {
+                OTHER_TENANT_TITLE: _runtime_evidence_override(
+                    _other_tenant_failures(run_id)
+                )
+            },
+        )
+        assert receipt.status == "pass", receipt.detail
+
+
+def test_the_other_tenant_expected_failures_must_match_the_registration_exactly(
+    tmp_path: Path,
+) -> None:
+    complete = _other_tenant_failures()
+    two_runs = [
+        *complete[:-1],
+        complete[-1].replace(CI_OTHER_TENANT_RUN_ID, "other-run"),
+    ]
+    wrong_status = [f.replace("404", "403") for f in complete]
+    for observed in (
+        complete[:-1],
+        complete + complete[-1:],
+        two_runs,
+        wrong_status,
+        [],
+    ):
+        receipt = _browser_runtime_status(
+            tmp_path, {OTHER_TENANT_TITLE: _runtime_evidence_override(observed)}
+        )
+        assert receipt.status == "fail", observed
+        assert OTHER_TENANT_TITLE in receipt.detail
+
+
+def test_the_totp_spec_cannot_observe_a_different_failure_than_it_registered(
+    tmp_path: Path,
+) -> None:
+    for observed in (
+        ["POST /api/v1/auth/login — 401"],
+        ["POST /api/v1/auth/login — 401", "POST /api/v1/auth/login — 500"],
+        [],
+    ):
+        receipt = _browser_runtime_status(
+            tmp_path, {TOTP_TITLE: _runtime_evidence_override(observed)}
+        )
+        assert receipt.status == "fail", observed

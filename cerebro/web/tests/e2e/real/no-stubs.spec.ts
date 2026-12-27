@@ -51,6 +51,19 @@ test.describe('real-backend Playwright guard', () => {
     );
   });
 
+  test('no real-backend spec turns tracing off', () => {
+    const violations: string[] = [];
+    for (const fileName of scanInputNames()) {
+      const source = readFileSync(path.join(REAL_DIR, fileName), 'utf-8');
+      if (/\btrace\s*:\s*['"]off['"]/.test(source)) {
+        violations.push(`${fileName}: sets trace: 'off'`);
+      }
+    }
+    // The packager withholds sign-in traces by content and fails the
+    // browser_artifacts receipt when one was never recorded.
+    expect(violations, 'real-backend specs that disable tracing').toEqual([]);
+  });
+
   test('only helpers.ts invokes Playwright screenshot APIs directly', () => {
     const inputs = scanInputNames();
     expect(inputs, 'scanned real-backend spec files plus helpers.ts').toEqual(
