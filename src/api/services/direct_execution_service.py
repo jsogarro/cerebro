@@ -165,6 +165,7 @@ from .execution_authority_resolver import (
     serialize_execution_authority_binding,
     tenant_owns_authority,
 )
+from .run_read_service import public_execution_errors, public_report_text
 from .workflow_catalog import ExecutableWorkflowCatalog
 
 logger = get_logger()
@@ -1444,7 +1445,7 @@ class DirectExecutionService:
         inventory = build_inventory(
             artifact_id=artifact.artifact_id,
             artifact_kind=artifact.kind,
-            source=report_text,
+            source=public_report_text(report_text),
         )
         return ClaimSupportResolver(
             id_factory=self._claim_support_id_factory(artifact.artifact_id)
@@ -1588,6 +1589,7 @@ class DirectExecutionService:
                 "final_output": _journalable_value(execution_status.final_output),
                 "agent_results": _journalable_value(execution_status.agent_results),
                 "errors": list(execution_status.errors),
+                "failure_code": execution_status.failure_code,
             }
         extra_destinations: tuple[str, ...] = (
             (EXPERIMENT_OUTCOME_DESTINATION,)
@@ -2910,6 +2912,9 @@ class DirectExecutionService:
             execution_status.final_output = journaled.get("final_output")
             execution_status.agent_results = journaled.get("agent_results") or {}
             execution_status.errors = list(journaled.get("errors") or [])
+            raw_failure_code = journaled.get("failure_code")
+            if isinstance(raw_failure_code, str) and raw_failure_code:
+                execution_status.failure_code = raw_failure_code
         return execution_status
 
     def _replayed_execution_id(self, run_id: str) -> str | None:
@@ -4093,7 +4098,12 @@ class DirectExecutionService:
         if execution.status == "completed":
             return execution.final_output
         elif execution.status == "failed":
-            return {"error": "Execution failed", "details": execution.errors}
+            return {
+                "error": "Execution failed",
+                "details": public_execution_errors(
+                    execution.errors, failure_code=execution.failure_code
+                ),
+            }
         else:
             return {
                 "status": execution.status,

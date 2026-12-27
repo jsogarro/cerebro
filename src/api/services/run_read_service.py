@@ -12,12 +12,15 @@ import binascii
 import hashlib
 import json
 import uuid
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.core.claims.materiality import ClaimInventory, MaterialClaim, build_inventory
 from src.core.claims.run_provenance import (
     build_run_provenance,
     load_run_provenance_records,
@@ -59,6 +62,20 @@ _PUBLIC_REASONS = frozenset(
 )
 _GENERIC_FAILURE = "execution failed"
 _FREE_TEXT_KEYS = frozenset({"error", "errors", "details", "detail", "exception"})
+_PUBLIC_FAILURE_CODES = frozenset(
+    {
+        "BUDGET_EXCEEDED",
+        "DAILY_SPEND_CAP_EXCEEDED",
+        "DEADLINE_EXCEEDED",
+        "PLAN_PROVIDER_UNAVAILABLE",
+        "PROCESS_INTERRUPTED",
+        "TASK_TIMEOUT",
+        "VERIFIER_FAILED",
+        "VERIFIER_TIMEOUT",
+        "WORKER_FAILED",
+        "WORKER_TIMEOUT",
+    }
+)
 
 
 def public_reason(reason: str | None) -> str | None:
@@ -67,11 +84,105 @@ def public_reason(reason: str | None) -> str | None:
     return _GENERIC_FAILURE
 
 
+def public_execution_errors(
+    errors: object, *, failure_code: object = None
+) -> list[str]:
+    """Return an allowlisted failure code or generic message; never raw error text."""
+    if isinstance(failure_code, str) and failure_code in _PUBLIC_FAILURE_CODES:
+        return [failure_code]
+    has_errors = isinstance(errors, (list, tuple)) and len(errors) > 0
+    if has_errors or (isinstance(failure_code, str) and bool(failure_code)):
+        return [_GENERIC_FAILURE]
+    return []
+
+
+def public_verifier_rounds(value: object) -> list[dict[str, object]]:
+    if not isinstance(value, list):
+        return []
+    projected: list[dict[str, object]] = []
+    for entry in value:
+        if not isinstance(entry, dict):
+            continue
+        worker_id = entry.get("worker_id")
+        round_num = entry.get("round")
+        verdict = entry.get("verdict")
+        if (
+            not isinstance(worker_id, str)
+            or not isinstance(round_num, int)
+            or isinstance(round_num, bool)
+            or not isinstance(verdict, str)
+        ):
+            continue
+        issues = entry.get("issues")
+        issue_count = len(issues) if isinstance(issues, list) else 0
+        projected.append(
+            {
+                "worker_id": worker_id,
+                "round": round_num,
+                "verdict": verdict,
+                "issue_count": issue_count,
+            }
+        )
+    return projected
+
+
+def public_verification_summary(value: object) -> dict[str, dict[str, object]]:
+    if not isinstance(value, dict):
+        return {}
+    summary: dict[str, dict[str, object]] = {}
+    for worker_id, record in value.items():
+        if not isinstance(worker_id, str) or not isinstance(record, dict):
+            continue
+        verdict = record.get("verdict")
+        rounds = record.get("rounds")
+        if (
+            not isinstance(verdict, str)
+            or not isinstance(rounds, int)
+            or isinstance(rounds, bool)
+        ):
+            continue
+        issues = record.get("issues")
+        issue_count = len(issues) if isinstance(issues, list) else 0
+        summary[worker_id] = {
+            "verdict": verdict,
+            "rounds": rounds,
+            "issue_count": issue_count,
+        }
+    return summary
+
+
+def public_report_content(content: object) -> object:
+    if isinstance(content, dict) and "verification" in content:
+        return {
+            **content,
+            "verification": public_verification_summary(content["verification"]),
+        }
+    return content
+
+
+def public_report_text(text: str) -> str:
+    """Project canonical JSON report text before claim segmentation so raw
+    verifier issue strings never enter claim-support records."""
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return text
+    if not isinstance(parsed, dict) or "verification" not in parsed:
+        return text
+    return json.dumps(
+        public_report_content(parsed),
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
 def _public_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return {
         key: (
             public_reason(value)
             if key == "reason"
+            else public_verifier_rounds(value)
+            if key == "verification_rounds"
             else _GENERIC_FAILURE
             if key in _FREE_TEXT_KEYS
             else value
@@ -168,6 +279,8 @@ class ArtifactView(BaseModel):
     producer: str
     created_at: datetime
     content: Any | None = None
+    content_projection: Literal["stored", "public"] = "stored"
+    verification_rounds: list[dict[str, object]] = Field(default_factory=list)
     evidence_ids: list[str] = Field(default_factory=list)
     claims: list[ClaimSupportView] = Field(default_factory=list)
 
@@ -273,12 +386,12 @@ def _limit(limit: int | None) -> int:
     return min(max(limit or DEFAULT_PAGE, 1), MAX_PAGE)
 
 
-def _claim_support_view(row: Any) -> ClaimSupportView:
+def _claim_support_view(row: Any, *, claim_id: str | None = None) -> ClaimSupportView:
     return ClaimSupportView(
         claim_support_id=row.claim_support_id,
         run_id=row.run_id,
         artifact_id=row.artifact_id,
-        claim_id=row.claim_id,
+        claim_id=claim_id if claim_id is not None else row.claim_id,
         claim_text=row.claim_text,
         status=row.status,
         evidence_ids=list(row.evidence_ids or ()),
@@ -291,7 +404,9 @@ def _claim_support_view(row: Any) -> ClaimSupportView:
     )
 
 
-def _verified_report_content(artifact: Any) -> Any | None:
+def _verified_report_raw_and_parsed(
+    artifact: Any, *, enforce_inline_limit: bool = True
+) -> tuple[str, Any] | None:
     if (
         artifact.kind != RESEARCH_REPORT_ARTIFACT_KIND
         or artifact.status == ArtifactStatus.INVALIDATED.value
@@ -302,14 +417,318 @@ def _verified_report_content(artifact: Any) -> Any | None:
     if not isinstance(raw_content, str):
         return None
     raw_bytes = raw_content.encode("utf-8")
-    if len(raw_bytes) > MAX_INLINE_ARTIFACT_CONTENT_BYTES:
+    if enforce_inline_limit and len(raw_bytes) > MAX_INLINE_ARTIFACT_CONTENT_BYTES:
         return None
     if hashlib.sha256(raw_bytes).hexdigest() != artifact.content_sha256:
         return None
     try:
-        return json.loads(raw_content)
+        return raw_content, json.loads(raw_content)
     except ValueError:
         return None
+
+
+def _verified_report_content(artifact: Any) -> Any | None:
+    verified = _verified_report_raw_and_parsed(artifact, enforce_inline_limit=True)
+    return verified[1] if verified is not None else None
+
+
+def _skip_json_ws(text: str, pos: int) -> int:
+    length = len(text)
+    while pos < length and text[pos].isspace():
+        pos += 1
+    return pos
+
+
+def _decode_json_member(
+    decoder: json.JSONDecoder, text: str, pos: int
+) -> tuple[str, tuple[int, int], int] | None:
+    try:
+        key, pos = decoder.raw_decode(text, pos)
+    except ValueError:
+        return None
+    pos = _skip_json_ws(text, pos)
+    if not isinstance(key, str) or pos >= len(text) or text[pos] != ":":
+        return None
+    val_start = _skip_json_ws(text, pos + 1)
+    try:
+        _, val_end = decoder.raw_decode(text, val_start)
+    except ValueError:
+        return None
+    return key, (val_start, val_end), _skip_json_ws(text, val_end)
+
+
+def _json_top_level_value_spans(text: str) -> dict[str, tuple[int, int]] | None:
+    """Return ``{key: (value_start, value_end)}`` for a JSON object string."""
+    decoder = json.JSONDecoder()
+    pos = _skip_json_ws(text, 0)
+    if pos >= len(text) or text[pos] != "{":
+        return None
+    pos = _skip_json_ws(text, pos + 1)
+    spans: dict[str, tuple[int, int]] = {}
+    if pos < len(text) and text[pos] == "}":
+        return spans if not text[pos + 1 :].strip() else None
+    while pos < len(text):
+        member = _decode_json_member(decoder, text, pos)
+        if member is None or member[0] in spans:
+            return None
+        key, span, pos = member
+        spans[key] = span
+        if pos < len(text) and text[pos] == "}":
+            return spans if not text[pos + 1 :].strip() else None
+        if pos >= len(text) or text[pos] != ",":
+            return None
+        pos = _skip_json_ws(text, pos + 1)
+    return None
+
+
+def _containing_non_verification_key(
+    span: tuple[int, int], spans: Mapping[str, tuple[int, int]]
+) -> str | None:
+    start, end = span
+    for key, (k_start, k_end) in spans.items():
+        if key != "verification" and k_start <= start and end <= k_end:
+            return key
+    return None
+
+
+def _unique_reformatted_matches(
+    reformatted_orig: Mapping[tuple[str, str], list[MaterialClaim]],
+    public_inventory: ClaimInventory,
+    pub_spans: Mapping[str, tuple[int, int]],
+) -> dict[str, str]:
+    pub_by_key_text: dict[tuple[str, str], list[MaterialClaim]] = {}
+    for pub_claim in public_inventory.claims:
+        key = _containing_non_verification_key(pub_claim.span, pub_spans)
+        if key is not None:
+            pub_by_key_text.setdefault((key, pub_claim.text), []).append(pub_claim)
+    # Without byte-exact field alignment, only a unique occurrence within the
+    # same top-level field is unambiguous; duplicates fail closed.
+    return {
+        orig_claims[0].claim_id: pub_claims[0].claim_id
+        for key_text, orig_claims in reformatted_orig.items()
+        if len(orig_claims) == 1
+        and len(pub_claims := pub_by_key_text.get(key_text, [])) == 1
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class _ReportSpanAlignment:
+    orig_v_start: int
+    orig_v_end: int
+    prefix_unchanged: bool
+    suffix_unchanged: bool
+    suffix_delta: int
+    orig_spans: Mapping[str, tuple[int, int]]
+    pub_spans: Mapping[str, tuple[int, int]]
+    original_text: str
+    public_text: str
+
+    def aligned_span(
+        self,
+        orig_claim: MaterialClaim,
+        reformatted_orig: dict[tuple[str, str], list[MaterialClaim]],
+    ) -> tuple[int, int] | None:
+        orig_start, orig_end = orig_claim.span
+        if orig_end <= self.orig_v_start and self.prefix_unchanged:
+            return (orig_start, orig_end)
+        if orig_start >= self.orig_v_end and self.suffix_unchanged:
+            return (orig_start + self.suffix_delta, orig_end + self.suffix_delta)
+        key = _containing_non_verification_key(orig_claim.span, self.orig_spans)
+        if key is None or key not in self.pub_spans:
+            return None
+        k_os, k_oe = self.orig_spans[key]
+        k_ps, k_pe = self.pub_spans[key]
+        if self.original_text[k_os:k_oe] == self.public_text[k_ps:k_pe]:
+            return (orig_start - k_os + k_ps, orig_end - k_os + k_ps)
+        reformatted_orig.setdefault((key, orig_claim.text), []).append(orig_claim)
+        return None
+
+
+def _surviving_claim_id_map(
+    *,
+    original_inventory: ClaimInventory,
+    public_inventory: ClaimInventory,
+    original_text: str,
+    public_text: str,
+) -> dict[str, str]:
+    """Map surviving original claim ids outside ``verification`` to public claim ids."""
+    orig_spans = _json_top_level_value_spans(original_text)
+    pub_spans = _json_top_level_value_spans(public_text)
+    if (
+        orig_spans is None
+        or pub_spans is None
+        or "verification" not in orig_spans
+        or "verification" not in pub_spans
+    ):
+        return {}
+
+    orig_v_start, orig_v_end = orig_spans["verification"]
+    pub_v_start, pub_v_end = pub_spans["verification"]
+    alignment = _ReportSpanAlignment(
+        orig_v_start=orig_v_start,
+        orig_v_end=orig_v_end,
+        prefix_unchanged=original_text[:orig_v_start] == public_text[:pub_v_start],
+        suffix_unchanged=original_text[orig_v_end:] == public_text[pub_v_end:],
+        suffix_delta=pub_v_end - orig_v_end,
+        orig_spans=orig_spans,
+        pub_spans=pub_spans,
+        original_text=original_text,
+        public_text=public_text,
+    )
+    public_by_span = {claim.span: claim for claim in public_inventory.claims}
+    mapping: dict[str, str] = {}
+    reformatted_orig: dict[tuple[str, str], list[MaterialClaim]] = {}
+
+    for orig_claim in original_inventory.claims:
+        orig_start, orig_end = orig_claim.span
+        if orig_start < orig_v_end and orig_end > orig_v_start:
+            # Overlaps the replaced verification value; never survives projection.
+            continue
+        target_span = alignment.aligned_span(orig_claim, reformatted_orig)
+        if target_span is not None:
+            pub_claim = public_by_span.get(target_span)
+            if pub_claim is not None and pub_claim.text == orig_claim.text:
+                mapping[orig_claim.claim_id] = pub_claim.claim_id
+
+    if reformatted_orig:
+        mapping.update(
+            _unique_reformatted_matches(reformatted_orig, public_inventory, pub_spans)
+        )
+    return mapping
+
+
+def match_claim_rows_to_public_inventory(
+    claim_rows: Sequence[Any],
+    *,
+    public_inventory: ClaimInventory,
+    original_text: str,
+    public_text: str,
+) -> dict[str, Any]:
+    """Align persisted claim-support rows to a digest-verified public inventory.
+
+    Matches surviving source occurrences by exact span alignment outside the
+    projected ``verification`` subtree and withholds ambiguous matches (such as
+    duplicate sentences without unique span alignment or span collisions with
+    stripped verifier text).
+    """
+    public_by_id = {claim.claim_id: claim for claim in public_inventory.claims}
+    if public_text == original_text:
+        matched: dict[str, Any] = {}
+        ambiguous_pub_ids: set[str] = set()
+        for row in claim_rows:
+            pub_claim = public_by_id.get(row.claim_id)
+            if pub_claim is not None and pub_claim.text == row.claim_text:
+                if pub_claim.claim_id in matched:
+                    ambiguous_pub_ids.add(pub_claim.claim_id)
+                else:
+                    matched[pub_claim.claim_id] = row
+        for pub_id in ambiguous_pub_ids:
+            matched.pop(pub_id, None)
+        return matched
+
+    original_inventory = build_inventory(
+        artifact_id=public_inventory.artifact_id,
+        artifact_kind=public_inventory.artifact_kind,
+        source=original_text,
+    )
+    original_by_id = {claim.claim_id: claim for claim in original_inventory.claims}
+    orig_to_pub = _surviving_claim_id_map(
+        original_inventory=original_inventory,
+        public_inventory=public_inventory,
+        original_text=original_text,
+        public_text=public_text,
+    )
+
+    direct_matches: dict[str, Any] = {}
+    historical_matches: dict[str, list[Any]] = {}
+    ambiguous_pub_ids = set()
+
+    for row in claim_rows:
+        pub_claim = public_by_id.get(row.claim_id)
+        direct_ok = pub_claim is not None and pub_claim.text == row.claim_text
+        orig_claim = original_by_id.get(row.claim_id)
+        orig_ok = orig_claim is not None and orig_claim.text == row.claim_text
+        mapped_pub_id = (
+            orig_to_pub.get(orig_claim.claim_id)
+            if orig_ok and orig_claim is not None
+            else None
+        )
+
+        if direct_ok and pub_claim is not None:
+            if orig_ok and mapped_pub_id != pub_claim.claim_id:
+                # Discard only the colliding row so a uniquely aligned
+                # historical row for pub_claim can still attach.
+                continue
+            if pub_claim.claim_id in direct_matches:
+                ambiguous_pub_ids.add(pub_claim.claim_id)
+            else:
+                direct_matches[pub_claim.claim_id] = row
+        elif mapped_pub_id is not None:
+            historical_matches.setdefault(mapped_pub_id, []).append(row)
+
+    matched = {
+        pub_id: row
+        for pub_id, row in direct_matches.items()
+        if pub_id not in ambiguous_pub_ids
+    }
+    for pub_id, rows in historical_matches.items():
+        if pub_id in ambiguous_pub_ids or pub_id in matched:
+            continue
+        if len(rows) == 1:
+            matched[pub_id] = rows[0]
+
+    return matched
+
+
+def _public_claim_rows_for_artifact(
+    artifact: Any, rows: Sequence[Any]
+) -> list[tuple[str, Any]]:
+    if artifact.kind != RESEARCH_REPORT_ARTIFACT_KIND:
+        return [(row.claim_id, row) for row in rows]
+    verified = _verified_report_raw_and_parsed(artifact, enforce_inline_limit=False)
+    if verified is None:
+        return []
+    raw_text, parsed = verified
+    if not (isinstance(parsed, dict) and "verification" in parsed):
+        return [
+            (row.claim_id, row)
+            for row in rows
+            if isinstance(row.claim_text, str) and row.claim_text in raw_text
+        ]
+    public_text = public_report_text(raw_text)
+    public_inventory = build_inventory(
+        artifact_id=artifact.artifact_id,
+        artifact_kind=artifact.kind,
+        source=public_text,
+    )
+    matched = match_claim_rows_to_public_inventory(
+        rows,
+        public_inventory=public_inventory,
+        original_text=raw_text,
+        public_text=public_text,
+    )
+    return [
+        (claim.claim_id, matched[claim.claim_id])
+        for claim in public_inventory.claims
+        if claim.claim_id in matched
+    ]
+
+
+def public_claim_support_rows(
+    claim_rows: Sequence[Any],
+    artifacts_by_id: Mapping[str, Any],
+) -> list[tuple[str, Any]]:
+    """Filter and align persisted claim-support rows against verified public reports."""
+    rows_by_artifact: dict[str, list[Any]] = {}
+    for row in claim_rows:
+        rows_by_artifact.setdefault(row.artifact_id, []).append(row)
+
+    result: list[tuple[str, Any]] = []
+    for artifact_id, rows in rows_by_artifact.items():
+        artifact = artifacts_by_id.get(artifact_id)
+        if artifact is not None:
+            result.extend(_public_claim_rows_for_artifact(artifact, rows))
+    return result
 
 
 class RunReadService:
@@ -463,10 +882,13 @@ class RunReadService:
             latest_per_claim=True,
             limit=MAX_STATE_ROWS,
         )
+        artifacts_by_id = {row.artifact_id: row for row in rows[:size]}
         claims_by_artifact: dict[str, list[ClaimSupportView]] = {}
-        for claim_row in claim_rows:
+        for effective_claim_id, claim_row in public_claim_support_rows(
+            claim_rows, artifacts_by_id
+        ):
             claims_by_artifact.setdefault(claim_row.artifact_id, []).append(
-                _claim_support_view(claim_row)
+                _claim_support_view(claim_row, claim_id=effective_claim_id)
             )
         items: list[ArtifactView] = []
         for row in rows[:size]:
@@ -474,6 +896,17 @@ class RunReadService:
             evidence_ids = sorted(
                 {ev_id for claim in claims for ev_id in claim.evidence_ids}
             )
+            metadata = row.metadata_ if isinstance(row.metadata_, dict) else {}
+            verified_content = _verified_report_content(row)
+            if (
+                isinstance(verified_content, dict)
+                and "verification" in verified_content
+            ):
+                content: Any | None = public_report_content(verified_content)
+                content_projection: Literal["stored", "public"] = "public"
+            else:
+                content = verified_content
+                content_projection = "stored"
             items.append(
                 ArtifactView(
                     artifact_id=row.artifact_id,
@@ -489,7 +922,11 @@ class RunReadService:
                     trust=row.trust,
                     producer=row.producer,
                     created_at=row.created_at,
-                    content=_verified_report_content(row),
+                    content=content,
+                    content_projection=content_projection,
+                    verification_rounds=public_verifier_rounds(
+                        metadata.get("verification_rounds")
+                    ),
                     evidence_ids=evidence_ids,
                     claims=claims,
                 )
@@ -515,6 +952,15 @@ class RunReadService:
             latest_per_claim=True,
             limit=MAX_STATE_ROWS,
         )
+        artifacts_by_id = (
+            await self._artifacts.get_artifacts_by_ids(
+                [row.artifact_id for row in claim_rows],
+                organization_id=self._org,
+            )
+            if claim_rows
+            else {}
+        )
+        public_claims = public_claim_support_rows(claim_rows, artifacts_by_id)
         rows = canonical[:size]
         registry = await asyncio.to_thread(cached_default_registry)
         states = evaluation_states(registry, canonical)
@@ -548,7 +994,10 @@ class RunReadService:
                 )
                 for (evaluator, version, dimension), status in states.items()
             ],
-            claim_supports=[_claim_support_view(row) for row in claim_rows],
+            claim_supports=[
+                _claim_support_view(row, claim_id=effective_claim_id)
+                for effective_claim_id, row in public_claims
+            ],
         )
 
     async def event_history(
@@ -603,7 +1052,7 @@ class RunReadService:
                 "run_id": artifact.run_id,
                 "artifact_id": artifact.artifact_id,
                 "content_sha256": artifact.content_sha256,
-                "results": parsed,
+                "results": public_report_content(parsed),
             }
         return None
 
@@ -674,5 +1123,12 @@ __all__ = [
     "RunReadService",
     "RunSummary",
     "TaskView",
+    "match_claim_rows_to_public_inventory",
+    "public_claim_support_rows",
+    "public_execution_errors",
     "public_reason",
+    "public_report_content",
+    "public_report_text",
+    "public_verification_summary",
+    "public_verifier_rounds",
 ]

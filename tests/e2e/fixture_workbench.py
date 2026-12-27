@@ -19,6 +19,7 @@ from typing import Any, Final
 
 from src.agents import llm_worker_base
 from src.agents.integrations import mcp_tool_specs
+from src.agents.verification_agent import VERIFICATION_INSTRUCTIONS
 from src.ai_brain.providers.base_provider import (
     BaseProvider,
     ModelCapability,
@@ -30,6 +31,12 @@ from src.core.acquisition.search_result import source_text
 from src.mcp.tools.citation_tool import CitationTool
 
 FIXTURE_HOLD_SENTINEL: Final[str] = "[fixture:hold-for-cancel]"
+FIXTURE_REVISED_MARKER: Final[str] = "[fixture:revised]"
+FIXTURE_PLANTED_ISSUE_MARKER: Final[str] = "FIXTURE-ISSUE-7f3a"
+FIXTURE_SYNTHESIS_NARRATIVE: Final[str] = "FIXTURE-SYNTHESIS-NARRATIVE"
+_SYNTHESIS_PROMPT_PREFIX: Final[str] = (
+    "Synthesize the following outputs from multiple research agents."
+)
 FIXTURE_MANIFEST_PATH: Final[Path] = (
     Path(__file__).resolve().parent / "fixtures" / "claim_support_manifest.json"
 )
@@ -123,33 +130,73 @@ class FixtureDeepSeekProvider(BaseProvider):
     async def generate(
         self, request: ModelRequest, model_name: str | None = None
     ) -> ModelResponse:
-        if FIXTURE_HOLD_SENTINEL in (request.prompt or ""):
+        prompt = request.prompt or ""
+        if FIXTURE_HOLD_SENTINEL in prompt:
             await asyncio.sleep(30)
 
-        shown_refs = [
-            line.split("Ref:", 1)[1].strip()
-            for line in (request.prompt or "").splitlines()
-            if line.startswith("Ref:")
-        ]
-        payload = {
-            "literature_analysis": {
-                "key_findings": [
-                    {
-                        "finding": (
-                            f"Fixture synthesis begins. {FIXTURE_SUPPORTED_CLAIM} "
-                            "Further external validation remains outside this controlled fixture."
-                        ),
-                        "refs": shown_refs[:1],
-                    }
+        if prompt.startswith(VERIFICATION_INSTRUCTIONS):
+            reviewed = prompt[len(VERIFICATION_INSTRUCTIONS) :]
+            if FIXTURE_REVISED_MARKER in reviewed:
+                content = "VERDICT: PASS\nISSUES: None"
+            else:
+                content = (
+                    "VERDICT: REVISE\n"
+                    "ISSUES:\n"
+                    f"1. {FIXTURE_PLANTED_ISSUE_MARKER} planted free text (high): replace it."
+                )
+        elif prompt.startswith("You are a writer."):
+            if "<REVISION_FEEDBACK" in prompt:
+                content = (
+                    "Fixture draft addressing the research objective. "
+                    f"{FIXTURE_REVISED_MARKER}"
+                )
+            else:
+                content = "Fixture draft addressing the research objective."
+        elif prompt.startswith(_SYNTHESIS_PROMPT_PREFIX):
+            narrative = (
+                f"{FIXTURE_SYNTHESIS_NARRATIVE} {FIXTURE_REVISED_MARKER}"
+                if FIXTURE_REVISED_MARKER in prompt
+                else FIXTURE_SYNTHESIS_NARRATIVE
+            )
+            synthesis_payload = {
+                "integrated_findings": [
+                    "Controlled fixture finding integrated from the upstream draft."
                 ],
-                "research_gaps": [
-                    "Live macroeconomic regime shifts are excluded from the controlled fixture corpus."
+                "cross_agent_patterns": [],
+                "conflict_resolutions": [],
+                "meta_insights": [
+                    "Controlled fixture meta-insight grounded in the verified draft."
                 ],
-                "methodologies_used": ["Controlled fixture synthesis"],
-                "quality_assessment": "Grounded in the pinned synthetic fixture snapshot.",
+                "comprehensive_narrative": narrative,
+                "confidence_assessment": "High confidence within the controlled fixture run.",
             }
-        }
-        content = json.dumps(payload, sort_keys=True)
+            content = json.dumps(synthesis_payload, sort_keys=True)
+        else:
+            shown_refs = [
+                line.split("Ref:", 1)[1].strip()
+                for line in prompt.splitlines()
+                if line.startswith("Ref:")
+            ]
+            payload = {
+                "literature_analysis": {
+                    "key_findings": [
+                        {
+                            "finding": (
+                                f"Fixture synthesis begins. {FIXTURE_SUPPORTED_CLAIM} "
+                                "Further external validation remains outside this controlled fixture."
+                            ),
+                            "refs": shown_refs[:1],
+                        }
+                    ],
+                    "research_gaps": [
+                        "Live macroeconomic regime shifts are excluded from the controlled fixture corpus."
+                    ],
+                    "methodologies_used": ["Controlled fixture synthesis"],
+                    "quality_assessment": "Grounded in the pinned synthetic fixture snapshot.",
+                }
+            }
+            content = json.dumps(payload, sort_keys=True)
+
         response = ModelResponse(
             request_id=request.request_id,
             content=content,

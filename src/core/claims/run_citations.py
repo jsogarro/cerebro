@@ -106,16 +106,30 @@ async def bind_run_citations(
     ):
         return None
 
-    inventory = build_inventory(
-        artifact_id=artifact_id, artifact_kind=artifact.kind, source=text
+    from src.api.services.run_read_service import (
+        match_claim_rows_to_public_inventory,
+        public_report_text,
     )
-    support_rows = {
-        row.claim_id: row
+
+    public_text = public_report_text(text)
+    inventory = build_inventory(
+        artifact_id=artifact_id,
+        artifact_kind=artifact.kind,
+        source=public_text,
+    )
+    artifact_support_rows = [
+        row
         for row in await ClaimSupportRepository(session).list_claim_supports_for_run(
             run_id, organization_id=organization_id, latest_per_claim=True
         )
         if row.artifact_id == artifact_id
-    }
+    ]
+    support_rows = match_claim_rows_to_public_inventory(
+        artifact_support_rows,
+        public_inventory=inventory,
+        original_text=text,
+        public_text=public_text,
+    )
     evidence_rows = await EvidenceRepository(session).list_evidence_for_run(
         run_id, organization_id=organization_id
     )
@@ -136,7 +150,7 @@ async def bind_run_citations(
             )
         )
         if row is not None:
-            support[claim.claim_id] = _support(row)
+            support[claim.claim_id] = _support(row, claim_id=claim.claim_id)
         draft.append(claim.text)
         cursor += len(claim.text) + 2
 
@@ -200,7 +214,7 @@ def evidence_from_row(row: AgentEvidence) -> Evidence:
     )
 
 
-def _support(row: AgentClaimSupport) -> ClaimSupport:
+def _support(row: AgentClaimSupport, *, claim_id: str | None = None) -> ClaimSupport:
     evaluated_at = (
         row.evaluated_at
         if row.evaluated_at.tzinfo is not None
@@ -210,7 +224,7 @@ def _support(row: AgentClaimSupport) -> ClaimSupport:
         claim_support_id=row.claim_support_id,
         run_id=row.run_id,
         artifact_id=row.artifact_id,
-        claim_id=row.claim_id,
+        claim_id=claim_id if claim_id is not None else row.claim_id,
         claim_text=row.claim_text,
         status=ClaimSupportStatus(row.status),
         evidence_ids=tuple(row.evidence_ids or ()),
