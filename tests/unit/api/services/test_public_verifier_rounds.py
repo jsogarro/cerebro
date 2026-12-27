@@ -1814,12 +1814,15 @@ def test_duplicate_sentence_matches_by_surviving_occurrence_and_withholds_ambigu
     )
     col_orig_dups = [c for c in col_orig_inv.claims if c.text.strip() == duplicate]
     col_pub_body = next(c for c in col_pub_inv.claims if c.text.strip() == duplicate)
+    assert len(col_orig_dups) == 2
     assert col_orig_dups[0].claim_id == col_pub_body.claim_id, (
         "positive control: verifier span must collide with shifted public body span"
     )
+    assert col_orig_dups[1].claim_id != col_pub_body.claim_id
     col_verif_row = _row(
         col_orig_dups[0].claim_id, col_orig_dups[0].text, "ev-verifier-collide"
     )
+    col_body_row = _row(col_orig_dups[1].claim_id, col_orig_dups[1].text, "ev-body")
     assert (
         match_claim_rows_to_public_inventory(
             [col_verif_row],
@@ -1829,6 +1832,17 @@ def test_duplicate_sentence_matches_by_surviving_occurrence_and_withholds_ambigu
         )
         == {}
     )
+    # When both the colliding verifier row and the uniquely aligned body row are
+    # present, discard only the colliding verifier row and keep the body row.
+    for row_pair in ([col_verif_row, col_body_row], [col_body_row, col_verif_row]):
+        col_both = match_claim_rows_to_public_inventory(
+            row_pair,
+            public_inventory=col_pub_inv,
+            original_text=col_orig,
+            public_text=col_pub,
+        )
+        assert set(col_both) == {col_pub_body.claim_id}
+        assert col_both[col_pub_body.claim_id].evidence_ids == ["ev-body"]
 
     # 5. Non-canonical (pretty-printed) report with duplicate identical sentences in
     #    the same field cannot align spans unambiguously and must withhold.

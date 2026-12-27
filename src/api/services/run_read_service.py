@@ -656,7 +656,8 @@ def match_claim_rows_to_public_inventory(
 
         if direct_ok and pub_claim is not None:
             if orig_ok and mapped_pub_id != pub_claim.claim_id:
-                ambiguous_pub_ids.add(pub_claim.claim_id)
+                # Discard only the colliding row so a uniquely aligned
+                # historical row for pub_claim can still attach.
                 continue
             if pub_claim.claim_id in direct_matches:
                 ambiguous_pub_ids.add(pub_claim.claim_id)
