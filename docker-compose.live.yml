@@ -1,0 +1,66 @@
+# Budget-capped live Gemini smoke. Use with docker-compose.yml only:
+#   docker compose -f docker-compose.yml -f docker-compose.live.yml up
+# Never combine it with docker-compose.e2e.yml: that file's fixture settings
+# must not reach a stack that spends real money. scripts/run_live_smoke.sh is
+# the supported entry point; the daily cap below is the dollar ceiling.
+services:
+  api:
+    command:
+      [
+        "uvicorn",
+        "tests.e2e.live_stack_app:app",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000",
+        "--workers",
+        "1",
+      ]
+    environment:
+      - GEMINI_API_KEY=${GEMINI_API_KEY:?}
+      - GEMINI_MODEL=gemini-2.5-flash
+      - GEMINI_MAX_TOKENS=2048
+      - RESEARCH_WORKFLOW_PROVIDER=gemini
+      - DEEPSEEK_API_KEY=
+      - OPENROUTER_API_KEY=
+      - DOCUMENT_REVISION_ENABLED=false
+      - LIVE_SMOKE_ACK_SPEND=${LIVE_SMOKE_ACK_SPEND:-}
+      - LIVE_SMOKE_MAX_USD=${LIVE_SMOKE_MAX_USD:?}
+      - LIVE_CONTROL_TOKEN=${LIVE_CONTROL_TOKEN:?}
+      # The product's own daily cap, checked before every research and critique
+      # dispatch, is the smoke's dollar ceiling.
+      - COST_DAILY_BUDGET_LIMIT=${LIVE_SMOKE_MAX_USD:?}
+      - RUN_MAX_DAILY_PER_ORG=2
+      - RUN_MAX_CONCURRENT_PER_ORG=1
+      - DOCUMENT_UPLOADS_ENABLED=true
+      - DOCUMENT_CRITIQUE_ENABLED=true
+      - DOCUMENT_ENCRYPTION_KEY=${LIVE_ENCRYPTION_KEY:?}
+      - MEMORY_ENCRYPTION_KEY=${LIVE_ENCRYPTION_KEY:?}
+      - GRAMMAR_CHECK_URL=
+      - PROVIDER_TERMS_VERIFIED_ON=${PROVIDER_TERMS_VERIFIED_ON:-}
+      - ENABLE_TRACING=true
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://otlp-sink:4318
+      - OTEL_SERVICE_NAME=cerebro-api-live
+      - HF_HUB_OFFLINE=1
+      - CHECK_PASSWORD_BREACHES=false
+    depends_on:
+      otlp-sink:
+        condition: service_healthy
+
+  otlp-sink:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: development
+    entrypoint: ["python", "-m", "tests.e2e.otlp_sink"]
+    volumes:
+      - ./tests:/app/tests
+    ports:
+      - "127.0.0.1:${OTLP_SINK_HOST_PORT:-4319}:4318"
+    networks:
+      - research-network
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:4318/healthz"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
