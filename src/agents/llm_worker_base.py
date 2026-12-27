@@ -617,9 +617,8 @@ class LLMWorkerAgentBase(BaseAgent):
                 f"provider {primary.get('provider')!r} is not available"
             ) from exc
         try:
-            cost = Decimal(
-                str(provider.estimate_cost(prompt, completion, primary.get("name")))
-            )
+            raw_cost = provider.estimate_cost(prompt, completion, primary.get("name"))
+            cost = raw_cost if isinstance(raw_cost, Decimal) else Decimal(str(raw_cost))
         except Exception as exc:
             raise BudgetExceededError(
                 BudgetDimension.COST,

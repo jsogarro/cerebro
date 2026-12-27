@@ -311,6 +311,215 @@ class TestModelCallBoundary:
         )
         route.router.route_and_generate.assert_awaited_once()
 
+    async def test_output_heavy_research_reservation_uses_published_output_rate(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from src.ai_brain.providers.gemini_provider import GeminiProvider
+        from src.core.budget import estimate_prompt_tokens
+        from src.services import gemini_service as gemini_service_module
+        from src.services.critique_service import DOCUMENT_MODEL_PRICING
+        from src.services.model_invocation import (
+            MODEL_INVOCATION_CONTEXT_KEY,
+            ModelInvocationContext,
+        )
+
+        monkeypatch.setattr(
+            gemini_service_module, "ChatGoogleGenerativeAI", lambda **_k: None
+        )
+        provider = GeminiProvider({"api_key": "k"})
+        pricing = DOCUMENT_MODEL_PRICING["gemini-2.5-flash"]
+        prompt = "Summarize."
+        output_tokens = 10_000
+        prompt_tokens = estimate_prompt_tokens(prompt)
+        expected_cost = (
+            Decimal(prompt_tokens) * pricing.input_usd_per_token
+            + Decimal(output_tokens) * pricing.output_usd_per_token
+        )
+
+        reserved: list[tuple[int, Decimal]] = []
+
+        class _RecordingJournal:
+            async def reserve(
+                self, call_id: str, *, tokens: int, cost_usd: Decimal, **_kwargs: Any
+            ) -> None:
+                del call_id
+                reserved.append((tokens, cost_usd))
+
+            async def mark_may_have_sent(self, call_id: str, **_kwargs: Any) -> None:
+                del call_id
+
+            async def settle_known(self, call_id: str, **_kwargs: Any) -> bool:
+                del call_id
+                return True
+
+            async def settle_unknown(self, call_id: str, **_kwargs: Any) -> bool:
+                del call_id
+                return True
+
+            async def release_unsent(self, call_id: str, **_kwargs: Any) -> bool:
+                del call_id
+                return True
+
+        decision = {"primary_model": {"provider": "gemini", "name": "gemini-2.5-flash"}}
+        request = SimpleNamespace(prompt=prompt, max_tokens=output_tokens)
+
+        route = _route([_response(100)])
+        route.router.registry.providers = {"gemini": provider}
+        task = AgentTask(
+            id="t-reserve",
+            agent_type="test_budget",
+            input_data={"query": "q"},
+            context={
+                MODEL_INVOCATION_CONTEXT_KEY: ModelInvocationContext(
+                    ledger=BudgetLedger(_budget(cost="1")),
+                    journal=_RecordingJournal(),
+                )
+            },
+        )
+        await _Worker()._metered_route_and_generate(route, request, task, decision)
+
+        assert len(reserved) == 1
+        reserved_tokens, reserved_cost = reserved[0]
+        assert reserved_tokens == prompt_tokens + output_tokens
+        assert reserved_cost >= Decimal(output_tokens) * pricing.output_usd_per_token
+        assert reserved_cost == expected_cost
+
+        # A ceiling between the old flat rate ($0.010) and output rate ($0.025) must refuse.
+        tight_route = _route([_response(100)])
+        tight_route.router.registry.providers = {"gemini": provider}
+        tight_ledger = BudgetLedger(_budget(cost="0.02"))
+        with pytest.raises(BudgetExceededError) as caught:
+            await _Worker()._metered_route_and_generate(
+                tight_route, request, _task(tight_ledger), decision
+            )
+        assert caught.value.dimension is BudgetDimension.COST
+        tight_route.router.route_and_generate.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("provider_name", "model_name"),
+        [
+            ("gemini", "gemini-2.5-pro"),
+            ("gemini", "gemini-pro"),
+            ("deepseek", "deepseek-v3"),
+            ("llama", "llama3.3:70b"),
+        ],
+    )
+    async def test_research_model_without_pricing_entry_is_refused(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        provider_name: str,
+        model_name: str,
+    ) -> None:
+        from src.ai_brain.providers.deepseek_provider import DeepSeekProvider
+        from src.ai_brain.providers.gemini_provider import GeminiProvider
+        from src.ai_brain.providers.llama_provider import LlamaProvider
+        from src.services import gemini_service as gemini_service_module
+        from src.services.critique_service import DOCUMENT_MODEL_PRICING
+        from src.services.model_invocation import (
+            MODEL_INVOCATION_CONTEXT_KEY,
+            ModelInvocationContext,
+        )
+
+        assert model_name not in DOCUMENT_MODEL_PRICING
+        monkeypatch.setattr(
+            gemini_service_module, "ChatGoogleGenerativeAI", lambda **_k: None
+        )
+        providers: dict[str, Any] = {
+            "gemini": GeminiProvider({"api_key": "k"}),
+            "deepseek": DeepSeekProvider({"api_key": "k"}),
+            "llama": LlamaProvider({}),
+        }
+
+        reserved: list[str] = []
+
+        class _RecordingJournal:
+            async def reserve(self, call_id: str, **_kwargs: Any) -> None:
+                reserved.append(call_id)
+
+            async def mark_may_have_sent(self, call_id: str, **_kwargs: Any) -> None:
+                del call_id
+
+            async def settle_known(self, call_id: str, **_kwargs: Any) -> bool:
+                del call_id
+                return True
+
+            async def settle_unknown(self, call_id: str, **_kwargs: Any) -> bool:
+                del call_id
+                return True
+
+            async def release_unsent(self, call_id: str, **_kwargs: Any) -> bool:
+                del call_id
+                return True
+
+        route = _route([_response(100)])
+        route.router.registry.providers = {provider_name: providers[provider_name]}
+        decision = {"primary_model": {"provider": provider_name, "name": model_name}}
+        task = AgentTask(
+            id="t-unpriced",
+            agent_type="test_budget",
+            input_data={"query": "q"},
+            context={
+                MODEL_INVOCATION_CONTEXT_KEY: ModelInvocationContext(
+                    ledger=BudgetLedger(_budget(cost="10")),
+                    journal=_RecordingJournal(),
+                )
+            },
+        )
+        with pytest.raises(BudgetExceededError) as caught:
+            await _Worker()._metered_route_and_generate(
+                route,
+                SimpleNamespace(prompt="Summarize.", max_tokens=2000),
+                task,
+                decision,
+            )
+        assert caught.value.dimension is BudgetDimension.COST
+        assert reserved == []
+        route.router.route_and_generate.assert_not_called()
+
+    async def test_gemini_provider_settles_published_model_with_separate_output_rate(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from src.ai_brain.providers.base_provider import ModelRequest
+        from src.ai_brain.providers.gemini_provider import GeminiProvider
+        from src.services import gemini_service as gemini_service_module
+        from src.services.critique_service import DOCUMENT_MODEL_PRICING
+        from src.services.gemini_service import GeminiResult
+
+        monkeypatch.setattr(
+            gemini_service_module, "ChatGoogleGenerativeAI", lambda **_k: None
+        )
+
+        async def fake_generate(
+            _self: Any,
+            _prompt: str,
+            *,
+            record_metrics: bool = True,
+            options: Any = None,
+        ) -> GeminiResult:
+            del record_metrics, options
+            return GeminiResult("ok", "STOP", 100, 10_000, 10_100)
+
+        monkeypatch.setattr(
+            gemini_service_module.GeminiService,
+            "generate_content_result",
+            fake_generate,
+        )
+        pricing = DOCUMENT_MODEL_PRICING["gemini-2.5-flash"]
+        provider = GeminiProvider({"api_key": "k"})
+        response = await provider.generate(
+            ModelRequest(prompt="hi", max_tokens=10_000), "gemini-2.5-flash"
+        )
+        expected = float(
+            Decimal(100) * pricing.input_usd_per_token
+            + Decimal(10_000) * pricing.output_usd_per_token
+        )
+        assert response.success, response.error_message
+        assert response.cost_estimate is not None
+        assert response.cost_estimate >= float(
+            Decimal(10_000) * pricing.output_usd_per_token
+        )
+        assert response.cost_estimate == pytest.approx(expected)
+
     async def test_retries_draw_on_the_same_budget(self) -> None:
         ledger = BudgetLedger(_budget(tokens=3000))
         route = _route([_response(1000), _response(1000)])

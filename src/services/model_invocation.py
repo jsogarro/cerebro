@@ -78,6 +78,29 @@ _RECOGNIZED_FINISH_REASONS = _COMPLETE | _TRUNCATED | _FILTERED
 
 
 @dataclass(frozen=True)
+class ModelPricing:
+    """Published per-token rates (USD) and maximum output token allowance."""
+
+    input_usd_per_token: Decimal
+    output_usd_per_token: Decimal
+    max_output_tokens: int
+
+
+# Standard paid-tier Gemini API rates and output limit for gemini-2.5-flash.
+# Input: $0.30 / 1M tokens; Output (including thinking): $2.50 / 1M tokens;
+# Max output tokens: 65,536.
+# Source: https://ai.google.dev/gemini-api/docs/pricing and
+# https://ai.google.dev/gemini-api/docs/models (checked 2026-12-24).
+DOCUMENT_MODEL_PRICING: dict[str, ModelPricing] = {
+    "gemini-2.5-flash": ModelPricing(
+        input_usd_per_token=Decimal("0.30") / Decimal(1_000_000),
+        output_usd_per_token=Decimal("2.50") / Decimal(1_000_000),
+        max_output_tokens=65_536,
+    ),
+}
+
+
+@dataclass(frozen=True)
 class CallPrice:
     """The reservation's price at the pinned catalog rate, with its provenance.
 
@@ -438,6 +461,7 @@ async def _best_effort(write: Awaitable[Any]) -> None:
 
 
 __all__ = [
+    "DOCUMENT_MODEL_PRICING",
     "MODEL_INVOCATION_CONTEXT_KEY",
     "CallJournal",
     "CallPrice",
@@ -445,6 +469,7 @@ __all__ = [
     "DeadlineExceededError",
     "ModelCallResult",
     "ModelInvocationContext",
+    "ModelPricing",
     "UnbilledTransportError",
     "UsageCertainty",
     "invoke_model",
