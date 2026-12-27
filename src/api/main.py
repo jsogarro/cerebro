@@ -50,6 +50,7 @@ from src.api.routes import (
     documents,
     grammar,
     health,
+    library_citations,
     masr_api,
     memory,
     query_api,
@@ -862,6 +863,7 @@ app.include_router(
 app.include_router(talkhier_api.router, tags=["talkhier"])
 app.include_router(websocket.router, tags=["websocket"])
 app.include_router(run_evidence.router, prefix="/api/v1", tags=["run-evidence"])
+app.include_router(library_citations.router, prefix="/api/v1", tags=["library"])
 app.include_router(run_stream.router, prefix="/api/v1", tags=["run-stream"])
 app.include_router(runs.router, prefix="/api/v1", tags=["runs"])
 app.include_router(costs.router, prefix="/api/v1", tags=["costs"])

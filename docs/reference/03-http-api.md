@@ -22,6 +22,7 @@ The FastAPI application in `src/api/main.py` serves the HTTP and WebSocket API u
 | Runs | Active | `POST /api/v1/runs`, `POST /api/v1/runs/{run_id}/cancel`, `GET /api/v1/runs`, `/runs/{run_id}` and its `/tasks`, `/artifacts`, `/evaluations`, `/event-history` | `src/api/routes/runs.py` (`router`) |
 | Costs | Active | `GET /api/v1/costs` | `src/api/routes/costs.py` (`router`) |
 | Run evidence | Active | `GET /api/v1/runs/{run_id}/evidence`, `GET /api/v1/runs/{run_id}/evidence/{evidence_id}/excerpt` | `src/api/routes/run_evidence.py` (`router`) |
+| Library citations | Active | `GET /api/v1/library/works/{work_id}/citations` | `src/api/routes/library_citations.py` (`router`) |
 | Run event stream (SSE) | Active | `GET /api/v1/runs/{run_id}/events` | `src/api/routes/run_stream.py` (`stream_run_events`) |
 | WebSockets | Active | `/ws`, `/ws/projects/{project_id}`, `/ws/cli/{project_id}`, `/ws/runs/{run_id}` | `src/api/routes/websocket.py` (`router`) |
 | Idempotency keys | Active | `Idempotency-Key` header on `POST /api/v1/query/*` | `src/api/middleware/idempotency.py` (`IdempotencyMiddleware`) |
@@ -88,6 +89,7 @@ The domain routers add `get_current_token` as a router-level or route-level depe
 | `/api/v1/runs` | `src/api/routes/runs.py` | none; `get_tenant_context` on each route | yes | [Run reads](#run-reads) |
 | `/api/v1/costs` | `src/api/routes/costs.py` | none; `get_tenant_context` on route | yes | [Costs](#costs) |
 | `/api/v1` (`/runs/{run_id}/evidence`) | `src/api/routes/run_evidence.py` | `get_current_token`; route uses `get_tenant_context` | yes | [Run reads](#run-reads) |
+| `/api/v1` (`/library/works/{work_id}/citations`) | `src/api/routes/library_citations.py` | `get_current_token`; route uses `get_tenant_context` | yes | [Run reads](#run-reads) |
 | `/api/v1` (`/runs/{run_id}/events`) | `src/api/routes/run_stream.py` | none; route uses `get_current_token` | yes | [Run events](#run-events) |
 | none (`/ws...`) | `src/api/routes/websocket.py` | none; query-token dependency on WebSocket routes | per route | [WebSockets](#websockets) |
 
@@ -368,6 +370,7 @@ All routes in `src/api/routes/runs.py` are scoped to the caller's organization t
 | `GET` | `/api/v1/runs` | The caller's runs, newest first. Query: `limit` (1 to 200, default 50), `cursor`, `workflow_id`, `status`. Returns `items` and `next_cursor`. | 400 invalid cursor, 422 unknown `status` |
 | `GET` | `/api/v1/runs/{run_id}` | One run: workflow and routing policy versions, status and reason, `dry_run`, `parent_run_id`, timestamps and `objective` (the first task's objective, `null` before any task exists). | 404 |
 | `GET` | `/api/v1/runs/{run_id}/tasks` | Tasks with their attempts nested. | 404 |
+| `GET` | `/api/v1/library/works/{work_id}/citations` | Paged citation graph neighbors (`direction=cites\|cited_by`, default `cites`, `limit` 1 to 500 default 100, keyset `cursor`) returning work ids and identifiers only, with `Cache-Control: no-store`. Unknown or cross-tenant `work_id` returns `404`. | 400 invalid cursor, 404, 422 invalid direction |
 | `GET` | `/api/v1/runs/{run_id}/evidence` | Keyset-paginated evidence metadata (`run_id`, `items`, `next_cursor`, `has_more`). Query: `limit` (1 to 500, default 100), `cursor`. Each item carries `evidence_id`, `source_type`, `source_uri`, `locator`, `content_sha256`, `trust` and `acquired_at`; no snapshot body or snapshot artifact id is returned. | 400 invalid cursor, 404 |
 | `GET` | `/api/v1/runs/{run_id}/evidence/{evidence_id}/excerpt` | Digest-verified, redacted, size-capped excerpt (`evidence_id`, `run_id`, `locator`, `content_sha256`, `availability`, `excerpt`) resolved from the run's content-addressed snapshot store or, for uploaded-document evidence, through `SourceAcquisitionService.read_excerpt`. Returns `availability: "unavailable"` and `excerpt: null` when the source or snapshot is missing, purged, invalidated, fails its digest check, or document encryption is unavailable; storage locations are never returned. | 404 |
 | `GET` | `/api/v1/runs/{run_id}/artifacts` | Artifact metadata: kind as `type`, media type, digest, status, trust, plus digest-verified `content` (for `research_report` artifacts), latest bound `claims` (`ClaimSupportView`), and referenced `evidence_ids`. The storage location is not returned. | 404 |
@@ -485,7 +488,7 @@ These routes return values that do not come from live computation.
 ## Source map
 
 - `src/api/main.py`: application, middleware registration, router mounts, exception handlers, `docs_url`.
-- `src/api/routes/`: one module per router: `health.py`, `users.py`, `research.py`, `reports.py`, `grammar.py`, `query_api.py`, `agent_api.py`, `masr_api.py`, `supervisor_api.py`, `talkhier_api.py`, `runs.py`, `costs.py`, `run_evidence.py`, `run_stream.py`, `workflows.py`, `websocket.py`.
+- `src/api/routes/`: one module per router: `health.py`, `users.py`, `research.py`, `reports.py`, `grammar.py`, `query_api.py`, `agent_api.py`, `masr_api.py`, `supervisor_api.py`, `talkhier_api.py`, `runs.py`, `costs.py`, `run_evidence.py`, `library_citations.py`, `run_stream.py`, `workflows.py`, `websocket.py`.
 - `src/api/auth/auth_router.py`: `/api/v1/auth` routes.
 - `src/api/middleware/error_envelope.py`: error envelope, status-to-code map, handlers.
 - `src/api/middleware/idempotency.py`: `Idempotency-Key` handling and stores.

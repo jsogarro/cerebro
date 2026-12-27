@@ -49,6 +49,7 @@ from sqlalchemy import (
     Index,
     String,
     Text,
+    UniqueConstraint,
     func,
     text,
 )
@@ -206,6 +207,11 @@ class AgentEvidence(Base):
             name="ck_agent_evidence_producer_kind_biconditional"
         ),
         Index("idx_agent_evidence_org_run", "organization_id", "run_id"),
+        UniqueConstraint(
+            "evidence_id",
+            "organization_id",
+            name="uq_agent_evidence_evidence_id_org",
+        ),
     )
 
     def __repr__(self) -> str:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import uuid
+from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -17,6 +18,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.acquisition.sources import SourceType
 from src.core.contracts.locators import InvalidLocatorError, parse_locator
+from src.core.library.snowball import (
+    DEFAULT_SNOWBALL_MIN_CITING_WORKS,
+    SnowballPassageCandidate,
+    select_snowball_candidates,
+)
 from src.models.db.evidence import AgentEvidence
 from src.models.db.library_passage import (
     EMBEDDING_DIMENSIONS,
@@ -25,6 +31,7 @@ from src.models.db.library_passage import (
 )
 from src.models.db.run_lifecycle import AgentRun
 from src.models.db.uploaded_document import UploadedDocument
+from src.models.db.work import WorkCitation, WorkSnapshot
 from src.repositories.tenant_scope import normalize_organization_id
 
 OrganizationId = uuid.UUID | str | None
@@ -70,6 +77,14 @@ class NearestPassageHit:
 
 
 @dataclass(frozen=True, slots=True)
+class SnowballSearchOptions:
+    """Bounds for ``search_citation_snowball``."""
+
+    min_citing_works: int = DEFAULT_SNOWBALL_MIN_CITING_WORKS
+    max_candidates: int = 10
+
+
+@dataclass(frozen=True, slots=True)
 class NearestSearchOptions:
     """Optional filter and cap settings for ``search_nearest``."""
 
@@ -94,12 +109,13 @@ def _cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
     return dot / math.sqrt(norm_a * norm_b)
 
 
-def _rank_and_cap_hits(
+def rank_and_cap_hits(
     scored: Sequence[NearestPassageHit],
     *,
     k: int,
     max_upload_per_document: int,
 ) -> list[NearestPassageHit]:
+    """Sort hits by score descending and apply public dedup, upload-per-doc, and ``k`` caps."""
     ordered = sorted(
         scored,
         key=lambda h: (-h.score, h.content_sha256, h.passage_locator),
@@ -482,11 +498,183 @@ class LibraryPassageRepository:
                         )
                     )
 
-        return _rank_and_cap_hits(
+        return rank_and_cap_hits(
             scored,
             k=opts.k,
             max_upload_per_document=opts.max_upload_per_document,
         )
+
+    async def _fetch_snowball_passages(
+        self,
+        *,
+        org_id: uuid.UUID,
+        qualifying_cited_ids: list[uuid.UUID],
+        excluded_digests: list[str],
+        embedding_space: str,
+        qvec: list[float],
+    ) -> dict[str, list[SnowballPassageCandidate]]:
+        passages_by_work: dict[str, list[SnowballPassageCandidate]] = defaultdict(list)
+        base_filters = (
+            WorkSnapshot.organization_id == org_id,
+            WorkSnapshot.work_id.in_(qualifying_cited_ids),
+            LibraryPassage.embedding_space == embedding_space,
+            LibraryPassage.source_type == SourceType.SEARCH_RESULT.value,
+            LibraryPassage.document_id.is_(None),
+            LibraryPassage.content_sha256.not_in(excluded_digests),
+        )
+        join_cond = and_(
+            LibraryPassage.organization_id == WorkSnapshot.organization_id,
+            LibraryPassage.content_sha256 == WorkSnapshot.content_sha256,
+        )
+        if self.session.get_bind().dialect.name == "postgresql":
+            vec_literal = format_vector_literal(qvec, dim=EMBEDDING_DIMENSIONS)
+            distance_expr = LibraryPassage.embedding.op("<=>")(
+                func.cast(
+                    bindparam("snowball_qvec", value=vec_literal),
+                    LibraryPassage.embedding.type,
+                )
+            )
+            sim_expr = literal(1.0) - distance_expr
+            pg_rows = (
+                await self.session.execute(
+                    select(
+                        WorkSnapshot.work_id,
+                        LibraryPassage.content_sha256,
+                        LibraryPassage.locator,
+                        sim_expr.label("score"),
+                    )
+                    .join(LibraryPassage, join_cond)
+                    .where(*base_filters)
+                )
+            ).all()
+            for work_id, digest, locator, score in pg_rows:
+                if score is not None and math.isfinite(float(score)):
+                    passages_by_work[str(work_id)].append(
+                        SnowballPassageCandidate(
+                            work_id=str(work_id),
+                            content_sha256=str(digest),
+                            passage_locator=str(locator),
+                            passage_score=float(score),
+                        )
+                    )
+            return passages_by_work
+
+        sql_rows = (
+            await self.session.execute(
+                select(
+                    WorkSnapshot.work_id,
+                    LibraryPassage.content_sha256,
+                    LibraryPassage.locator,
+                    LibraryPassage.embedding,
+                )
+                .join(LibraryPassage, join_cond)
+                .where(*base_filters)
+            )
+        ).all()
+        for work_id, digest, locator, embedding in sql_rows:
+            sim = _cosine_similarity(qvec, embedding)
+            if math.isfinite(sim):
+                passages_by_work[str(work_id)].append(
+                    SnowballPassageCandidate(
+                        work_id=str(work_id),
+                        content_sha256=str(digest),
+                        passage_locator=str(locator),
+                        passage_score=sim,
+                    )
+                )
+        return passages_by_work
+
+    async def search_citation_snowball(
+        self,
+        *,
+        top_hits: Sequence[NearestPassageHit],
+        query_embedding: Sequence[float],
+        organization_id: OrganizationId,
+        embedding_space: str,
+        options: SnowballSearchOptions | None = None,
+    ) -> list[NearestPassageHit]:
+        """Find library works cited by >= ``min_citing_works`` distinct top-hit works.
+
+        Each qualifying cited work already present in ``library_passages`` yields
+        its single best passage for ``query_embedding``. Works not in the library
+        are ignored (no fetch, no tool call).
+        """
+        opts = options if options is not None else SnowballSearchOptions()
+        org_id = normalize_organization_id(organization_id)
+        if opts.min_citing_works < 1 or opts.max_candidates <= 0 or not top_hits:
+            return []
+        qvec = [float(x) for x in query_embedding]
+        if len(qvec) != EMBEDDING_DIMENSIONS or not all(math.isfinite(x) for x in qvec):
+            raise ValueError("query_embedding must be a finite 384-d vector")
+
+        hit_score_by_digest = {
+            hit.content_sha256: hit.score
+            for hit in sorted(top_hits, key=lambda h: h.score)
+            if hit.kind == "public" and math.isfinite(hit.score)
+        }
+        if not hit_score_by_digest:
+            return []
+
+        snap_rows = (
+            await self.session.execute(
+                select(WorkSnapshot.work_id, WorkSnapshot.content_sha256).where(
+                    WorkSnapshot.organization_id == org_id,
+                    WorkSnapshot.content_sha256.in_(list(hit_score_by_digest)),
+                )
+            )
+        ).all()
+        citing_work_uuids = list({work_id for work_id, _ in snap_rows})
+        if len(citing_work_uuids) < opts.min_citing_works:
+            return []
+
+        edge_rows = (
+            await self.session.execute(
+                select(WorkCitation.citing_work_id, WorkCitation.cited_work_id).where(
+                    WorkCitation.organization_id == org_id,
+                    WorkCitation.citing_work_id.in_(citing_work_uuids),
+                    WorkCitation.cited_work_id.not_in(citing_work_uuids),
+                )
+            )
+        ).all()
+        citers_by_cited: dict[uuid.UUID, set[uuid.UUID]] = defaultdict(set)
+        for citing_id, cited_id in edge_rows:
+            citers_by_cited[cited_id].add(citing_id)
+        qualifying_cited_ids = [
+            cited_id
+            for cited_id, citers in citers_by_cited.items()
+            if len(citers) >= opts.min_citing_works
+        ]
+        if not qualifying_cited_ids:
+            return []
+
+        passages_by_work = await self._fetch_snowball_passages(
+            org_id=org_id,
+            qualifying_cited_ids=qualifying_cited_ids,
+            excluded_digests=list(hit_score_by_digest),
+            embedding_space=embedding_space,
+            qvec=qvec,
+        )
+        selected = select_snowball_candidates(
+            top_hit_work_scores=[
+                (str(work_id), hit_score_by_digest[str(digest)])
+                for work_id, digest in snap_rows
+                if str(digest) in hit_score_by_digest
+            ],
+            citations=[(str(a), str(b)) for a, b in edge_rows],
+            library_passages_by_work=passages_by_work,
+            min_citing_works=opts.min_citing_works,
+            max_candidates=opts.max_candidates,
+        )
+        return [
+            NearestPassageHit(
+                kind="public",
+                content_sha256=item.content_sha256,
+                passage_locator=item.passage_locator,
+                score=item.score,
+                document_id=None,
+            )
+            for item in selected
+        ]
 
 
 __all__ = [
@@ -494,5 +682,7 @@ __all__ = [
     "NearestPassageHit",
     "NearestSearchOptions",
     "PublicPassageRecord",
+    "SnowballSearchOptions",
     "UploadPassageRecord",
+    "rank_and_cap_hits",
 ]

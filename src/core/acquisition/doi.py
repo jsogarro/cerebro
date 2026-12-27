@@ -13,13 +13,16 @@ __all__ = [
     "TITLE_MATCH_THRESHOLD",
     "ascii_lower_doi",
     "encode_doi_path",
+    "is_valid_citation_doi",
     "is_valid_doi",
+    "normalize_citation_doi",
     "normalize_doi",
     "titles_match",
 ]
 
 MAX_DOI_LENGTH: Final[int] = 256
 TITLE_MATCH_THRESHOLD: Final[float] = 0.8
+_FORBIDDEN_CITATION_DOI_CHARS: Final[frozenset[str]] = frozenset("<>\"'`")
 _DOI_STRUCTURE: Final[re.Pattern[str]] = re.compile(r"^10\.\d+/(.+)$", re.ASCII)
 DOI_URI_PREFIX: Final[re.Pattern[str]] = re.compile(
     r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", re.IGNORECASE | re.ASCII
@@ -52,6 +55,27 @@ def is_valid_doi(value: object, *, max_length: int = MAX_DOI_LENGTH) -> bool:
         return False
     suffix = match.group(1)
     return not any(seg in {".", ".."} for seg in suffix.replace("\\", "/").split("/"))
+
+
+def is_valid_citation_doi(value: object, *, max_length: int = MAX_DOI_LENGTH) -> bool:
+    """Return True when ``value`` passes ``is_valid_doi`` and holds printable ASCII without markup quotes."""
+    if not isinstance(value, str) or not is_valid_doi(value, max_length=max_length):
+        return False
+    return all(
+        0x21 <= ord(ch) <= 0x7E and ch not in _FORBIDDEN_CITATION_DOI_CHARS
+        for ch in value
+    )
+
+
+def normalize_citation_doi(
+    value: object, *, max_length: int = MAX_DOI_LENGTH
+) -> str | None:
+    """Validate a reference/relation DOI strictly and return its ASCII-lowercased form."""
+    if not isinstance(value, str) or not is_valid_citation_doi(
+        value, max_length=max_length
+    ):
+        return None
+    return ascii_lower_doi(value)
 
 
 def normalize_doi(value: object, *, max_length: int = MAX_DOI_LENGTH) -> str | None:

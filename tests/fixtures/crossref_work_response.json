@@ -1,0 +1,114 @@
+{
+  "status": "ok",
+  "message-type": "work",
+  "message-version": "1.0.0",
+  "message": {
+    "DOI": "10.1038/s41586-024-07146-0",
+    "type": "journal-article",
+    "title": [
+      "Reproducible Citation Graphs for Scientific Literature Synthesis"
+    ],
+    "author": [
+      {
+        "given": "Elena",
+        "family": "Rostova",
+        "sequence": "first",
+        "affiliation": []
+      },
+      {
+        "given": "Marcus",
+        "family": "Vance",
+        "sequence": "additional",
+        "affiliation": []
+      }
+    ],
+    "container-title": [
+      "Nature"
+    ],
+    "issued": {
+      "date-parts": [
+        [
+          2024,
+          4,
+          17
+        ]
+      ]
+    },
+    "reference-count": 12,
+    "reference": [
+      {
+        "key": "ref1",
+        "doi-asserted-by": "publisher",
+        "DOI": "10.1126/science.abf1001"
+      },
+      {
+        "key": "ref2",
+        "doi-asserted-by": "publisher",
+        "DOI": "10.1038/nature14539"
+      },
+      {
+        "key": "ref3",
+        "unstructured": "Kuhn, T. S. The Structure of Scientific Revolutions (University of Chicago Press, 1962)."
+      },
+      {
+        "key": "ref4",
+        "doi-asserted-by": "crossref",
+        "DOI": "10.1145/3292500.3330701"
+      },
+      {
+        "key": "ref5",
+        "doi-asserted-by": "publisher",
+        "DOI": "10.1073/pnas.1900123116"
+      },
+      {
+        "key": "ref6",
+        "unstructured": "Garfield, E. Citation Indexes for Science. Unpublished technical memorandum (1955)."
+      },
+      {
+        "key": "ref7",
+        "doi-asserted-by": "publisher",
+        "DOI": "10.1016/j.cell.2020.05.012"
+      },
+      {
+        "key": "ref8",
+        "doi-asserted-by": "publisher",
+        "DOI": "10.1093/bioinformatics/btz682"
+      },
+      {
+        "key": "ref9",
+        "doi-asserted-by": "crossref",
+        "DOI": "10.1109/TPAMI.2021.3095381"
+      },
+      {
+        "key": "ref10",
+        "unstructured": "Small, H. Co-citation in the scientific literature: a new measure of the relationship between two documents."
+      },
+      {
+        "key": "ref11",
+        "doi-asserted-by": "publisher",
+        "DOI": "10.1371/journal.pone.0212345"
+      },
+      {
+        "key": "ref12",
+        "doi-asserted-by": "publisher",
+        "DOI": "10.48550/arXiv.2305.10403"
+      }
+    ],
+    "relation": {
+      "is-preprint-of": [
+        {
+          "id-type": "doi",
+          "id": "10.1038/s41586-024-07146-9",
+          "asserted-by": "subject"
+        }
+      ],
+      "has-preprint": [
+        {
+          "id-type": "doi",
+          "id": "10.1101/2023.11.02.565301",
+          "asserted-by": "object"
+        }
+      ]
+    }
+  }
+}

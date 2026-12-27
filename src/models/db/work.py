@@ -27,6 +27,8 @@ from sqlalchemy.orm import Mapped, mapped_column
 from src.models.db.base import UUID, Base
 
 WORK_IDENTIFIER_SCHEMES = ("doi", "arxiv", "pmid")
+WORK_CITATION_SOURCES = ("crossref",)
+WORK_RELATION_TYPES = ("is_preprint_of",)
 
 
 class Work(Base):
@@ -219,10 +221,163 @@ class WorkSnapshotUnlink(Base):
         )
 
 
+class WorkCitation(Base):
+    """Directed citation edge from ``citing_work_id`` to ``cited_work_id``."""
+
+    __tablename__ = "work_citations"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(), primary_key=True, default=uuid.uuid4, nullable=False
+    )
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(),
+        nullable=False,
+        comment="Tenant organization boundary identifier",
+    )
+    citing_work_id: Mapped[uuid.UUID] = mapped_column(UUID(), nullable=False)
+    cited_work_id: Mapped[uuid.UUID] = mapped_column(UUID(), nullable=False)
+    source: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_evidence_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    recorded_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=func.now(),
+        server_default=func.now(),
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["citing_work_id", "organization_id"],
+            ["works.id", "works.organization_id"],
+            name="fk_work_citations_citing_work_org",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["cited_work_id", "organization_id"],
+            ["works.id", "works.organization_id"],
+            name="fk_work_citations_cited_work_org",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["source_evidence_id", "organization_id"],
+            ["agent_evidence.evidence_id", "agent_evidence.organization_id"],
+            name="fk_work_citations_source_evidence_org",
+        ),
+        UniqueConstraint(
+            "organization_id",
+            "citing_work_id",
+            "cited_work_id",
+            name="uq_work_citations_org_citing_cited",
+        ),
+        CheckConstraint(
+            "citing_work_id <> cited_work_id",
+            name="ck_work_citations_no_self_edge",
+        ),
+        CheckConstraint(
+            "source IN ('crossref')",
+            name="ck_work_citations_source",
+        ),
+        Index(
+            "idx_work_citations_org_citing",
+            "organization_id",
+            "citing_work_id",
+            "recorded_at",
+            "id",
+        ),
+        Index(
+            "idx_work_citations_org_cited",
+            "organization_id",
+            "cited_work_id",
+            "recorded_at",
+            "id",
+        ),
+        Index("idx_work_citations_source_evidence", "source_evidence_id"),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<WorkCitation(citing_work_id={self.citing_work_id}, "
+            f"cited_work_id={self.cited_work_id}, source={self.source})>"
+        )
+
+
+class WorkRelation(Base):
+    """Typed non-merging relation between two distinct works (``is_preprint_of`` only)."""
+
+    __tablename__ = "work_relations"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(), primary_key=True, default=uuid.uuid4, nullable=False
+    )
+    organization_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(),
+        nullable=False,
+        comment="Tenant organization boundary identifier",
+    )
+    work_id: Mapped[uuid.UUID] = mapped_column(UUID(), nullable=False)
+    related_work_id: Mapped[uuid.UUID] = mapped_column(UUID(), nullable=False)
+    relation: Mapped[str] = mapped_column(String(32), nullable=False)
+    source_evidence_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    recorded_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=func.now(),
+        server_default=func.now(),
+    )
+
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["work_id", "organization_id"],
+            ["works.id", "works.organization_id"],
+            name="fk_work_relations_work_org",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["related_work_id", "organization_id"],
+            ["works.id", "works.organization_id"],
+            name="fk_work_relations_related_work_org",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["source_evidence_id", "organization_id"],
+            ["agent_evidence.evidence_id", "agent_evidence.organization_id"],
+            name="fk_work_relations_source_evidence_org",
+        ),
+        UniqueConstraint(
+            "organization_id",
+            "work_id",
+            "related_work_id",
+            "relation",
+            name="uq_work_relations_org_work_related_relation",
+        ),
+        CheckConstraint(
+            "work_id <> related_work_id",
+            name="ck_work_relations_no_self_edge",
+        ),
+        CheckConstraint(
+            "relation IN ('is_preprint_of')",
+            name="ck_work_relations_relation",
+        ),
+        Index("idx_work_relations_org_work", "organization_id", "work_id"),
+        Index("idx_work_relations_org_related", "organization_id", "related_work_id"),
+        Index("idx_work_relations_source_evidence", "source_evidence_id"),
+    )
+
+    def __repr__(self) -> str:
+        return (
+            f"<WorkRelation(work_id={self.work_id}, "
+            f"related_work_id={self.related_work_id}, relation={self.relation})>"
+        )
+
+
 __all__ = [
+    "WORK_CITATION_SOURCES",
     "WORK_IDENTIFIER_SCHEMES",
+    "WORK_RELATION_TYPES",
     "Work",
+    "WorkCitation",
     "WorkIdentifier",
+    "WorkRelation",
     "WorkSnapshot",
     "WorkSnapshotUnlink",
 ]
