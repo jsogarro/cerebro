@@ -1,0 +1,419 @@
+"""Tier 2: one budget-capped paid run of the real research and critique paths.
+
+Never runs in CI and is excluded from every default run. The stack under test
+is docker-compose.live.yml; its daily spend cap is the dollar ceiling, and the
+product's model-call journal, read from /api/v1/costs, is the only account of
+spend. The test writes that account as receipts for ``proof_bundle.py finalize
+--tier live``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import time
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Any
+
+import asyncpg
+import httpx
+import pytest
+
+from scripts import proof_bundle
+from scripts.live_smoke_window import RUN_TIMEOUT_SECONDS, fits_before_utc_midnight
+from src.agents.critique.roles import ROLES
+from tests.e2e.journeys.harness import (
+    BASE_URL,
+    DATABASE_DSN,
+    Account,
+    launch_run,
+    register,
+    wait_for_run,
+)
+
+pytestmark = pytest.mark.live_eval
+
+MAX_SMOKE_USD = Decimal("0.25")
+RUN_WAIT_S = 240.0
+REPORT_WAIT_S = 120.0
+CRITIQUE_WAIT_S = 300.0
+MANUSCRIPT = b"We was testing the claim. The result are clear.\n"
+RESEARCH_WORKFLOW_ID = "research.single-worker"
+RESEARCH_REQUEST = "Summarize recent literature on sleep and memory"
+
+
+def _refuse(reason: str) -> None:
+    pytest.fail(f"refusing a paid run: {reason}", pytrace=False)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def live_limits() -> dict[str, Any]:
+    """Stop before the first request unless the stack proves it is the capped live stack."""
+    for variable in ("CI", "GITHUB_ACTIONS"):
+        if variable in os.environ:
+            _refuse(f"{variable} is set")
+    if os.environ.get("LIVE_SMOKE_ACK_SPEND") != "1":
+        _refuse("LIVE_SMOKE_ACK_SPEND is not 1")
+    headers = {"X-Live-Control-Token": os.environ.get("LIVE_CONTROL_TOKEN", "")}
+    try:
+        authorized_cap = Decimal(os.environ.get("LIVE_SMOKE_MAX_USD", ""))
+        response = httpx.get(f"{BASE_URL}/__live__/limits", headers=headers, timeout=10)
+        limits = response.json() if response.status_code == 200 else {}
+        cap: Decimal | None = Decimal(str(limits.get("daily_cap_usd")))
+    except (httpx.HTTPError, ValueError, InvalidOperation):
+        limits, cap = {}, None
+    if not (
+        limits.get("live") is True
+        and limits.get("interactions_api") is False
+        and limits.get("research_provider") == "gemini"
+        and limits.get("model") == "gemini-2.5-flash"
+        and limits.get("serving_model") == "gemini-3.5-flash-lite"
+        and cap is not None
+        and cap.is_finite()
+        and authorized_cap.is_finite()
+        and cap == authorized_cap
+        and Decimal(0) <= cap <= MAX_SMOKE_USD
+    ):
+        _refuse("the stack does not report acceptable live limits")
+    if not fits_before_utc_midnight(time.time()):
+        _refuse("the run could cross UTC midnight")
+    return dict(limits)
+
+
+def _staging() -> Path:
+    return Path(os.environ["LIVE_STAGING"])
+
+
+def _write_json(path: Path, body: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(body, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _spend_entry(
+    costs: dict[str, Any], owner_kind: str, owner_id: str
+) -> dict[str, Any] | None:
+    return next(
+        (
+            run
+            for run in costs["runs"]
+            if run["owner_kind"] == owner_kind and run["owner_id"] == owner_id
+        ),
+        None,
+    )
+
+
+async def _costs(client: httpx.AsyncClient, account: Account) -> dict[str, Any]:
+    response = await client.get("/api/v1/costs", headers=account.headers)
+    assert response.status_code == 200, response.text
+    body: dict[str, Any] = response.json()
+    return body
+
+
+async def _stored_digest_matches(run_id: str) -> bool:
+    connection = await asyncpg.connect(DATABASE_DSN)
+    try:
+        row = await connection.fetchrow(
+            "SELECT content_sha256, metadata FROM agent_artifacts "
+            "WHERE run_id = $1 AND kind = 'research_report' "
+            "ORDER BY created_at DESC LIMIT 1",
+            run_id,
+        )
+    finally:
+        await connection.close()
+    assert row is not None, f"no research_report artifact for {run_id}"
+    metadata = (
+        json.loads(row["metadata"])
+        if isinstance(row["metadata"], str)
+        else row["metadata"]
+    )
+    stored = metadata["content"].encode("utf-8")
+    return hashlib.sha256(stored).hexdigest() == row["content_sha256"]
+
+
+async def _poll(
+    client: httpx.AsyncClient,
+    account: Account,
+    path: str,
+    *,
+    done: Any,
+    timeout_s: float,
+) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout_s
+    body: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        response = await client.get(path, headers=account.headers)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        if done(body):
+            return body
+        await asyncio.sleep(2.0)
+    raise TimeoutError(f"{path} did not finish within {timeout_s}s: {body}")
+
+
+async def _research(
+    client: httpx.AsyncClient, account: Account, outcome: dict[str, Any]
+) -> None:
+    run_id = await launch_run(client, account, objective=RESEARCH_REQUEST)
+    outcome["research"] = {"run_id": run_id, "run_status": "launched"}
+    run = await wait_for_run(
+        client,
+        account,
+        run_id,
+        until=frozenset({"succeeded", "failed"}),
+        timeout_s=RUN_WAIT_S,
+    )
+    outcome["research"]["run_status"] = run["status"]
+    if run["status"] == "failed":
+        params = {"limit": "100"}
+        while True:
+            events = await client.get(
+                f"/api/v1/runs/{run_id}/event-history",
+                headers=account.headers,
+                params=params,
+            )
+            events.raise_for_status()
+            page = events.json()
+            if any(
+                event["payload"].get("code") == "DAILY_SPEND_CAP_EXCEEDED"
+                for event in page["items"]
+            ):
+                _write_json(_staging() / "live/budget_refusal.json", {"run_id": run_id})
+                break
+            if not page["has_more"]:
+                break
+            params["cursor"] = page["next_cursor"]
+    assert run["status"] == "succeeded", run
+
+    evidence = await client.get(
+        f"/api/v1/runs/{run_id}/evidence", headers=account.headers
+    )
+    assert evidence.status_code == 200, evidence.text
+    availability = []
+    for item in evidence.json()["items"]:
+        excerpt = await client.get(
+            f"/api/v1/runs/{run_id}/evidence/{item['evidence_id']}/excerpt",
+            headers=account.headers,
+        )
+        assert excerpt.status_code == 200, excerpt.text
+        availability.append(excerpt.json()["availability"])
+    assert "available" in availability, availability
+
+    artifacts = await client.get(
+        f"/api/v1/runs/{run_id}/artifacts", headers=account.headers
+    )
+    assert artifacts.status_code == 200, artifacts.text
+    report = next(
+        i for i in artifacts.json()["items"] if i["type"] == "research_report"
+    )
+    assert report["content"] is not None
+    assert await _stored_digest_matches(run_id)
+    _write_json(_staging() / "live/research-output.json", report)
+
+    generated = await client.post(
+        "/api/v1/reports/generate",
+        headers=account.headers,
+        json={
+            "title": "Live smoke research brief",
+            "query": RESEARCH_REQUEST,
+            "run_id": run_id,
+            "formats": ["html", "json"],
+        },
+    )
+    assert generated.status_code == 202, generated.text
+    report_id = generated.json()["id"]
+    brief = await _poll(
+        client,
+        account,
+        f"/api/v1/reports/{report_id}",
+        done=lambda body: body["generation_status"] in {"completed", "failed"},
+        timeout_s=REPORT_WAIT_S,
+    )
+    assert brief["generation_status"] == "completed", brief
+    assert brief["citation_binding"] == "run_bound", brief
+    html = await client.get(
+        f"/api/v1/reports/{report_id}/download/html", headers=account.headers
+    )
+    assert html.status_code == 200, html.text
+    excerpts: dict[str, Any] = {}
+    for citation in brief["citations"]:
+        evidence_id = citation["evidence_id"]
+        excerpt = await client.get(
+            f"/api/v1/runs/{run_id}/evidence/{evidence_id}/excerpt",
+            headers=account.headers,
+        )
+        assert excerpt.status_code == 200, excerpt.text
+        excerpts[evidence_id] = excerpt.json()
+    if brief["citations"]:
+        receipt = proof_bundle.verify_citations(brief, excerpts, html.text)
+        assert receipt.status == "pass", receipt.detail
+    outcome["research"]["citation_verified"] = True if excerpts else "none_minted"
+
+    staging = _staging()
+    _write_json(staging / "report" / "research-brief.json", brief)
+    (staging / "report" / "research-brief.html").write_text(html.text, encoding="utf-8")
+
+
+async def _critique(
+    client: httpx.AsyncClient, account: Account, outcome: dict[str, Any]
+) -> None:
+    uploaded = await client.post(
+        "/api/v1/documents",
+        headers=account.headers,
+        files={"file": ("manuscript.txt", MANUSCRIPT, "text/plain")},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    document_id = uploaded.json()["id"]
+    config = (
+        await client.get("/api/v1/critique-config", headers=account.headers)
+    ).json()
+    started = await client.post(
+        f"/api/v1/documents/{document_id}/critiques",
+        headers=account.headers,
+        json={
+            "model_id": config["model_id"],
+            "hosts": config["hosts"],
+            "consent_text_version": config["consents"][0]["version"],
+            "acknowledged": True,
+        },
+    )
+    assert started.status_code == 202, started.text
+    critique_id = started.json()["id"]
+    outcome["critique"] = {
+        "critique_id": critique_id,
+        "status": "started",
+        "findings": 0,
+    }
+    critique = await _poll(
+        client,
+        account,
+        f"/api/v1/critiques/{critique_id}",
+        done=lambda body: body["status"] not in {"queued", "running"},
+        timeout_s=CRITIQUE_WAIT_S,
+    )
+    _write_json(_staging() / "live/critique-output.json", critique)
+    if any(
+        role.get("error_type") == "DailySpendCapExceededError"
+        for role in critique["role_outcomes"].values()
+    ):
+        _write_json(
+            _staging() / "live/budget_refusal.json", {"critique_id": critique_id}
+        )
+    outcome["critique"]["status"] = critique["status"]
+    outcome["critique"]["findings"] = len(critique["findings"])
+    assert critique["status"] == "succeeded", critique
+    assert critique["findings"], "a critique with no findings proves nothing"
+    text = MANUSCRIPT.decode()
+    for finding in critique["findings"]:
+        assert text[finding["raw_start"] : finding["raw_end"]] == finding["quote"]
+
+
+def _require_clean_accounting(entry: dict[str, Any] | None, min_calls: int) -> None:
+    assert entry is not None, "the journal has no calls for this owner"
+    assert entry["call_count"] >= min_calls, entry
+    assert entry["unknown_call_count"] == 0, entry
+    assert entry["open_call_count"] == 0, entry
+
+
+def _accounting(entry: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "provider_calls": entry["call_count"],
+        "tokens": entry["total_counted_tokens"],
+        "cost_usd": entry["total_counted_cost_usd"],
+    }
+
+
+def build_receipts(
+    costs: dict[str, Any], limits: dict[str, Any], outcome: dict[str, Any]
+) -> dict[str, dict[str, Any]]:
+    """The receipts ``proof_bundle.py finalize --tier live`` decides on, by file name.
+
+    A receipt for a path that never reached the journal is left out, so the
+    bundle records it as missing rather than as a pass.
+    """
+    receipts: dict[str, dict[str, Any]] = {
+        "live_spend": {
+            "cap_usd": limits["daily_cap_usd"],
+            "daily_budget_limit_usd": costs["daily_budget_limit_usd"],
+            "total_counted_cost_usd": costs["total_counted_cost_usd"],
+            "total_counted_tokens": costs["total_counted_tokens"],
+            "known_calls": costs["known_calls"],
+            "unknown_calls": costs["unknown_calls"],
+            "open_calls": costs["open_calls"],
+            "runs": costs["runs"],
+        }
+    }
+    served = {"model": limits["model"], "serving_model": limits["serving_model"]}
+    research = outcome.get("research") or {}
+    if entry := _spend_entry(costs, "research_run", research.get("run_id", "")):
+        receipts["live_research"] = {
+            **research,
+            **served,
+            "workflow_id": RESEARCH_WORKFLOW_ID,
+            **_accounting(entry),
+        }
+    critique = outcome.get("critique") or {}
+    # The journal names a critique's calls by their document-job owner.
+    owner_id = f"critique:{critique.get('critique_id', '')}"
+    if entry := _spend_entry(costs, "document_job", owner_id):
+        receipts["live_critique"] = {
+            **critique,
+            **served,
+            "critique_id": owner_id,
+            **_accounting(entry),
+        }
+    return receipts
+
+
+async def _record_spend(
+    client: httpx.AsyncClient,
+    account: Account,
+    limits: dict[str, Any],
+    outcome: dict[str, Any],
+) -> dict[str, Any]:
+    """Write the receipts and snapshots the live bundle needs; return the costs overview."""
+    staging = _staging()
+    costs = await _costs(client, account)
+    _write_json(staging / "snapshots" / "costs.json", costs)
+    ready = await client.get("/ready")
+    _write_json(
+        staging / "snapshots" / "ready.json",
+        {"http_status": ready.status_code, **ready.json()},
+    )
+    for name, receipt in build_receipts(costs, limits, outcome).items():
+        _write_json(staging / "live" / f"{name}.json", receipt)
+    if costs["cap_exceeded"]:
+        _write_json(staging / "live" / "budget_refusal.json", {"cap_exceeded": True})
+    if research := outcome.get("research"):
+        await proof_bundle._collect_otel_spans(
+            os.environ["LIVE_OTLP_SINK_URL"], research["run_id"], staging
+        )
+    return costs
+
+
+@pytest.mark.timeout(RUN_TIMEOUT_SECONDS)
+async def test_one_capped_paid_run_of_research_and_critique(
+    live_limits: dict[str, Any],
+) -> None:
+    outcome: dict[str, Any] = {}
+    async with httpx.AsyncClient(base_url=BASE_URL, timeout=60.0) as client:
+        account = await register(client, "live")
+        try:
+            await _research(client, account, outcome)
+            await _critique(client, account, outcome)
+        finally:
+            costs = await _record_spend(client, account, live_limits, outcome)
+
+    cap = Decimal(live_limits["daily_cap_usd"])
+    assert Decimal(costs["daily_budget_limit_usd"]) == cap
+    assert Decimal(costs["total_counted_cost_usd"]) <= cap
+    assert costs["unknown_calls"] == 0
+    assert costs["open_calls"] == 0
+    research_id = outcome["research"]["run_id"]
+    critique_owner = f"critique:{outcome['critique']['critique_id']}"
+    _require_clean_accounting(_spend_entry(costs, "research_run", research_id), 1)
+    _require_clean_accounting(
+        _spend_entry(costs, "document_job", critique_owner), len(ROLES)
+    )
