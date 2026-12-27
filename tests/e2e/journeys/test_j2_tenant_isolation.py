@@ -171,25 +171,27 @@ async def test_the_api_runtime_pool_connects_as_the_restricted_role(client, db):
     assert response.status_code == 200, response.text
     runtime = response.json()["runtime"]
     assert runtime["current_user"] == "cerebro_app", runtime
-    assert not (runtime["rolsuper"] or runtime["rolbypassrls"]), runtime
 
     backend = await db.fetchrow(
-        "SELECT pid, usename FROM pg_stat_activity WHERE pid = $1",
+        "SELECT pid, usename, client_addr::text AS client_addr "
+        "FROM pg_stat_activity WHERE pid = $1",
         runtime["backend_pid"],
     )
     assert backend is not None, runtime
     assert backend["usename"] == "cerebro_app", dict(backend)
+    assert not (runtime["rolsuper"] or runtime["rolbypassrls"]), runtime
 
-    client_addr = runtime["client_addr"]
-    assert client_addr, runtime
+    observed_addr = backend["client_addr"]
+    assert observed_addr, dict(backend)
+    assert runtime["client_addr"] == observed_addr, (runtime, dict(backend))
     sessions = await db.fetch(
         """SELECT a.pid, a.usename, r.rolsuper, r.rolbypassrls
            FROM pg_stat_activity a
            JOIN pg_roles r ON r.rolname = a.usename
            WHERE a.client_addr = $1::inet""",
-        client_addr,
+        observed_addr,
     )
-    assert sessions, client_addr
+    assert sessions, observed_addr
     for row in sessions:
         assert row["usename"] in {"cerebro_app", "cerebro_maint"}, dict(row)
         assert not (row["rolsuper"] or row["rolbypassrls"]), dict(row)
