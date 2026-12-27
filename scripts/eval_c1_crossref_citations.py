@@ -28,6 +28,7 @@ import os
 import sys
 import tempfile
 from collections import Counter
+from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -73,6 +74,7 @@ from src.agents.integrations.mcp_tool_specs import (  # noqa: E402
 )
 from src.api.routes import reports as report_routes  # noqa: E402
 from src.api.routes.reports import CreateReportRequest, ReportResponse  # noqa: E402
+from src.core.acquisition.doi import normalize_doi  # noqa: E402
 from src.core.acquisition.snapshots import FilesystemSnapshotStore  # noqa: E402
 from src.core.acquisition.sources import SourceType  # noqa: E402
 from src.core.budget import TOOL_BUDGET_CLASSES  # noqa: E402
@@ -153,10 +155,62 @@ def _status_counts_from_response(response: ReportResponse) -> dict[str, int]:
     }
 
 
+async def _load_evidence_titles(
+    session: AsyncSession, *, run_id: str, organization_id: UUID
+) -> dict[str, str]:
+    evidence_rows = await EvidenceRepository(session).list_evidence_for_run(
+        run_id, organization_id=organization_id
+    )
+    if not evidence_rows:
+        return {}
+    artifacts = await ArtifactRepository(session).list_artifacts_for_run(
+        run_id, organization_id=organization_id
+    )
+    artifacts_by_id = {artifact.artifact_id: artifact for artifact in artifacts}
+    titles: dict[str, str] = {}
+    for row in evidence_rows:
+        artifact = artifacts_by_id.get(row.snapshot_artifact_id)
+        if (
+            artifact is None
+            or artifact.content_sha256 != row.content_sha256
+            or artifact.status == ArtifactStatus.INVALIDATED.value
+            or artifact.producer == TOOL_RESOLVE_DOI
+        ):
+            continue
+        bib = (artifact.metadata_ or {}).get("bibliography")
+        if not isinstance(bib, Mapping):
+            continue
+        raw_title = bib.get("title")
+        if isinstance(raw_title, str) and (cleaned := raw_title.strip()):
+            titles[row.evidence_id] = cleaned
+    return titles
+
+
+def _dedupe_rows_by_doi(
+    rows: Sequence[dict[str, Any]], *, seen_dois: set[str] | None = None
+) -> list[dict[str, Any]]:
+    seen = seen_dois if seen_dois is not None else set()
+    deduped: list[dict[str, Any]] = []
+    for row in rows:
+        raw_doi = row.get("doi")
+        key = normalize_doi(raw_doi) or (
+            raw_doi.strip().lower() if isinstance(raw_doi, str) else ""
+        )
+        if key:
+            if key in seen:
+                continue
+            seen.add(key)
+        deduped.append(row)
+    return deduped
+
+
 def _minted_rows_from_response(
-    run_id: str, response: ReportResponse
+    run_id: str,
+    response: ReportResponse,
+    evidence_titles: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
+    titles = evidence_titles or {}
     for rec in response.citations:
         if rec.get("status") != CitationStatus.MINTED.value:
             continue
@@ -164,12 +218,15 @@ def _minted_rows_from_response(
         first_author = authors[0] if authors else ""
         year = rec.get("year") or ""
         doi = rec.get("doi") or ""
+        evidence_id = rec.get("evidence_id")
+        title = titles.get(evidence_id, "") if isinstance(evidence_id, str) else ""
         rows.append(
             {
                 "run_id": run_id,
                 "citation_id": rec.get("citation_id"),
-                "evidence_id": rec.get("evidence_id"),
+                "evidence_id": evidence_id,
                 "doi": doi,
+                "title": title,
                 "year": year,
                 "first_author": first_author,
                 "publisher_url": f"https://doi.org/{doi}" if doi else "",
@@ -253,15 +310,23 @@ async def _post_offline_run_report(
         return ReportResponse.from_db_report(stored)
 
 
-def _minted_rows_from_bound(run_id: str, bound: Any) -> list[dict[str, Any]]:
+def _minted_rows_from_bound(
+    run_id: str,
+    bound: Any,
+    evidence_titles: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     if bound is None:
         return rows
+    titles = evidence_titles or {}
     for rec in bound.minted:
         first_author = rec.metadata.authors[0].value if rec.metadata.authors else ""
         year = rec.metadata.year.value if rec.metadata.year else ""
         doi = rec.metadata.doi.value if rec.metadata.doi else ""
         crossref_eid = rec.metadata.doi.evidence_id if rec.metadata.doi else None
+        title = (
+            titles.get(rec.evidence_id, "") if isinstance(rec.evidence_id, str) else ""
+        )
         rows.append(
             {
                 "run_id": run_id,
@@ -269,6 +334,7 @@ def _minted_rows_from_bound(run_id: str, bound: Any) -> list[dict[str, Any]]:
                 "evidence_id": rec.evidence_id,
                 "crossref_evidence_id": crossref_eid,
                 "doi": doi,
+                "title": title,
                 "year": year,
                 "first_author": first_author,
                 "publisher_url": f"https://doi.org/{doi}" if doi else "",
@@ -431,7 +497,7 @@ async def _run_offline_dry_check(max_citations: int) -> dict[str, Any]:
             cr_record = {
                 "crossref_doi": "10.1000/surface.2024",
                 "requested_doi": "10.1000/surface.2024",
-                "title": "Surface Codes for Fault-Tolerant Quantum Computation",
+                "title": "Surface Codes for Fault-Tolerant Quantum Computation (Crossref)",
                 "author_families": ["Fowler", "Kitaev"],
                 "authors": ["Fowler, Austin", "Kitaev, Alexei"],
                 "year": 2024,
@@ -542,11 +608,17 @@ async def _run_offline_dry_check(max_citations: int) -> dict[str, Any]:
             report_dir=Path(tmp) / "reports_after",
             disable_crossref_source=False,
         )
+        async with factory() as session:
+            evidence_titles = await _load_evidence_titles(
+                session, run_id=run_id, organization_id=org_id
+            )
 
     await engine.dispose()
 
-    all_minted_rows = _minted_rows_from_response(run_id, after_response)
-    minted_rows = all_minted_rows[:max_citations]
+    all_minted_rows = _minted_rows_from_response(
+        run_id, after_response, evidence_titles=evidence_titles
+    )
+    minted_rows = _dedupe_rows_by_doi(all_minted_rows)[:max_citations]
 
     citation_tool = CitationTool()
     citation_tool.client = httpx.AsyncClient(
@@ -616,6 +688,7 @@ async def _screen_live_runs(
     session: AsyncSession, cfg: _LiveCheckConfig
 ) -> tuple[list[dict[str, Any]], int, list[dict[str, Any]], Counter[str]]:
     minted_rows: list[dict[str, Any]] = []
+    seen_dois: set[str] = set()
     total_minted = 0
     run_stats: list[dict[str, Any]] = []
     coverage_gaps: Counter[str] = Counter()
@@ -647,11 +720,17 @@ async def _screen_live_runs(
             metadata_source=preloaded,
         )
         if bound is not None:
-            run_minted = _minted_rows_from_bound(run.run_id, bound)
-            total_minted += len(run_minted)
+            total_minted += len(bound.minted)
             remaining = cfg.max_citations - len(minted_rows)
             if remaining > 0:
-                minted_rows.extend(run_minted[:remaining])
+                evidence_titles = await _load_evidence_titles(
+                    session, run_id=run.run_id, organization_id=run.organization_id
+                )
+                run_minted = _minted_rows_from_bound(
+                    run.run_id, bound, evidence_titles=evidence_titles
+                )
+                deduped = _dedupe_rows_by_doi(run_minted, seen_dois=seen_dois)
+                minted_rows.extend(deduped[:remaining])
             coverage_gaps.update(gap.reason.value for gap in bound.result.gaps)
 
         inv_rows = list(

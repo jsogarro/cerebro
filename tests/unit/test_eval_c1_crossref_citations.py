@@ -7,7 +7,7 @@ import importlib.util
 import json
 import subprocess
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -89,6 +89,10 @@ def test_offline_dry_check_prints_before_after_tables_and_json(tmp_path: Path) -
     assert payload["deterministic_route_check"]["after"]["minted"] == 1
     assert payload["deterministic_route_check"]["after"]["metadata_missing"] == 0
     assert len(payload["minted_citations"]) >= 1
+    assert (
+        payload["minted_citations"][0]["title"]
+        == "Surface Codes for Fault-Tolerant Quantum Computation"
+    )
     assert payload["minted_citations"][0]["publisher_url"].startswith(
         "https://doi.org/"
     )
@@ -238,14 +242,17 @@ async def _seed_minted_source(
     title: str,
     author_family: str,
     now: datetime,
+    crossref_title: str | None = None,
+    crossref_snapshot_metadata: dict[str, Any] | None = None,
 ) -> str:
     search_body = f"Evidence body for {title} ({idx}).".encode()
     search_uri = store.put(search_body)
     search_sha = hashlib.sha256(search_body).hexdigest()
-    search_ev_id = f"ev-search-{idx}"
+    search_ev_id = f"ev-search-{run_id}-{idx}"
+    snap_search_id = f"snap-search-{run_id}-{idx}"
     await ArtifactRepository(session).create_artifact(
         Artifact(
-            artifact_id=f"snap-search-{idx}",
+            artifact_id=snap_search_id,
             run_id=run_id,
             task_id="task-1",
             attempt_id="attempt-1",
@@ -269,7 +276,7 @@ async def _seed_minted_source(
             task_id="task-1",
             source_type=SourceType.SEARCH_RESULT.value,
             source_uri=f"https://example.org/paper-{idx}",
-            snapshot_artifact_id=f"snap-search-{idx}",
+            snapshot_artifact_id=snap_search_id,
             content_sha256=search_sha,
             locator=f"bytes:0-{len(search_body)}",
             trust=TrustClassification.EXTERNAL_UNTRUSTED,
@@ -281,7 +288,7 @@ async def _seed_minted_source(
     cr_record = {
         "crossref_doi": doi,
         "requested_doi": doi,
-        "title": title,
+        "title": crossref_title if crossref_title is not None else title,
         "author_families": [author_family],
         "authors": [f"{author_family}, A."],
         "year": 2024,
@@ -292,7 +299,8 @@ async def _seed_minted_source(
     ).encode("utf-8")
     cr_uri = store.put(cr_bytes)
     cr_sha = hashlib.sha256(cr_bytes).hexdigest()
-    inv_id = f"inv-cr-{idx}"
+    inv_id = f"inv-cr-{run_id}-{idx}"
+    snap_cr_id = f"snap-cr-{run_id}-{idx}"
     await ToolInvocationRepository(session).create_tool_invocation(
         ToolInvocation(
             tool_invocation_id=inv_id,
@@ -322,7 +330,7 @@ async def _seed_minted_source(
     )
     await ArtifactRepository(session).create_artifact(
         Artifact(
-            artifact_id=f"snap-cr-{idx}",
+            artifact_id=snap_cr_id,
             run_id=run_id,
             task_id="task-1",
             attempt_id="attempt-1",
@@ -335,18 +343,19 @@ async def _seed_minted_source(
             producer=TOOL_RESOLVE_DOI,
             producer_kind=ProducerKind.SYSTEM,
             created_at=now,
-            metadata={"source_type": SourceType.API_RESPONSE.value},
+            metadata=crossref_snapshot_metadata
+            or {"source_type": SourceType.API_RESPONSE.value},
         ),
         organization_id=org_id,
     )
     await EvidenceRepository(session).record_evidence(
         Evidence(
-            evidence_id=f"ev-cr-{idx}",
+            evidence_id=f"ev-cr-{run_id}-{idx}",
             run_id=run_id,
             task_id="task-1",
             source_type=SourceType.API_RESPONSE.value,
             source_uri=f"https://doi.org/{doi}",
-            snapshot_artifact_id=f"snap-cr-{idx}",
+            snapshot_artifact_id=snap_cr_id,
             content_sha256=cr_sha,
             locator=f"bytes:0-{len(cr_bytes)}",
             trust=TrustClassification.EXTERNAL_UNTRUSTED,
@@ -619,3 +628,491 @@ async def test_offline_deterministic_route_check_exercises_report_route(
         == payload["deterministic_route_check"]["before"]["metadata_missing"]
         >= 1
     )
+
+
+@pytest.mark.asyncio
+async def test_minted_title_comes_from_cited_evidence_not_crossref(
+    tmp_path: Path,
+) -> None:
+    """Minted rows must emit title from evidence_id's bibliography, never Crossref, and '' when absent."""
+    mod = _load_script_module()
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    db_file = tmp_path / "live_title_source.db"
+    db_url = f"sqlite+aiosqlite:///{db_file}"
+    snapshot_dir = tmp_path / "snapshots"
+    store = FilesystemSnapshotStore(root=snapshot_dir)
+    org_id = uuid4()
+    run_id = "run-title-source"
+    report_text = "Surface codes reduce logical error rates exponentially."
+    cited_title = "Surface Codes for Fault-Tolerant Quantum Computation"
+    crossref_title = "Surface Codes for Fault-Tolerant Quantum Computation (Crossref)"
+
+    engine = create_async_engine(db_url)
+    factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    async with engine.begin() as conn:
+        await conn.run_sync(
+            Base.metadata.create_all,
+            tables=[
+                AgentRun.__table__,
+                AgentArtifact.__table__,
+                AgentToolInvocation.__table__,
+                AgentEvidence.__table__,
+                AgentClaimSupport.__table__,
+                ResearchProject.__table__,
+                ResearchResult.__table__,
+                WorkflowCheckpoint.__table__,
+            ],
+        )
+    async with factory() as session:
+        session.add(
+            AgentRun(
+                run_id=run_id,
+                tenant_id=str(org_id),
+                organization_id=org_id,
+                workflow_definition_id="research.single-worker",
+                workflow_definition_version="1.0.0",
+                routing_policy_id="default",
+                routing_policy_version="1.0.0",
+                idempotency_key="idem-title-source",
+                requested_by="eval-c1-test",
+                status="succeeded",
+            )
+        )
+        await session.flush()
+        report_id = "report-title-source"
+        await ArtifactRepository(session).create_artifact(
+            Artifact(
+                artifact_id=report_id,
+                run_id=run_id,
+                task_id="task-1",
+                attempt_id="attempt-1",
+                kind=REPORT_KIND,
+                media_type="text/plain",
+                storage_uri=f"memory://artifacts/{report_id}",
+                content_sha256=hashlib.sha256(report_text.encode()).hexdigest(),
+                status=ArtifactStatus.FINAL,
+                trust=TrustClassification.DERIVED_UNTRUSTED,
+                producer="report-builder",
+                producer_kind=ProducerKind.SYSTEM,
+                created_at=now,
+                metadata={"content": report_text},
+            ),
+            organization_id=org_id,
+        )
+        claims = build_inventory(
+            artifact_id=report_id, artifact_kind=REPORT_KIND, source=report_text
+        ).claims
+        ev1 = await _seed_minted_source(
+            session,
+            store,
+            run_id=run_id,
+            org_id=org_id,
+            idx=1,
+            doi="10.1000/surface.title",
+            title=cited_title,
+            author_family="Fowler",
+            now=now,
+            crossref_title=crossref_title,
+            crossref_snapshot_metadata={
+                "source_type": SourceType.API_RESPONSE.value,
+                "bibliography": {"title": "Decoy Crossref Snapshot Title"},
+            },
+        )
+        await ClaimSupportRepository(session).record_claim_support(
+            ClaimSupport(
+                claim_support_id="cs-title-1",
+                run_id=run_id,
+                artifact_id=report_id,
+                claim_id=claims[0].claim_id,
+                claim_text=claims[0].text,
+                status=ClaimSupportStatus.SUPPORTED,
+                evidence_ids=(ev1,),
+                evaluator_id="test.eval",
+                evaluator_version="1",
+                producer_kind=ProducerKind.SYSTEM,
+                explanation="seeded",
+                evaluated_at=now,
+            ),
+            organization_id=org_id,
+        )
+        # Also seed a snapshot artifact with no bibliography title and an invalidated one.
+        no_title_body = b"No title evidence."
+        no_title_sha = hashlib.sha256(no_title_body).hexdigest()
+        await ArtifactRepository(session).create_artifact(
+            Artifact(
+                artifact_id="snap-no-title",
+                run_id=run_id,
+                task_id="task-1",
+                attempt_id="attempt-1",
+                kind="source_snapshot",
+                media_type="text/plain",
+                storage_uri=store.put(no_title_body),
+                content_sha256=no_title_sha,
+                status=ArtifactStatus.FINAL,
+                trust=TrustClassification.EXTERNAL_UNTRUSTED,
+                producer="mcp.academic_search",
+                producer_kind=ProducerKind.SYSTEM,
+                created_at=now,
+                metadata={"bibliography": {"doi": "10.1000/no.title"}},
+            ),
+            organization_id=org_id,
+        )
+        await EvidenceRepository(session).record_evidence(
+            Evidence(
+                evidence_id="ev-no-title",
+                run_id=run_id,
+                task_id="task-1",
+                source_type=SourceType.SEARCH_RESULT.value,
+                source_uri="https://example.org/no-title",
+                snapshot_artifact_id="snap-no-title",
+                content_sha256=no_title_sha,
+                locator=f"bytes:0-{len(no_title_body)}",
+                trust=TrustClassification.EXTERNAL_UNTRUSTED,
+                producer_kind=ProducerKind.SYSTEM,
+                acquired_at=now,
+            ),
+            organization_id=org_id,
+        )
+        inv_body = b"Invalidated snapshot evidence."
+        inv_sha = hashlib.sha256(inv_body).hexdigest()
+        await ArtifactRepository(session).create_artifact(
+            Artifact(
+                artifact_id="snap-invalidated",
+                run_id=run_id,
+                task_id="task-1",
+                attempt_id="attempt-1",
+                kind="source_snapshot",
+                media_type="text/plain",
+                storage_uri=store.put(inv_body),
+                content_sha256=inv_sha,
+                status=ArtifactStatus.INVALIDATED,
+                trust=TrustClassification.EXTERNAL_UNTRUSTED,
+                producer="mcp.academic_search",
+                producer_kind=ProducerKind.SYSTEM,
+                created_at=now,
+                metadata={"bibliography": {"title": "Invalidated Title"}},
+            ),
+            organization_id=org_id,
+        )
+        await EvidenceRepository(session).record_evidence(
+            Evidence(
+                evidence_id="ev-invalidated",
+                run_id=run_id,
+                task_id="task-1",
+                source_type=SourceType.SEARCH_RESULT.value,
+                source_uri="https://example.org/invalidated",
+                snapshot_artifact_id="snap-invalidated",
+                content_sha256=inv_sha,
+                locator=f"bytes:0-{len(inv_body)}",
+                trust=TrustClassification.EXTERNAL_UNTRUSTED,
+                producer_kind=ProducerKind.SYSTEM,
+                acquired_at=now,
+            ),
+            organization_id=org_id,
+        )
+        await session.commit()
+
+        loaded_titles = await mod._load_evidence_titles(
+            session, run_id=run_id, organization_id=org_id
+        )
+        assert loaded_titles[ev1] == cited_title
+        assert "ev-no-title" not in loaded_titles
+        assert "ev-invalidated" not in loaded_titles
+        assert f"ev-cr-{run_id}-1" not in loaded_titles
+    await engine.dispose()
+
+    cfg = mod._LiveCheckConfig(
+        database_url=db_url,
+        snapshot_dir=snapshot_dir,
+        organization_id=org_id,
+        max_citations=30,
+        max_runs=10,
+        max_projects=20,
+    )
+    payload = await mod._run_live_owner_check(cfg)
+
+    assert len(payload["minted_citations"]) == 1
+    row = payload["minted_citations"][0]
+    assert row["title"] == cited_title
+    assert row["title"] != crossref_title
+    assert row["title"] != "Decoy Crossref Snapshot Title"
+
+    # Missing title in evidence_titles map emits "" rather than omitting the key.
+    from types import SimpleNamespace
+
+    fake_response = SimpleNamespace(
+        citations=[
+            {
+                "status": "minted",
+                "citation_id": "c-1",
+                "evidence_id": "ev-missing",
+                "doi": "10.1000/missing.title",
+                "year": "2024",
+                "authors": ["Fowler"],
+            }
+        ]
+    )
+    response_rows = mod._minted_rows_from_response(
+        run_id, fake_response, evidence_titles={}
+    )
+    assert response_rows == [
+        {
+            "run_id": run_id,
+            "citation_id": "c-1",
+            "evidence_id": "ev-missing",
+            "doi": "10.1000/missing.title",
+            "title": "",
+            "year": "2024",
+            "first_author": "Fowler",
+            "publisher_url": "https://doi.org/10.1000/missing.title",
+        }
+    ]
+
+    fake_bound = SimpleNamespace(
+        minted=[
+            SimpleNamespace(
+                citation_id="c-2",
+                evidence_id="ev-missing",
+                metadata=SimpleNamespace(
+                    authors=[SimpleNamespace(value="Fowler")],
+                    year=SimpleNamespace(value="2024"),
+                    doi=SimpleNamespace(
+                        value="10.1000/missing.title", evidence_id="ev-cr-2"
+                    ),
+                ),
+            )
+        ]
+    )
+    bound_rows = mod._minted_rows_from_bound(run_id, fake_bound, evidence_titles={})
+    assert bound_rows[0]["title"] == ""
+
+
+@pytest.mark.asyncio
+async def test_minted_rows_deduped_by_doi_before_max_citations_cut(
+    tmp_path: Path,
+) -> None:
+    """Duplicate DOIs (within and across runs, case-insensitive) dedupe before --max-citations."""
+    mod = _load_script_module()
+    now = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+    db_file = tmp_path / "live_dedupe.db"
+    db_url = f"sqlite+aiosqlite:///{db_file}"
+    snapshot_dir = tmp_path / "snapshots"
+    store = FilesystemSnapshotStore(root=snapshot_dir)
+    org_id = uuid4()
+
+    engine = create_async_engine(db_url)
+    factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    async with engine.begin() as conn:
+        await conn.run_sync(
+            Base.metadata.create_all,
+            tables=[
+                AgentRun.__table__,
+                AgentArtifact.__table__,
+                AgentToolInvocation.__table__,
+                AgentEvidence.__table__,
+                AgentClaimSupport.__table__,
+                ResearchProject.__table__,
+                ResearchResult.__table__,
+                WorkflowCheckpoint.__table__,
+            ],
+        )
+
+    async with factory() as session:
+        # Run 1 (newer, screened first): two claims citing the same DOI (mixed case) -> 2 minted rows, 1 distinct DOI.
+        run1 = "run-dedupe-1"
+        session.add(
+            AgentRun(
+                run_id=run1,
+                tenant_id=str(org_id),
+                organization_id=org_id,
+                workflow_definition_id="research.single-worker",
+                workflow_definition_version="1.0.0",
+                routing_policy_id="default",
+                routing_policy_version="1.0.0",
+                idempotency_key="idem-dedupe-1",
+                requested_by="eval-c1-test",
+                status="succeeded",
+                created_at=now + timedelta(minutes=5),
+            )
+        )
+        # Run 2 (older, screened second): same DOI (uppercase) + a second distinct DOI.
+        run2 = "run-dedupe-2"
+        session.add(
+            AgentRun(
+                run_id=run2,
+                tenant_id=str(org_id),
+                organization_id=org_id,
+                workflow_definition_id="research.single-worker",
+                workflow_definition_version="1.0.0",
+                routing_policy_id="default",
+                routing_policy_version="1.0.0",
+                idempotency_key="idem-dedupe-2",
+                requested_by="eval-c1-test",
+                status="succeeded",
+                created_at=now,
+            )
+        )
+        await session.flush()
+
+        for run_id, report_text, sources in (
+            (
+                run1,
+                (
+                    "Surface codes suppress logical errors exponentially.\n\n"
+                    "Higher code distance lowers logical error rates further."
+                ),
+                [
+                    ("10.1000/paper.one", "Surface Codes for Quantum Memory", "Fowler"),
+                    ("10.1000/paper.one", "Surface Codes for Quantum Memory", "Fowler"),
+                ],
+            ),
+            (
+                run2,
+                (
+                    "Surface codes require planar nearest-neighbor connectivity.\n\n"
+                    "Color codes enable transversal Clifford gates directly."
+                ),
+                [
+                    ("10.1000/PAPER.ONE", "Surface Codes for Quantum Memory", "Fowler"),
+                    (
+                        "10.1000/paper.two",
+                        "Color Codes for Transversal Gates",
+                        "Bombin",
+                    ),
+                ],
+            ),
+        ):
+            report_id = f"report-{run_id}"
+            await ArtifactRepository(session).create_artifact(
+                Artifact(
+                    artifact_id=report_id,
+                    run_id=run_id,
+                    task_id="task-1",
+                    attempt_id="attempt-1",
+                    kind=REPORT_KIND,
+                    media_type="text/plain",
+                    storage_uri=f"memory://artifacts/{report_id}",
+                    content_sha256=hashlib.sha256(report_text.encode()).hexdigest(),
+                    status=ArtifactStatus.FINAL,
+                    trust=TrustClassification.DERIVED_UNTRUSTED,
+                    producer="report-builder",
+                    producer_kind=ProducerKind.SYSTEM,
+                    created_at=now,
+                    metadata={"content": report_text},
+                ),
+                organization_id=org_id,
+            )
+            claims = build_inventory(
+                artifact_id=report_id, artifact_kind=REPORT_KIND, source=report_text
+            ).claims
+            assert len(claims) == 2
+            for idx, (claim, (doi, title, author)) in enumerate(
+                zip(claims, sources, strict=True), 1
+            ):
+                ev_id = await _seed_minted_source(
+                    session,
+                    store,
+                    run_id=run_id,
+                    org_id=org_id,
+                    idx=idx,
+                    doi=doi,
+                    title=title,
+                    author_family=author,
+                    now=now,
+                )
+                await ClaimSupportRepository(session).record_claim_support(
+                    ClaimSupport(
+                        claim_support_id=f"cs-{run_id}-{idx}",
+                        run_id=run_id,
+                        artifact_id=report_id,
+                        claim_id=claim.claim_id,
+                        claim_text=claim.text,
+                        status=ClaimSupportStatus.SUPPORTED,
+                        evidence_ids=(ev_id,),
+                        evaluator_id="test.eval",
+                        evaluator_version="1",
+                        producer_kind=ProducerKind.SYSTEM,
+                        explanation="seeded",
+                        evaluated_at=now,
+                    ),
+                    organization_id=org_id,
+                )
+        await session.commit()
+    await engine.dispose()
+
+    cfg = mod._LiveCheckConfig(
+        database_url=db_url,
+        snapshot_dir=snapshot_dir,
+        organization_id=org_id,
+        max_citations=2,
+        max_runs=10,
+        max_projects=20,
+    )
+    payload = await mod._run_live_owner_check(cfg)
+
+    minted = payload["minted_citations"]
+    assert len(minted) == 2
+    assert {row["doi"].lower() for row in minted} == {
+        "10.1000/paper.one",
+        "10.1000/paper.two",
+    }
+    assert {row["title"] for row in minted} == {
+        "Surface Codes for Quantum Memory",
+        "Color Codes for Transversal Gates",
+    }
+    assert payload["coverage"]["minted"] == 4
+
+    # Direct helper check: URL-prefixed & mixed-case DOIs dedupe; empty DOIs stay distinct.
+    deduped = mod._dedupe_rows_by_doi(
+        [
+            {"doi": "https://doi.org/10.1000/Dup.One", "citation_id": "1"},
+            {"doi": "10.1000/dup.one", "citation_id": "2"},
+            {"doi": "", "citation_id": "3"},
+            {"doi": "", "citation_id": "4"},
+            {"doi": "10.1000/unique.two", "citation_id": "5"},
+        ]
+    )
+    assert [row["citation_id"] for row in deduped] == ["1", "3", "4", "5"]
+
+
+@pytest.mark.asyncio
+async def test_offline_dry_check_dedupes_by_doi_before_max_citations_cut(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Offline dry-run must dedupe minted rows by DOI before applying max_citations."""
+    from types import SimpleNamespace
+
+    mod = _load_script_module()
+    real_post = mod._post_offline_run_report
+
+    async def dup_post(
+        ctx: Any, *, report_dir: Path, disable_crossref_source: bool = False
+    ) -> Any:
+        resp = await real_post(
+            ctx,
+            report_dir=report_dir,
+            disable_crossref_source=disable_crossref_source,
+        )
+        if disable_crossref_source:
+            return resp
+        base = dict(resp.citations[0])
+        dup = {**base, "citation_id": "dup-cit", "doi": base["doi"].upper()}
+        other = {
+            **base,
+            "citation_id": "other-cit",
+            "doi": "10.1000/other.2024",
+        }
+        return SimpleNamespace(
+            citations=[base, dup, other],
+            citation_gaps=resp.citation_gaps,
+        )
+
+    monkeypatch.setattr(mod, "_post_offline_run_report", dup_post)
+    payload = await mod._run_offline_dry_check(max_citations=2)
+
+    assert len(payload["minted_citations"]) == 2
+    assert [row["doi"].lower() for row in payload["minted_citations"]] == [
+        "10.1000/surface.2024",
+        "10.1000/other.2024",
+    ]
+    assert payload["coverage"]["minted"] == 3
