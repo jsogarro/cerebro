@@ -228,8 +228,14 @@ if args and args[0].endswith("proof_bundle.py"):
                     zf.writestr("trace.network", '{{"type":"resource-snapshot"}}\\n')
             shots = staging / "playwright" / "screenshots"
             shots.mkdir(parents=True, exist_ok=True)
+            valid_png = (
+                b"\\x89PNG\\r\\n\\x1a\\n\\x00\\x00\\x00\\rIHDR\\x00\\x00\\x00\\x01"
+                b"\\x00\\x00\\x00\\x01\\x08\\x02\\x00\\x00\\x00\\x90wS\\xde\\x00"
+                b"\\x00\\x00\\x0cIDATx\\x9cc``\\x00\\x00\\x00\\x04\\x00\\x01\\xf6"
+                b"\\x178U\\x00\\x00\\x00\\x00IEND\\xaeB`\\x82"
+            )
             for name in {list(pb.EXPECTED_SCREENSHOTS)!r}:
-                (shots / name).write_bytes(b"\\x89PNG\\r\\n\\x1a\\n")
+                (shots / name).write_bytes(valid_png)
         sys.exit(0)
     proc = subprocess.run([{real_py!r}, *args], check=False)
     sys.exit(proc.returncode)
@@ -392,3 +398,149 @@ def test_down_runs_exactly_once_after_a_successful_up(tmp_path: Path) -> None:
         if c["tool"] == "e2e_stack" and c["args"] and c["args"][0] == "down"
     ]
     assert len(down_calls) == 1
+
+
+def test_prepare_failure_prevents_stack_up(tmp_path: Path) -> None:
+    stub_dir, log_file, _, env = _setup_stubs(tmp_path)
+    real_py = sys.executable
+    _make_executable(
+        stub_dir / "python",
+        f"""#!/usr/bin/env python3
+import json, subprocess, sys
+from pathlib import Path
+
+log_path = Path({str(log_file)!r})
+args = sys.argv[1:]
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "python", "args": args}}) + "\\n")
+
+if len(args) >= 2 and args[0].endswith("proof_bundle.py") and args[1] == "prepare":
+    sys.exit(17)
+
+proc = subprocess.run([{real_py!r}, *args], check=False)
+sys.exit(proc.returncode)
+""",
+    )
+
+    proc = subprocess.run(
+        ["bash", str(RUNNER_SCRIPT), "--skip-restore-drill"],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 17
+    calls = _read_calls(log_file)
+    assert not any(c["tool"] == "e2e_stack" for c in calls)
+
+
+def test_termination_between_up_and_token_registration_still_calls_down(
+    tmp_path: Path,
+) -> None:
+    stub_dir, log_file, _, env = _setup_stubs(tmp_path)
+    _make_executable(
+        stub_dir / "e2e_stack.sh",
+        f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+log_path = Path({str(log_file)!r})
+args = sys.argv[1:]
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "e2e_stack", "args": args}}) + "\\n")
+
+if args and args[0] == "up":
+    owner_file = Path(args[args.index("--owner-file") + 1])
+    owner_file.parent.mkdir(parents=True, exist_ok=True)
+    # Trigger termination during the interval while sourcing OWNER_FILE
+    owner_file.write_text("exit 99\\n", encoding="utf-8")
+    sys.exit(0)
+sys.exit(0)
+""",
+    )
+
+    subprocess.run(
+        ["bash", str(RUNNER_SCRIPT), "--skip-restore-drill"],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    calls = _read_calls(log_file)
+    stack_calls = [c["args"] for c in calls if c["tool"] == "e2e_stack"]
+    assert any(a and a[0] == "up" for a in stack_calls)
+    assert any(a and a[0] == "down" for a in stack_calls)
+
+
+def test_trace_opens_stops_child_when_context_page_or_close_throws(
+    tmp_path: Path,
+) -> None:
+    dummy_trace = tmp_path / "dummy.zip"
+    dummy_trace.write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+    opener_path = REPO_ROOT / "cerebro" / "web" / "scripts" / "trace_opens.mjs"
+
+    node_script = f"""
+import {{ spawn }} from 'node:child_process';
+import {{ pathToFileURL }} from 'node:url';
+
+const mod = await import(pathToFileURL({str(opener_path)!r}).href);
+if (typeof mod.verifyTrace !== 'function') {{
+  console.error('verifyTrace is not exported');
+  process.exit(2);
+}}
+
+const cases = ['newContext', 'newPage', 'close'];
+for (const mode of cases) {{
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {{}}, 30000)'], {{
+    stdio: 'ignore',
+  }});
+  const fakeStart = async () => ({{ child, url: 'http://127.0.0.1:1/' }});
+  const fakeBrowser = {{
+    async newContext() {{
+      if (mode === 'newContext') throw new Error('newContext boom');
+      return {{
+        async newPage() {{
+          if (mode === 'newPage') throw new Error('newPage boom');
+          return {{
+            on() {{}},
+            async goto() {{ throw new Error('goto boom'); }},
+          }};
+        }},
+        async close() {{
+          if (mode === 'close') throw new Error('close boom');
+        }},
+      }};
+    }},
+  }};
+
+  let threw = false;
+  try {{
+    await mod.verifyTrace(fakeBrowser, {str(dummy_trace)!r}, fakeStart);
+  }} catch {{
+    threw = true;
+  }}
+  if (!threw) {{
+    console.error(`case ${{mode}} did not throw`);
+    child.kill('SIGKILL');
+    process.exit(3);
+  }}
+  if (child.exitCode === null && child.signalCode === null) {{
+    console.error(`case ${{mode}} leaked trace server child pid=${{child.pid}}`);
+    child.kill('SIGKILL');
+    process.exit(4);
+  }}
+}}
+console.log('ALL_CLEANUP_CASES_PASSED');
+"""
+    proc = subprocess.run(
+        ["node", "--input-type=module", "-e", node_script],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "ALL_CLEANUP_CASES_PASSED" in proc.stdout

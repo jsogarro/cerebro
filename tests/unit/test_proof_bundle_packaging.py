@@ -174,8 +174,9 @@ def _build_green_staging(
     # Screenshots
     shots_dir = staging / "playwright" / "screenshots"
     shots_dir.mkdir(parents=True, exist_ok=True)
+    clean_png = _png_bytes_with_optional_metadata()
     for shot in pb.EXPECTED_SCREENSHOTS:
-        (shots_dir / shot).write_bytes(b"\x89PNG\r\n\x1a\n")
+        (shots_dir / shot).write_bytes(clean_png)
 
     # Traces (5 clean must-publish, 4 auth-sequence)
     traces_dir = staging / "playwright" / "traces"
@@ -1006,3 +1007,359 @@ def test_the_manifest_is_never_written_before_the_scan(
     for path in tmp_path.rglob("verification-manifest.json"):
         data = json.loads(path.read_text(encoding="utf-8"))
         assert data.get("verdict") != "pass"
+
+
+def _png_bytes_with_optional_metadata(secret_text: str | None = None) -> bytes:
+    import io
+
+    from PIL import Image, PngImagePlugin
+
+    buf = io.BytesIO()
+    img = Image.new("RGB", (4, 4), color=(12, 34, 56))
+    if secret_text is not None:
+        info = PngImagePlugin.PngInfo()
+        info.add_text("Comment", secret_text)
+        img.save(buf, format="PNG", pnginfo=info)
+    else:
+        img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_zip_scan_catches_unredacted_nested_resource_when_redaction_is_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Designated M5 test: redaction disabled, ZIP scanning must catch credential and exit 4."""
+    staging, publish = _build_green_staging(tmp_path)
+    costs_slug = pb.TRACE_SLUG_BY_TITLE[pb.COSTS_SEEDED_IDENTITY]
+    _make_trace_zip(
+        staging / "playwright" / "traces" / costs_slug,
+        _clean_trace_members(
+            {"resources/deadbeef.json": json.dumps({"pat": SYNTH_PAT})}
+        ),
+    )
+    monkeypatch.setattr(pb, "redact_text", lambda text, _needles: (text, 0))
+    monkeypatch.setattr(pb, "strip_sensitive_headers", lambda rec: (rec, 0))
+
+    rc = pb.finalize(
+        staging,
+        publish,
+        tier="offline",
+        opener_fn=lambda _p: (True, "ok"),
+    )
+    assert rc == 4
+    assert not (publish / "bundle").exists()
+    assert (publish / "diagnostic" / "finalize-failure.json").is_file()
+    assert pb.select_upload_dir(publish) == publish / "diagnostic"
+
+
+def test_compressed_inner_archive_and_unsupported_binary_members(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+
+    costs_slug = pb.TRACE_SLUG_BY_TITLE[pb.COSTS_SEEDED_IDENTITY]
+
+    # Build a compressed inner ZIP holding both a secret and an image
+    inner_buf = io.BytesIO()
+    with zipfile.ZipFile(inner_buf, "w", compression=zipfile.ZIP_DEFLATED) as zinner:
+        zinner.writestr("inner_secret.json", json.dumps({"secret": SYNTH_PAT}))
+        zinner.writestr("inner_shot.png", _png_bytes_with_optional_metadata())
+    inner_bytes = inner_buf.getvalue()
+
+    # Direct scan_tree must descend into compressed inner archive
+    scan_dir = tmp_path / "scan_only"
+    _make_trace_zip(
+        scan_dir / "outer.zip",
+        _clean_trace_members({"resources/inner.zip": inner_bytes}),
+    )
+    hits = pb.scan_tree(scan_dir, needles=[SYNTH_PAT])
+    assert any("needle" in h or "pat_prefix" in h for h in hits), hits
+    assert any("image" in h for h in hits), hits
+
+    # Unsupported binary member in trace must be rejected by scan_tree and finalize
+    bin_scan_dir = tmp_path / "bin_scan"
+    _make_trace_zip(
+        bin_scan_dir / "outer.zip",
+        _clean_trace_members({"resources/payload.bin": b"\x00\x01\x02\xffbinary"}),
+    )
+    bin_hits = pb.scan_tree(bin_scan_dir, needles=[])
+    assert bin_hits
+
+    staging_bin, publish_bin = _build_green_staging(tmp_path / "run_bin")
+    _make_trace_zip(
+        staging_bin / "playwright" / "traces" / costs_slug,
+        _clean_trace_members({"resources/payload.bin": b"\x00\x01\x02\xffbinary"}),
+    )
+    rc_bin = pb.finalize(
+        staging_bin,
+        publish_bin,
+        tier="offline",
+        opener_fn=lambda _p: (True, "ok"),
+    )
+    assert rc_bin == 4
+    assert not (publish_bin / "bundle").exists()
+
+    # Compressed inner archive with redaction disabled must fail finalize with exit 4
+    staging_inner, publish_inner = _build_green_staging(
+        tmp_path / "run_inner_no_redact"
+    )
+    _make_trace_zip(
+        staging_inner / "playwright" / "traces" / costs_slug,
+        _clean_trace_members({"resources/inner.zip": inner_bytes}),
+    )
+    monkeypatch.setattr(pb, "redact_text", lambda text, _needles: (text, 0))
+    rc_inner = pb.finalize(
+        staging_inner,
+        publish_inner,
+        tier="offline",
+        opener_fn=lambda _p: (True, "ok"),
+    )
+    assert rc_inner == 4
+    assert not (publish_inner / "bundle").exists()
+
+
+def test_structured_cookie_arrays_and_log_headers_are_redacted_without_needles(
+    tmp_path: Path,
+) -> None:
+    staging, publish = _build_green_staging(tmp_path)
+    costs_slug = pb.TRACE_SLUG_BY_TITLE[pb.COSTS_SEEDED_IDENTITY]
+    req_cookie = "opaque-req-session-991122"
+    resp_cookie = "opaque-resp-session-883344"
+    log_cookie = "opaque-log-cookie-775566"
+    log_set_cookie = "opaque-set-cookie-667788"
+    log_ctrl = "0123456789abcdef0123456789abcdef0123456789abcdef"
+    log_auth = "opaque-custom-auth-559900"
+
+    network_entry = {
+        "type": "resource-snapshot",
+        "snapshot": {
+            "request": {
+                "method": "GET",
+                "url": "http://127.0.0.1:18000/api/v1/costs",
+                "headers": [{"name": "Cookie", "value": f"sid={req_cookie}"}],
+                "cookies": [{"name": "sid", "value": req_cookie}],
+            },
+            "response": {
+                "status": 200,
+                "headers": [
+                    {"name": "Set-Cookie", "value": f"sid={resp_cookie}; HttpOnly"}
+                ],
+                "cookies": [{"name": "sid", "value": resp_cookie, "httpOnly": True}],
+            },
+        },
+    }
+    _make_trace_zip(
+        staging / "playwright" / "traces" / costs_slug,
+        {
+            "trace.trace": json.dumps({"type": "before", "apiName": "page.goto"})
+            + "\n",
+            "trace.network": json.dumps(network_entry) + "\n",
+        },
+    )
+    (staging / "logs" / "docker-compose.log").write_text(
+        "\n".join(
+            [
+                f"2026-12-27 INFO Cookie: sid={log_cookie}; theme=dark",
+                f"2026-12-27 INFO Set-Cookie: sid={log_set_cookie}; Path=/; HttpOnly",
+                f"2026-12-27 INFO X-E2E-Control-Token: {log_ctrl}",
+                f"2026-12-27 INFO Authorization: Custom {log_auth}",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    rc = pb.finalize(
+        staging,
+        publish,
+        tier="offline",
+        opener_fn=lambda _p: (True, "ok"),
+    )
+    assert rc == 0
+    all_text = _read_all_text_including_zips(publish / "bundle")
+    for leaked in (
+        req_cookie,
+        resp_cookie,
+        log_cookie,
+        log_set_cookie,
+        log_ctrl,
+        log_auth,
+    ):
+        assert leaked not in all_text
+
+
+def test_unreadable_needle_file_fails_packaging_with_diagnostic_only(
+    tmp_path: Path,
+) -> None:
+    staging, publish = _build_green_staging(tmp_path)
+    needle_file = staging / "needles" / "python.txt"
+    needle_file.chmod(0o000)
+    try:
+        rc = pb.finalize(
+            staging,
+            publish,
+            tier="offline",
+            opener_fn=lambda _p: (True, "ok"),
+        )
+    finally:
+        needle_file.chmod(0o600)
+
+    assert rc == 4
+    assert not (publish / "bundle").exists()
+    assert (publish / "diagnostic" / "finalize-failure.json").is_file()
+    assert pb.select_upload_dir(publish) == publish / "diagnostic"
+
+
+def test_failure_diagnostic_never_discloses_member_names_paths_or_exception_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    costs_slug = pb.TRACE_SLUG_BY_TITLE[pb.COSTS_SEEDED_IDENTITY]
+
+    # 1. Scan failure with secret in archive member name and dynamic snapshot filename
+    staging1, publish1 = _build_green_staging(tmp_path / "scan_leak")
+    _make_trace_zip(
+        staging1 / "playwright" / "traces" / costs_slug,
+        _clean_trace_members(
+            {
+                "resources/SECRET_MEMBER_NAME_1.json": "-----BEGIN PRIVATE KEY-----\nMIIE\n"
+            }
+        ),
+    )
+    (staging1 / "snapshots" / "run-SECRET_PATH_TOKEN_3.json").write_text(
+        json.dumps(
+            {
+                "http_status": 200,
+                "run_id": "SECRET_PATH_TOKEN_3",
+                "status": "succeeded",
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc1 = pb.finalize(
+        staging1, publish1, tier="offline", opener_fn=lambda _p: (True, "ok")
+    )
+    assert rc1 == 4
+    failure1_text = (publish1 / "diagnostic" / "finalize-failure.json").read_text(
+        encoding="utf-8"
+    )
+    assert "SECRET_MEMBER_NAME_1" not in failure1_text
+    assert "SECRET_PATH_TOKEN_3" not in failure1_text
+    failure1 = json.loads(failure1_text)
+    assert failure1["reason"] == "secret_scan_failed"
+
+    # 2. Packaging exception containing secret text
+    staging2, publish2 = _build_green_staging(tmp_path / "exc_leak")
+
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("boom secret=SECRET_EXCEPTION_TEXT_2")
+
+    monkeypatch.setattr(pb, "rewrite_trace_zip", _boom)
+    rc2 = pb.finalize(
+        staging2, publish2, tier="offline", opener_fn=lambda _p: (True, "ok")
+    )
+    assert rc2 == 4
+    failure2_text = (publish2 / "diagnostic" / "finalize-failure.json").read_text(
+        encoding="utf-8"
+    )
+    assert "SECRET_EXCEPTION_TEXT_2" not in failure2_text
+    failure2 = json.loads(failure2_text)
+    assert failure2["reason"] == "packaging_error"
+
+
+def test_screenshots_are_reencoded_without_metadata_and_invalid_or_untrusted_withheld(
+    tmp_path: Path,
+) -> None:
+    # 1. Valid PNG with credential in PNG tEXt metadata chunk must be re-encoded without metadata
+    staging1, publish1 = _build_green_staging(tmp_path / "meta")
+    shots1 = staging1 / "playwright" / "screenshots"
+    clean_png = _png_bytes_with_optional_metadata()
+    for name in pb.EXPECTED_SCREENSHOTS:
+        (shots1 / name).write_bytes(clean_png)
+    (shots1 / "costs.png").write_bytes(
+        _png_bytes_with_optional_metadata(f"leaked={SYNTH_PASSWORD}")
+    )
+    rc1 = pb.finalize(
+        staging1, publish1, tier="offline", opener_fn=lambda _p: (True, "ok")
+    )
+    assert rc1 == 0
+    pub_costs_png = (
+        publish1 / "bundle" / "playwright" / "screenshots" / "costs.png"
+    ).read_bytes()
+    assert SYNTH_PASSWORD.encode("utf-8") not in pub_costs_png
+    assert b"tEXt" not in pub_costs_png
+
+    # 2. Truncated 8-byte PNG must be withheld and fail browser_artifacts
+    staging2, publish2 = _build_green_staging(tmp_path / "truncated")
+    shots2 = staging2 / "playwright" / "screenshots"
+    for name in pb.EXPECTED_SCREENSHOTS:
+        (shots2 / name).write_bytes(clean_png)
+    (shots2 / "costs.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    rc2 = pb.finalize(
+        staging2, publish2, tier="offline", opener_fn=lambda _p: (True, "ok")
+    )
+    assert rc2 == 1
+    assert not (
+        publish2 / "bundle" / "playwright" / "screenshots" / "costs.png"
+    ).exists()
+    manifest2 = json.loads(
+        (publish2 / "bundle" / "verification-manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest2["receipts"]["browser_artifacts"]["status"] == "fail"
+    assert any("costs.png" in item for item in manifest2["sanitization"]["withheld"])
+
+    # 3. Screenshot whose owning Playwright spec failed must be withheld as untrusted
+    staging3, publish3 = _build_green_staging(
+        tmp_path / "untrusted",
+        pw_overrides={
+            pb.COSTS_SEEDED_IDENTITY: {
+                "test_status": "unexpected",
+                "result_status": "failed",
+            }
+        },
+    )
+    shots3 = staging3 / "playwright" / "screenshots"
+    for name in pb.EXPECTED_SCREENSHOTS:
+        (shots3 / name).write_bytes(clean_png)
+    rc3 = pb.finalize(
+        staging3, publish3, tier="offline", opener_fn=lambda _p: (True, "ok")
+    )
+    assert rc3 == 1
+    assert not (
+        publish3 / "bundle" / "playwright" / "screenshots" / "costs.png"
+    ).exists()
+    manifest3 = json.loads(
+        (publish3 / "bundle" / "verification-manifest.json").read_text(encoding="utf-8")
+    )
+    assert any(
+        "costs.png" in item and "untrusted_capture" in item
+        for item in manifest3["sanitization"]["withheld"]
+    )
+
+
+def test_finalize_removes_viewer_rejected_trace_before_promotion(
+    tmp_path: Path,
+) -> None:
+    staging, publish = _build_green_staging(tmp_path)
+    rejected_slug = pb.TRACE_SLUG_BY_TITLE[pb.COSTS_SEEDED_IDENTITY]
+
+    def _reject_costs(paths: Any) -> tuple[bool, str]:
+        if any(p.name == rejected_slug for p in paths):
+            return False, f"viewer rejected {rejected_slug}"
+        return True, "ok"
+
+    rc = pb.finalize(staging, publish, tier="offline", opener_fn=_reject_costs)
+    assert rc == 1
+    traces_dir = publish / "bundle" / "playwright" / "traces"
+    assert not (traces_dir / rejected_slug).exists()
+    for title in pb.MUST_PUBLISH_TRACE_IDENTITIES:
+        slug = pb.TRACE_SLUG_BY_TITLE[title]
+        if slug != rejected_slug:
+            assert (traces_dir / slug).is_file()
+    manifest = json.loads(
+        (publish / "bundle" / "verification-manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["receipts"]["browser_artifacts"]["status"] == "fail"
+    assert (
+        f"playwright/traces/{rejected_slug}: trace_open_failed"
+        in manifest["sanitization"]["withheld"]
+    )

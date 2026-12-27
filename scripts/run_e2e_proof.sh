@@ -146,7 +146,12 @@ mkdir -p \
     "${STAGING}/logs" \
     "${PUBLISH_DIR}/diagnostic"
 
-"${PYTHON_BIN}" "${SCRIPT_DIR}/proof_bundle.py" prepare --publish "${PUBLISH_DIR}" --tier offline >&2
+prep_rc=0
+"${PYTHON_BIN}" "${SCRIPT_DIR}/proof_bundle.py" prepare --publish "${PUBLISH_DIR}" --tier offline >&2 || prep_rc=$?
+if [[ "${prep_rc}" -ne 0 ]]; then
+    echo "run_e2e_proof: diagnostic prepare failed (exit ${prep_rc})" >&2
+    exit "${prep_rc}"
+fi
 
 UP_ARGS=(up --owner-file "${OWNER_FILE}")
 if [[ -n "${WAIT_SECONDS}" ]]; then
@@ -157,33 +162,6 @@ STACK_OWNED=0
 FINALIZED=0
 FINALIZE_RC=1
 FINISH_RAN=0
-
-up_rc=0
-"${STACK_BIN}" "${UP_ARGS[@]}" >/dev/null || up_rc=$?
-if [[ "${up_rc}" -ne 0 ]]; then
-    "${PYTHON_BIN}" "${SCRIPT_DIR}/proof_bundle.py" select --publish "${PUBLISH_DIR}"
-    exit "${up_rc}"
-fi
-
-STACK_OWNED=1
-set -a
-# shellcheck disable=SC1090
-. "${OWNER_FILE}"
-set +a
-
-# Register the stack control token as a needle before any producer runs.
-(
-    umask 077
-    printf '%s\n' "${E2E_CONTROL_TOKEN}" > "${STAGING}/needles/control.txt"
-)
-
-export E2E_NEEDLES_DIR="${STAGING}/needles"
-export CEREBRO_DISABLE_DOTENV="true"
-export SECRET_KEY="ci-test-secret-key-32-bytes-of-entropy-for-jwt-signing-only"
-export JWT_SECRET_KEY="ci-test-jwt-key-for-e2e-suite-only-0000000000"
-export PLAYWRIGHT_REAL_BACKEND="1"
-export HF_HUB_OFFLINE="1"
-export TRANSFORMERS_OFFLINE="1"
 
 run_finalize() {
     if [[ "${FINALIZED}" -eq 1 ]]; then
@@ -203,7 +181,7 @@ finish() {
         return 0
     fi
     FINISH_RAN=1
-    trap - EXIT
+    trap - EXIT INT TERM
     if [[ "${FINALIZED}" -eq 0 ]]; then
         run_finalize
     fi
@@ -214,7 +192,39 @@ finish() {
     "${PYTHON_BIN}" "${SCRIPT_DIR}/proof_bundle.py" select --publish "${PUBLISH_DIR}"
     exit "${FINALIZE_RC}"
 }
+
+up_rc=0
+"${STACK_BIN}" "${UP_ARGS[@]}" >/dev/null || up_rc=$?
+if [[ "${up_rc}" -ne 0 ]]; then
+    "${PYTHON_BIN}" "${SCRIPT_DIR}/proof_bundle.py" select --publish "${PUBLISH_DIR}"
+    exit "${up_rc}"
+fi
+
+# Arm cleanup immediately after stack acquisition so termination before
+# token registration still tears down the owned stack.
+STACK_OWNED=1
 trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+set -a
+# shellcheck disable=SC1090
+. "${OWNER_FILE}"
+set +a
+
+# Register the stack control token as a needle before any producer runs.
+(
+    umask 077
+    printf '%s\n' "${E2E_CONTROL_TOKEN}" > "${STAGING}/needles/control.txt"
+)
+
+export E2E_NEEDLES_DIR="${STAGING}/needles"
+export CEREBRO_DISABLE_DOTENV="true"
+export SECRET_KEY="ci-test-secret-key-32-bytes-of-entropy-for-jwt-signing-only"
+export JWT_SECRET_KEY="ci-test-jwt-key-for-e2e-suite-only-0000000000"
+export PLAYWRIGHT_REAL_BACKEND="1"
+export HF_HUB_OFFLINE="1"
+export TRANSFORMERS_OFFLINE="1"
 
 run_phase() {
     local name="$1"

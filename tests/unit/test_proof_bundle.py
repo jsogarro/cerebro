@@ -67,123 +67,19 @@ def _write_junit(path: Path, cases: list[dict[str, str]]) -> Path:
 
 
 def _green_python_cases() -> list[dict[str, str]]:
-    return [
-        {
-            "classname": "tests.e2e.test_auth_e2e.TestAuthE2E",
-            "name": "test_complete_auth_happy_path",
-            "outcome": "passed",
-        },
-        {
-            "classname": "tests.e2e.journeys.test_j2_tenant_isolation",
-            "name": "test_projects_are_invisible_across_organizations",
-            "outcome": "passed",
-        },
-        {
-            "classname": "tests.e2e.journeys.test_j2_tenant_isolation",
-            "name": "test_application_database_role_is_subject_to_row_level_security",
-            "outcome": "passed",
-        },
-        {
-            "classname": "tests.e2e.journeys.test_j1_golden_run",
-            "name": "test_workflow_catalogue_is_served",
-            "outcome": "passed",
-        },
-        {
-            "classname": "tests.e2e.journeys.test_j1_golden_run",
-            "name": "test_live_run_can_be_started",
-            "outcome": "passed",
-        },
-        {
-            "classname": "tests.e2e.journeys.test_j1_golden_run",
-            "name": "test_run_detail_shows_verifier_rounds",
-            "outcome": "passed",
-        },
-        {
-            "classname": "tests.e2e.journeys.test_j1_golden_run",
-            "name": "test_claim_verdicts_are_exposed",
-            "outcome": "passed",
-        },
-        {
-            "classname": "tests.e2e.journeys.test_j1_golden_run",
-            "name": "test_report_is_generated_and_downloadable",
-            "outcome": "passed",
-        },
-        {
-            "classname": "tests.e2e.journeys.test_j3_crash_restart",
-            "name": "test_interrupted_run_restarts_as_a_linked_new_run",
-            "outcome": "passed",
-        },
-        {
-            "classname": "tests.e2e.journeys.test_j4_degraded_dependencies",
-            "name": "test_readiness_reports_grammar_checker",
-            "outcome": "passed",
-        },
-        {
-            "classname": "tests.e2e.journeys.test_j5_uploads_grammar_critique",
-            "name": "test_grammar_findings_have_correct_slices",
-            "outcome": "passed",
-        },
-        {
-            "classname": "tests.e2e.journeys.test_j5_uploads_grammar_critique",
-            "name": "test_critique_runs_on_a_fixture_model",
-            "outcome": "passed",
-        },
-        {
-            "classname": "tests.e2e.journeys.test_j5_uploads_grammar_critique",
-            "name": "test_upload_is_usable_as_run_evidence",
-            "outcome": "passed",
-        },
-        {
-            "classname": "tests.e2e.journeys.test_j6_security_audit",
-            "name": "test_failed_logins_are_audited_and_the_account_is_locked_out",
-            "outcome": "passed",
-        },
-        {
-            "classname": "tests.e2e.journeys.test_j7_cli",
-            "name": "test_cli_health_reports_the_stack_healthy_and_ready",
-            "outcome": "passed",
-        },
-        {
-            "classname": "tests.e2e.journeys.test_j8_spend_cap",
-            "name": "test_run_is_refused_at_the_daily_cap_and_ledger_matches",
-            "outcome": "passed",
-        },
-        {
-            "classname": "tests.e2e.journeys.test_j9_memory_recall_erasure",
-            "name": "test_recall_returns_the_matching_entry_and_only_the_callers",
-            "outcome": "passed",
-        },
-        {
-            "classname": "tests.e2e.journeys.test_j10_revision_deletion_fence",
-            "name": "test_revision_applies_only_the_accepted_edit",
-            "outcome": "passed",
-        },
-        {
-            "classname": "tests.e2e.journeys.test_j11_tabular_correlation",
-            "name": "test_spearman_matches_the_closed_form",
-            "outcome": "passed",
-        },
-        {
-            "classname": "tests.e2e.journeys.test_j12_online_ab",
-            "name": "test_assignment_is_sticky_for_a_subject",
-            "outcome": "passed",
-        },
-        {
-            "classname": "tests.e2e.journeys.test_j13_model_catalog_reload",
-            "name": "test_a_reload_moves_manager_and_router_to_the_same_new_hash",
-            "outcome": "passed",
-        },
-        {
-            "classname": "tests.e2e.journeys.test_j14_otel_spans",
-            "name": "test_a_run_exports_workflow_and_agent_spans",
-            "outcome": "passed",
-        },
-        {
-            "classname": "tests.e2e.journeys.test_j15_mcp",
-            "name": "test_an_initialized_client_lists_the_four_tools",
-            "outcome": "passed",
-        },
-    ]
+    cases: list[dict[str, str]] = []
+    # Keep an auth case at index 0 and journey cases starting at index 1 so existing
+    # tests indexing cases[0] (non-journey) and cases[2] (journey) target the right kinds.
+    auth_identities = list(pb.OFFLINE_SUBSYSTEM_SPECS[0].pytest_matchers)
+    ordered_identities = [auth_identities[0]]
+    for spec in pb.OFFLINE_SUBSYSTEM_SPECS[1:]:
+        ordered_identities.extend(spec.pytest_matchers)
+    ordered_identities.extend(auth_identities[1:])
+
+    for identity in ordered_identities:
+        classname, name = identity.rsplit(".", 1)
+        cases.append({"classname": classname, "name": name, "outcome": "passed"})
+    return cases
 
 
 def _green_playwright_payload(
@@ -335,10 +231,11 @@ def _populate_sanitized_browser_tree(
     shots_dir.mkdir(parents=True, exist_ok=True)
     traces_dir.mkdir(parents=True, exist_ok=True)
 
+    valid_png = _valid_png_bytes()
     for shot_name in pb.EXPECTED_SCREENSHOTS:
         if shot_name == missing_screenshot:
             continue
-        (shots_dir / shot_name).write_bytes(b"\x89PNG\r\n\x1a\n")
+        (shots_dir / shot_name).write_bytes(valid_png)
 
     withheld: list[str] = []
     for title in pb.MUST_PUBLISH_TRACE_IDENTITIES:
@@ -819,7 +716,11 @@ def test_a_bypassrls_api_session_fails_the_rls_receipt() -> None:
             "rolbypassrls": True,
         },
     ]
-    receipt = pb.rls_receipt(identity, activity_rows)
+    receipt = pb.rls_receipt(
+        identity,
+        activity_rows,
+        {"visible_own": 1, "visible_other": 0, "visible_unset": 0},
+    )
     assert receipt.status == "fail"
 
 
@@ -856,7 +757,11 @@ def test_a_superuser_session_from_another_address_does_not_fail_it() -> None:
             "rolbypassrls": True,
         },
     ]
-    receipt = pb.rls_receipt(identity, activity_rows)
+    receipt = pb.rls_receipt(
+        identity,
+        activity_rows,
+        {"visible_own": 1, "visible_other": 0, "visible_unset": 0},
+    )
     assert receipt.status == "pass", receipt.detail
 
 
@@ -879,7 +784,11 @@ def test_identity_pid_absent_from_activity_fails() -> None:
             "rolbypassrls": False,
         }
     ]
-    receipt = pb.rls_receipt(identity, activity_rows)
+    receipt = pb.rls_receipt(
+        identity,
+        activity_rows,
+        {"visible_own": 1, "visible_other": 0, "visible_unset": 0},
+    )
     assert receipt.status == "fail"
     assert "999" in receipt.detail
 
@@ -1048,3 +957,324 @@ def test_summary_lists_every_required_item_and_the_zero_xfail_line(
     for receipt_name in pb.REQUIRED["offline"].receipts:
         assert receipt_name in summary, f"missing receipt {receipt_name} in SUMMARY.md"
     assert "0 xfailed" in summary.lower() or "xfailed: 0" in summary.lower()
+
+
+def _valid_png_bytes() -> bytes:
+    import io
+
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (2, 2), color=(10, 20, 30)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_a_truncated_screenshot_fails_browser_artifacts(tmp_path: Path) -> None:
+    sanitized = tmp_path / "sanitized"
+    withheld = _populate_sanitized_browser_tree(sanitized)
+    shots_dir = sanitized / "playwright" / "screenshots"
+    valid_png = _valid_png_bytes()
+    for shot_name in pb.EXPECTED_SCREENSHOTS:
+        (shots_dir / shot_name).write_bytes(valid_png)
+    (shots_dir / "costs.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    receipt = pb.browser_artifacts_receipt(
+        sanitized, withheld, opener_fn=lambda _paths: (True, "ok")
+    )
+    assert receipt.status == "fail"
+    assert "costs.png" in receipt.detail
+
+
+def test_missing_or_incomplete_rls_probe_fails_the_rls_receipt() -> None:
+    identity = {
+        "runtime": {
+            "current_user": "cerebro_app",
+            "rolsuper": False,
+            "rolbypassrls": False,
+            "backend_pid": 101,
+            "client_addr": "172.20.0.5",
+        }
+    }
+    activity_rows = [
+        {
+            "pid": 101,
+            "usename": "cerebro_app",
+            "client_addr": "172.20.0.5",
+            "rolsuper": False,
+            "rolbypassrls": False,
+        }
+    ]
+    assert pb.rls_receipt(identity, activity_rows).status == "fail"
+    assert (
+        pb.rls_receipt(
+            identity, activity_rows, {"visible_own": 1, "visible_other": 0}
+        ).status
+        == "fail"
+    )
+    assert (
+        pb.rls_receipt(
+            identity, activity_rows, {"visible_own": 1, "visible_unset": 0}
+        ).status
+        == "fail"
+    )
+    assert (
+        pb.rls_receipt(
+            identity, activity_rows, {"visible_other": 0, "visible_unset": 0}
+        ).status
+        == "fail"
+    )
+    assert (
+        pb.rls_receipt(
+            identity,
+            activity_rows,
+            {"visible_own": True, "visible_other": False, "visible_unset": False},
+        ).status
+        == "fail"
+    )
+    assert (
+        pb.rls_receipt(
+            identity,
+            activity_rows,
+            {"visible_own": 1, "visible_other": 0, "visible_unset": 0},
+        ).status
+        == "pass"
+    )
+
+
+def test_empty_costs_and_unbound_run_snapshots_fail(tmp_path: Path) -> None:
+    staging = tmp_path / "staging"
+    snaps = staging / "snapshots"
+    otel = staging / "otel"
+    snaps.mkdir(parents=True)
+    otel.mkdir(parents=True)
+    (otel / "summary.json").write_text(
+        json.dumps({"run_id": "run-123", "span_count": 2}), encoding="utf-8"
+    )
+
+    # Empty costs snapshot must fail
+    (snaps / "costs.json").write_text("{}", encoding="utf-8")
+    (snaps / "run-run-123.json").write_text(
+        json.dumps({"status": "succeeded"}), encoding="utf-8"
+    )
+    res_empty = pb._costs_and_run_receipts(staging)
+    assert res_empty["costs"]["status"] == "fail"
+    assert res_empty["run"]["status"] == "fail"
+
+    # Missing http_status on costs must fail
+    (snaps / "costs.json").write_text(
+        json.dumps({"daily_budget_limit_usd": "10.00"}), encoding="utf-8"
+    )
+    # Run with mismatched run_id against bundle run_id must fail
+    (snaps / "run-run-123.json").write_text(
+        json.dumps({"http_status": 200, "run_id": "run-other", "status": "succeeded"}),
+        encoding="utf-8",
+    )
+    res_mismatch = pb._costs_and_run_receipts(staging)
+    assert res_mismatch["costs"]["status"] == "fail"
+    assert res_mismatch["run"]["status"] == "fail"
+
+    # Run snapshot bound to different run_id than otel summary must fail
+    (snaps / "run-run-123.json").unlink()
+    (snaps / "run-run-999.json").write_text(
+        json.dumps({"http_status": 200, "run_id": "run-999", "status": "succeeded"}),
+        encoding="utf-8",
+    )
+    res_wrong_bundle = pb._costs_and_run_receipts(staging)
+    assert res_wrong_bundle["run"]["status"] == "fail"
+
+
+def test_citations_fail_when_published_report_is_missing_or_disagrees(
+    tmp_path: Path,
+) -> None:
+    staging = tmp_path / "staging"
+    report_dir = staging / "report"
+    report_dir.mkdir(parents=True)
+    digest = "1" * 64
+    good_report = {
+        "id": "rep-1",
+        "citation_binding": "run_bound",
+        "citations": [
+            {
+                "evidence_id": "ev-1",
+                "evidence_sha256": digest,
+                "locator": "char:0-10",
+                "in_text": "(Fixture, 2026)",
+            }
+        ],
+    }
+    (report_dir / "research-brief.html").write_text(
+        "<p>Claim (Fixture, 2026).</p>", encoding="utf-8"
+    )
+    (report_dir / "citation-digest-verification.json").write_text(
+        json.dumps(
+            {
+                "report": good_report,
+                "excerpts": {
+                    "ev-1": {
+                        "evidence_id": "ev-1",
+                        "availability": "available",
+                        "content_sha256": digest,
+                        "locator": "char:0-10",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    pw = pb.PlaywrightReport(status="missing")
+    alembic_block: dict[str, Any] = {"expected": [], "database": [], "match": False}
+
+    # Missing research-brief.json must not pass
+    rec_missing = pb._offline_staging_receipts(staging, {}, pw, alembic_block)
+    assert rec_missing["citations"]["status"] != "pass"
+
+    # Disagreeing research-brief.json must fail
+    bad_report = {
+        "id": "rep-1",
+        "citation_binding": "run_bound",
+        "citations": [
+            {
+                "evidence_id": "ev-tampered",
+                "evidence_sha256": "9" * 64,
+                "locator": "char:0-10",
+                "in_text": "(Fixture, 2026)",
+            }
+        ],
+    }
+    (report_dir / "research-brief.json").write_text(
+        json.dumps(bad_report), encoding="utf-8"
+    )
+    rec_disagree = pb._offline_staging_receipts(staging, {}, pw, alembic_block)
+    assert rec_disagree["citations"]["status"] == "fail"
+
+
+def test_partial_junit_results_for_a_multi_test_subsystem_fail(tmp_path: Path) -> None:
+    cases = [
+        {
+            "classname": "tests.e2e.journeys.test_j3_crash_restart",
+            "name": "test_interrupted_run_restarts_as_a_linked_new_run",
+            "outcome": "passed",
+        }
+    ]
+    junit = pb.parse_junit(_write_junit(tmp_path / "partial.xml", cases))
+    pw = pb.PlaywrightReport(status="ok")
+    subsystems = pb.classify_subsystems(junit, pw, tier="offline")
+    crash = next(s for s in subsystems if s["id"] == "crash_restart")
+    assert crash["expected"] == 2
+    assert crash["passed"] == 1
+    assert crash["status"] == "missing"
+
+
+def test_live_receipts_reject_status_pass_without_observations(tmp_path: Path) -> None:
+    staging = tmp_path / "staging"
+    live_dir = staging / "live"
+    live_dir.mkdir(parents=True)
+    for name in ("live_research", "live_critique", "live_spend"):
+        (live_dir / f"{name}.json").write_text(
+            json.dumps({"status": "pass"}), encoding="utf-8"
+        )
+
+    receipts = pb._live_staging_receipts(staging)
+    assert receipts["live_research"]["status"] == "fail"
+    assert receipts["live_critique"]["status"] == "fail"
+    assert receipts["live_spend"]["status"] == "fail"
+
+    # Full valid live receipts must pass
+    (live_dir / "live_spend.json").write_text(
+        json.dumps(
+            {
+                "cap_usd": "0.05",
+                "daily_budget_limit_usd": "0.05",
+                "total_counted_cost_usd": "0.02",
+                "total_counted_tokens": 500,
+                "known_calls": 6,
+                "unknown_calls": 0,
+                "open_calls": 0,
+                "runs": [
+                    {
+                        "owner_id": "run-live-1",
+                        "call_count": 1,
+                        "unknown_call_count": 0,
+                        "open_call_count": 0,
+                    },
+                    {
+                        "owner_id": "crit-live-1",
+                        "call_count": 5,
+                        "unknown_call_count": 0,
+                        "open_call_count": 0,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (live_dir / "live_research.json").write_text(
+        json.dumps(
+            {
+                "run_id": "run-live-1",
+                "workflow_id": "research.single-worker",
+                "model": "gemini-2.5-flash",
+                "serving_model": "gemini-3.5-flash-lite",
+                "status": "succeeded",
+                "provider_calls": 1,
+                "tokens": 100,
+                "cost_usd": "0.005",
+                "citation_verified": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (live_dir / "live_critique.json").write_text(
+        json.dumps(
+            {
+                "critique_id": "crit-live-1",
+                "model": "gemini-2.5-flash",
+                "serving_model": "gemini-3.5-flash-lite",
+                "status": "succeeded",
+                "provider_calls": 5,
+                "tokens": 400,
+                "cost_usd": "0.015",
+                "findings": 2,
+            }
+        ),
+        encoding="utf-8",
+    )
+    ok_receipts = pb._live_staging_receipts(staging)
+    assert ok_receipts["live_research"]["status"] == "pass", ok_receipts[
+        "live_research"
+    ]
+    assert ok_receipts["live_critique"]["status"] == "pass", ok_receipts[
+        "live_critique"
+    ]
+    assert ok_receipts["live_spend"]["status"] == "pass", ok_receipts["live_spend"]
+
+
+def test_viewer_rejection_removes_only_rejected_trace_and_records_withheld(
+    tmp_path: Path,
+) -> None:
+    sanitized = tmp_path / "sanitized"
+    withheld = _populate_sanitized_browser_tree(sanitized)
+    shots_dir = sanitized / "playwright" / "screenshots"
+    valid_png = _valid_png_bytes()
+    for shot_name in pb.EXPECTED_SCREENSHOTS:
+        (shots_dir / shot_name).write_bytes(valid_png)
+
+    rejected_slug = pb.TRACE_SLUG_BY_TITLE[pb.COSTS_SEEDED_IDENTITY]
+
+    def _reject_costs_only(paths: Any) -> tuple[bool, str]:
+        if any(p.name == rejected_slug for p in paths):
+            return False, f"corrupt trace {rejected_slug}"
+        return True, "ok"
+
+    receipt = pb.browser_artifacts_receipt(
+        sanitized, withheld, opener_fn=_reject_costs_only
+    )
+    assert receipt.status == "fail"
+    traces_dir = sanitized / "playwright" / "traces"
+    assert not (traces_dir / rejected_slug).exists()
+    for title in pb.MUST_PUBLISH_TRACE_IDENTITIES:
+        slug = pb.TRACE_SLUG_BY_TITLE[title]
+        if slug != rejected_slug:
+            assert (traces_dir / slug).is_file()
+    assert f"playwright/traces/{rejected_slug}: trace_open_failed" in withheld

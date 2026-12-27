@@ -7,10 +7,13 @@ import argparse
 import asyncio
 import base64
 import contextlib
+import hashlib
+import io
 import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -22,6 +25,7 @@ import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -117,6 +121,20 @@ EXPECTED_SCREENSHOTS: tuple[str, ...] = (
     "memory-empty.png",
 )
 
+SCREENSHOT_OWNER_BY_NAME: dict[str, str] = {
+    "sign-in-success.png": SIGN_IN_CREDENTIAL_IDENTITY,
+    "sign-in-rejected.png": SIGN_IN_WRONG_CREDENTIAL_IDENTITY,
+    "totp-challenge.png": SIGN_IN_TOTP_IDENTITY,
+    "totp-success.png": SIGN_IN_TOTP_IDENTITY,
+    "workflows.png": WORKFLOWS_LAUNCHED_IDENTITY,
+    "runs-list.png": WORKFLOWS_LAUNCHED_IDENTITY,
+    "run-detail.png": WORKFLOWS_LAUNCHED_IDENTITY,
+    "runs-empty-other-tenant.png": WORKFLOWS_OTHER_TENANT_IDENTITY,
+    "costs.png": COSTS_SEEDED_IDENTITY,
+    "memory-list.png": MEMORY_LISTED_IDENTITY,
+    "memory-empty.png": MEMORY_OTHER_TENANT_IDENTITY,
+}
+
 EXPECTED_HTTP_FAILURES: dict[str, list[str]] = {
     SIGN_IN_WRONG_CREDENTIAL_IDENTITY: ["POST /api/v1/auth/login — 401"],
 }
@@ -139,6 +157,19 @@ SENSITIVE_HEADER_NAMES: frozenset[str] = frozenset(
     }
 )
 
+_HEADER_NAME_PATTERN = "|".join(
+    re.escape(name) for name in sorted(SENSITIVE_HEADER_NAMES, key=len, reverse=True)
+)
+_JSON_SENSITIVE_HEADER_RE = re.compile(
+    rf'(?i)(["\'](?:{_HEADER_NAME_PATTERN})["\']\s*:\s*)(?:"([^"\r\n]*)"|\'([^\'\r\n]*)\')'
+)
+_COLON_SENSITIVE_HEADER_RE = re.compile(
+    rf"(?im)(?<![A-Za-z0-9_-])((?:{_HEADER_NAME_PATTERN})\s*:\s*)([^\r\n]+)"
+)
+_EQ_SENSITIVE_HEADER_RE = re.compile(
+    rf'(?im)(?<![A-Za-z0-9_-])((?:{_HEADER_NAME_PATTERN})=)(?:"([^"\r\n]*)"|\'([^\'\r\n]*)\'|([^\s\r\n]+))'
+)
+
 AUTH_SENSITIVE_FIELD_NAMES: frozenset[str] = frozenset(
     {
         "password",
@@ -154,8 +185,36 @@ TEXT_EXTENSIONS: frozenset[str] = frozenset(
     {".json", ".jsonl", ".xml", ".md", ".html", ".log", ".txt"}
 )
 TRACE_TEXT_EXTENSIONS: frozenset[str] = frozenset(
-    {".trace", ".network", ".json", ".html", ".js", ".css", ".txt"}
+    {
+        ".trace",
+        ".network",
+        ".stacks",
+        ".json",
+        ".html",
+        ".js",
+        ".css",
+        ".txt",
+        ".xml",
+        ".svg",
+        ".map",
+    }
 )
+_PNG_METADATA_CHUNKS: frozenset[bytes] = frozenset({b"tEXt", b"zTXt", b"iTXt", b"eXIf"})
+_MAX_ZIP_DEPTH = 5
+_KNOWN_DIAGNOSTIC_DIRS: frozenset[str] = frozenset(
+    {
+        "junit",
+        "report",
+        "snapshots",
+        "otel",
+        "db",
+        "backup",
+        "logs",
+        "playwright",
+        "live",
+    }
+)
+_KNOWN_DIAGNOSTIC_EXTS: frozenset[str] = TEXT_EXTENSIONS | IMAGE_EXTENSIONS | {".zip"}
 
 GENERIC_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("pat_prefix", re.compile(r"crb_pat_")),
@@ -218,7 +277,17 @@ class SubsystemSpec:
 OFFLINE_SUBSYSTEM_SPECS: tuple[SubsystemSpec, ...] = (
     SubsystemSpec(
         "auth_sign_in",
-        pytest_matchers=("tests.e2e.test_auth_e2e",),
+        pytest_matchers=(
+            "tests.e2e.test_auth_e2e.TestAuthE2E.test_complete_auth_happy_path",
+            "tests.e2e.test_auth_e2e.TestAuthE2E.test_register_with_weak_password",
+            "tests.e2e.test_auth_e2e.TestAuthE2E.test_register_with_missing_complexity",
+            "tests.e2e.test_auth_e2e.TestAuthE2E.test_register_duplicate_email",
+            "tests.e2e.test_auth_e2e.TestAuthE2E.test_login_with_wrong_password",
+            "tests.e2e.test_auth_e2e.TestAuthE2E.test_login_nonexistent_user",
+            "tests.e2e.test_auth_e2e.TestAuthE2E.test_protected_endpoint_no_token",
+            "tests.e2e.test_auth_e2e.TestAuthE2E.test_protected_endpoint_malformed_token",
+            "tests.e2e.test_auth_e2e.TestAuthE2E.test_protected_endpoint_expired_token",
+        ),
         playwright_titles=(
             SIGN_IN_CREDENTIAL_IDENTITY,
             SIGN_IN_WRONG_CREDENTIAL_IDENTITY,
@@ -229,12 +298,24 @@ OFFLINE_SUBSYSTEM_SPECS: tuple[SubsystemSpec, ...] = (
         "tenant_isolation",
         pytest_matchers=(
             "tests.e2e.journeys.test_j2_tenant_isolation.test_projects_are_invisible_across_organizations",
+            "tests.e2e.journeys.test_j2_tenant_isolation.test_reports_are_invisible_across_organizations",
+            "tests.e2e.journeys.test_j2_tenant_isolation.test_run_event_stream_hides_another_organizations_run",
+            "tests.e2e.journeys.test_j2_tenant_isolation.test_run_evidence_hides_another_organizations_run",
+            "tests.e2e.journeys.test_j2_tenant_isolation.test_evidence_reads_are_scoped_to_the_callers_organization",
+            "tests.e2e.journeys.test_j2_tenant_isolation.test_row_level_security_hides_rows_from_a_non_owner_role",
+            "tests.e2e.journeys.test_j2_tenant_isolation.test_run_read_route_is_served_and_isolated",
+            "tests.e2e.journeys.test_j2_tenant_isolation.test_a_tenant_user_cannot_read_global_audit_or_alerts",
+            "tests.e2e.journeys.test_j2_tenant_isolation.test_documents_listing_is_served",
+            "tests.e2e.journeys.test_j2_tenant_isolation.test_memory_is_invisible_across_organizations",
         ),
     ),
     SubsystemSpec(
         "rls_runtime_role",
         pytest_matchers=(
             "tests.e2e.journeys.test_j2_tenant_isolation.test_application_database_role_is_subject_to_row_level_security",
+            "tests.e2e.journeys.test_j2_tenant_isolation.test_the_api_runtime_pool_connects_as_the_restricted_role",
+            "tests.e2e.journeys.test_j2_tenant_isolation.test_application_role_reads_nothing_without_a_tenant",
+            "tests.e2e.journeys.test_j2_tenant_isolation.test_migration_and_maintenance_roles_are_separate",
         ),
     ),
     SubsystemSpec(
@@ -246,7 +327,12 @@ OFFLINE_SUBSYSTEM_SPECS: tuple[SubsystemSpec, ...] = (
     SubsystemSpec(
         "run_lifecycle",
         pytest_matchers=(
+            "tests.e2e.journeys.test_j1_golden_run.test_project_roundtrip_is_persisted_for_the_callers_organization",
+            "tests.e2e.journeys.test_j1_golden_run.test_a_report_on_a_project_without_results_is_refused",
+            "tests.e2e.journeys.test_j1_golden_run.test_report_request_creates_a_tenant_owned_row",
             "tests.e2e.journeys.test_j1_golden_run.test_live_run_can_be_started",
+            "tests.e2e.journeys.test_j1_golden_run.test_run_evidence_lists_stored_evidence_metadata",
+            "tests.e2e.journeys.test_j1_golden_run.test_run_detail_routes_serve_tasks_and_stored_evidence",
         ),
     ),
     SubsystemSpec(
@@ -269,11 +355,19 @@ OFFLINE_SUBSYSTEM_SPECS: tuple[SubsystemSpec, ...] = (
     ),
     SubsystemSpec(
         "crash_restart",
-        pytest_matchers=("tests.e2e.journeys.test_j3_crash_restart",),
+        pytest_matchers=(
+            "tests.e2e.journeys.test_j3_crash_restart.test_cancelled_project_is_recorded_as_cancelled",
+            "tests.e2e.journeys.test_j3_crash_restart.test_interrupted_run_restarts_as_a_linked_new_run",
+        ),
     ),
     SubsystemSpec(
         "readiness",
-        pytest_matchers=("tests.e2e.journeys.test_j4_degraded_dependencies",),
+        pytest_matchers=(
+            "tests.e2e.journeys.test_j4_degraded_dependencies.test_readiness_reports_database_and_redis_ok",
+            "tests.e2e.journeys.test_j4_degraded_dependencies.test_readiness_reports_qdrant",
+            "tests.e2e.journeys.test_j4_degraded_dependencies.test_readiness_reports_grammar_checker",
+            "tests.e2e.journeys.test_j4_degraded_dependencies.test_readiness_reports_observed_provider_state",
+        ),
     ),
     SubsystemSpec(
         "grammar",
@@ -284,6 +378,7 @@ OFFLINE_SUBSYSTEM_SPECS: tuple[SubsystemSpec, ...] = (
     SubsystemSpec(
         "uploads_critique",
         pytest_matchers=(
+            "tests.e2e.journeys.test_j5_uploads_grammar_critique.test_manuscript_upload_is_stored",
             "tests.e2e.journeys.test_j5_uploads_grammar_critique.test_critique_runs_on_a_fixture_model",
         ),
     ),
@@ -295,39 +390,105 @@ OFFLINE_SUBSYSTEM_SPECS: tuple[SubsystemSpec, ...] = (
     ),
     SubsystemSpec(
         "security_audit",
-        pytest_matchers=("tests.e2e.journeys.test_j6_security_audit",),
+        pytest_matchers=(
+            "tests.e2e.journeys.test_j6_security_audit.test_failed_logins_are_audited_and_the_account_is_locked_out",
+            "tests.e2e.journeys.test_j6_security_audit.test_failed_login_burst_raises_one_alert",
+            "tests.e2e.journeys.test_j6_security_audit.test_rate_limit_hit_is_audited",
+            "tests.e2e.journeys.test_j6_security_audit.test_admin_reads_are_superuser_only",
+            "tests.e2e.journeys.test_j6_security_audit.test_superuser_can_ack_alerts",
+        ),
     ),
-    SubsystemSpec("cli", pytest_matchers=("tests.e2e.journeys.test_j7_cli",)),
+    SubsystemSpec(
+        "cli",
+        pytest_matchers=(
+            "tests.e2e.journeys.test_j7_cli.test_cli_health_reports_the_stack_healthy_and_ready",
+            "tests.e2e.journeys.test_j7_cli.test_cli_create_and_status_match_the_database",
+            "tests.e2e.journeys.test_j7_cli.test_cli_results_exports_csv",
+            "tests.e2e.journeys.test_j7_cli.test_cli_refine_updates_the_scope",
+        ),
+    ),
     SubsystemSpec(
         "spend_cap_costs",
-        pytest_matchers=("tests.e2e.journeys.test_j8_spend_cap",),
+        pytest_matchers=(
+            "tests.e2e.journeys.test_j8_spend_cap.test_run_is_refused_at_the_daily_cap_and_ledger_matches",
+        ),
         playwright_titles=(PRICED_PROVIDER_IDENTITY,),
     ),
     SubsystemSpec(
         "memory_recall_erasure",
-        pytest_matchers=("tests.e2e.journeys.test_j9_memory_recall_erasure",),
+        pytest_matchers=(
+            "tests.e2e.journeys.test_j9_memory_recall_erasure.test_recall_returns_the_matching_entry_and_only_the_callers",
+            "tests.e2e.journeys.test_j9_memory_recall_erasure.test_semantic_points_are_keyed_by_organization",
+            "tests.e2e.journeys.test_j9_memory_recall_erasure.test_gdpr_erasure_removes_the_users_points_and_spares_others",
+            "tests.e2e.journeys.test_j9_memory_recall_erasure.test_erasure_is_scoped_to_the_users_organization",
+            "tests.e2e.journeys.test_j9_memory_recall_erasure.test_erasure_revokes_tokens_independently_of_the_user_row",
+            "tests.e2e.journeys.test_j9_memory_recall_erasure.test_a_user_cannot_erase_another_user",
+        ),
     ),
     SubsystemSpec(
         "revision_deletion_fence",
-        pytest_matchers=("tests.e2e.journeys.test_j10_revision_deletion_fence",),
+        pytest_matchers=(
+            "tests.e2e.journeys.test_j10_revision_deletion_fence.test_revision_applies_only_the_accepted_edit",
+            "tests.e2e.journeys.test_j10_revision_deletion_fence.test_deleting_the_document_while_a_revision_is_running_leaves_nothing_readable",
+            "tests.e2e.journeys.test_j10_revision_deletion_fence.test_the_provider_call_fence_stops_the_next_call",
+            "tests.e2e.journeys.test_j10_revision_deletion_fence.test_the_commit_checks_discard_a_completed_result",
+            "tests.e2e.journeys.test_j10_revision_deletion_fence.test_revisions_are_invisible_across_organizations",
+        ),
     ),
     SubsystemSpec(
         "tabular_correlation",
-        pytest_matchers=("tests.e2e.journeys.test_j11_tabular_correlation",),
+        pytest_matchers=(
+            "tests.e2e.journeys.test_j11_tabular_correlation.test_method_parameter_is_honoured",
+            "tests.e2e.journeys.test_j11_tabular_correlation.test_spearman_matches_the_closed_form",
+            "tests.e2e.journeys.test_j11_tabular_correlation.test_holm_adjustment_is_applied_across_the_three_pairs",
+            "tests.e2e.journeys.test_j11_tabular_correlation.test_too_few_points_is_refused",
+            "tests.e2e.journeys.test_j11_tabular_correlation.test_a_constant_column_is_refused",
+            "tests.e2e.journeys.test_j11_tabular_correlation.test_a_text_document_is_not_tabular",
+            "tests.e2e.journeys.test_j11_tabular_correlation.test_excel_upload_is_refused",
+            "tests.e2e.journeys.test_j11_tabular_correlation.test_correlations_are_invisible_across_organizations",
+        ),
     ),
     SubsystemSpec(
         "online_ab",
-        pytest_matchers=("tests.e2e.journeys.test_j12_online_ab",),
+        pytest_matchers=(
+            "tests.e2e.journeys.test_j12_online_ab.test_assignment_is_sticky_for_a_subject",
+            "tests.e2e.journeys.test_j12_online_ab.test_outcome_is_recorded_once_and_survives_redelivery",
+            "tests.e2e.journeys.test_j12_online_ab.test_an_organization_without_an_experiment_gets_no_assignment",
+            "tests.e2e.journeys.test_j12_online_ab.test_zero_traffic_experiment_assigns_no_one",
+        ),
     ),
     SubsystemSpec(
         "model_catalog_reload",
-        pytest_matchers=("tests.e2e.journeys.test_j13_model_catalog_reload",),
+        pytest_matchers=(
+            "tests.e2e.journeys.test_j13_model_catalog_reload.test_a_reload_moves_manager_and_router_to_the_same_new_hash",
+            "tests.e2e.journeys.test_j13_model_catalog_reload.test_the_next_routing_preview_is_priced_from_the_reloaded_catalogue",
+            "tests.e2e.journeys.test_j13_model_catalog_reload.test_a_rejected_reload_keeps_the_last_good_catalogue",
+            "tests.e2e.journeys.test_j13_model_catalog_reload.test_restoring_the_file_restores_the_hash",
+            "tests.e2e.journeys.test_j13_model_catalog_reload.test_the_mutation_routes_refuse_a_caller_without_the_control_token",
+        ),
     ),
     SubsystemSpec(
         "otel_spans",
-        pytest_matchers=("tests.e2e.journeys.test_j14_otel_spans",),
+        pytest_matchers=(
+            "tests.e2e.journeys.test_j14_otel_spans.test_a_run_exports_workflow_and_agent_spans",
+            "tests.e2e.journeys.test_j14_otel_spans.test_a_grammar_check_exports_a_client_span_to_the_sidecar",
+            "tests.e2e.journeys.test_j14_otel_spans.test_http_client_spans_after_the_positive_control_name_only_stack_hosts",
+            "tests.e2e.journeys.test_j14_otel_spans.test_database_spans_are_exported_and_are_not_http_spans",
+            "tests.e2e.journeys.test_j14_otel_spans.test_exported_spans_carry_no_credentials",
+        ),
     ),
-    SubsystemSpec("mcp", pytest_matchers=("tests.e2e.journeys.test_j15_mcp",)),
+    SubsystemSpec(
+        "mcp",
+        pytest_matchers=(
+            "tests.e2e.journeys.test_j15_mcp.test_mcp_requires_authentication",
+            "tests.e2e.journeys.test_j15_mcp.test_a_foreign_origin_is_refused",
+            "tests.e2e.journeys.test_j15_mcp.test_a_pat_is_refused_outside_mcp",
+            "tests.e2e.journeys.test_j15_mcp.test_an_initialized_client_lists_the_four_tools",
+            "tests.e2e.journeys.test_j15_mcp.test_scope_decides_whether_start_research_is_admitted",
+            "tests.e2e.journeys.test_j15_mcp.test_start_research_replays_and_rejects_changed_parameters",
+            "tests.e2e.journeys.test_j15_mcp.test_status_results_and_evidence_are_owner_only",
+        ),
+    ),
     SubsystemSpec(
         "web_workflows_runs",
         playwright_titles=(
@@ -678,15 +839,11 @@ def _decode_attachment_json(att: Mapping[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def _matches_pytest_prefix(case: JUnitCase, matcher: str) -> bool:
+def _matches_pytest_identity(case: JUnitCase, identity: str) -> bool:
     full = case.full_name
     base_name = case.name.split("[", 1)[0]
     base_full = f"{case.classname}.{base_name}" if case.classname else base_name
-    return (
-        case.classname == matcher
-        or case.classname.startswith(f"{matcher}.")
-        or matcher in {full, base_full}
-    )
+    return identity in {full, base_full}
 
 
 def classify_subsystems(
@@ -701,18 +858,18 @@ def classify_subsystems(
     entries: list[dict[str, Any]] = []
 
     for spec in OFFLINE_SUBSYSTEM_SPECS:
-        matched_cases = [
-            c
-            for c in junit_cases
-            if any(_matches_pytest_prefix(c, m) for m in spec.pytest_matchers)
-        ]
-        expected_py = max(len(matched_cases), len(spec.pytest_matchers))
-        passed_py = sum(1 for c in matched_cases if c.outcome == "passed")
-        failed_py = sum(
-            1
-            for c in matched_cases
-            if c.outcome in {"failed", "error", "xfailed", "xpassed"}
-        )
+        passed_py = 0
+        failed_py = 0
+        for identity in spec.pytest_matchers:
+            matched = [c for c in junit_cases if _matches_pytest_identity(c, identity)]
+            if not matched:
+                continue
+            if any(
+                c.outcome in {"failed", "error", "xfailed", "xpassed"} for c in matched
+            ):
+                failed_py += 1
+            elif all(c.outcome == "passed" for c in matched):
+                passed_py += 1
 
         pw_results = [
             pw_by_title[t] for t in spec.playwright_titles if t in pw_by_title
@@ -720,7 +877,7 @@ def classify_subsystems(
         passed_pw = sum(1 for r in pw_results if r.status == "passed")
         failed_pw = sum(1 for r in pw_results if r.status in {"failed", "flaky"})
 
-        expected = expected_py + len(spec.playwright_titles)
+        expected = len(spec.pytest_matchers) + len(spec.playwright_titles)
         passed = passed_py + passed_pw
 
         if failed_py > 0 or failed_pw > 0:
@@ -893,22 +1050,165 @@ def browser_runtime_receipt(
     )
 
 
-def _default_trace_opener(trace_paths: Sequence[Path]) -> tuple[bool, str]:
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _parse_decimal(value: Any) -> Decimal | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        dec = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    return dec if dec.is_finite() else None
+
+
+def _is_zip_bytes(data: bytes) -> bool:
+    if len(data) < 4:
+        return False
+    if data[:4] in {b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"}:
+        return True
+    return zipfile.is_zipfile(io.BytesIO(data))
+
+
+def _is_image_bytes(data: bytes) -> bool:
+    if data.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff", b"GIF87a", b"GIF89a")):
+        return True
+    return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+
+
+def _png_has_only_clean_chunks(raw: bytes) -> bool:
+    if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return False
+    offset = 8
+    saw_ihdr = False
+    saw_iend = False
+    while offset + 12 <= len(raw):
+        (length,) = struct.unpack(">I", raw[offset : offset + 4])
+        chunk_type = raw[offset + 4 : offset + 8]
+        chunk_end = offset + 12 + length
+        if chunk_end > len(raw):
+            return False
+        if chunk_type in _PNG_METADATA_CHUNKS:
+            return False
+        if chunk_type == b"IHDR":
+            saw_ihdr = True
+        elif chunk_type == b"IEND":
+            saw_iend = True
+            return saw_ihdr and chunk_end == len(raw)
+        offset = chunk_end
+    return saw_ihdr and saw_iend
+
+
+def _validate_clean_png(path: Path) -> bool:
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return False
+    if not _png_has_only_clean_chunks(raw):
+        return False
+    from PIL import Image, UnidentifiedImageError
+
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            if img.format != "PNG" or img.width < 1 or img.height < 1:
+                return False
+            img.load()
+    except (OSError, ValueError, SyntaxError, EOFError, UnidentifiedImageError):
+        return False
+    return True
+
+
+def _reencode_clean_png(src: Path, dst: Path) -> bool:
+    from PIL import Image, UnidentifiedImageError
+
+    try:
+        raw = src.read_bytes()
+        with Image.open(io.BytesIO(raw)) as img:
+            if img.format != "PNG" or img.width < 1 or img.height < 1:
+                return False
+            img.load()
+            mode = "RGBA" if "A" in img.getbands() else "RGB"
+            converted = img.convert(mode)
+            clean = Image.frombytes(converted.mode, converted.size, converted.tobytes())
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            clean.save(dst, format="PNG")
+    except (OSError, ValueError, SyntaxError, EOFError, UnidentifiedImageError):
+        with contextlib.suppress(OSError):
+            dst.unlink()
+        return False
+    return _validate_clean_png(dst)
+
+
+def _parse_opener_failures(
+    output: str, by_resolved: Mapping[Path, Path]
+) -> dict[Path, str]:
+    failed_by_path: dict[Path, str] = {}
+    for line in output.splitlines():
+        if line.startswith("TRACE_OPEN_FAILED\t"):
+            parts = line.split("\t", 2)
+            if len(parts) == 3:
+                orig = by_resolved.get(Path(parts[1]).resolve())
+                if orig is not None:
+                    failed_by_path[orig] = parts[2].strip()
+                    continue
+        for res_path, orig in by_resolved.items():
+            if str(res_path) in line or orig.name in line:
+                failed_by_path.setdefault(orig, line.strip())
+    return failed_by_path
+
+
+def _default_trace_opener_per_trace(
+    trace_paths: Sequence[Path],
+) -> dict[Path, tuple[bool, str]]:
     if not trace_paths:
-        return True, "no traces"
-    cmd = ["node", "scripts/trace_opens.mjs", *(str(p.resolve()) for p in trace_paths)]
-    proc = subprocess.run(
-        cmd,
-        cwd=str(WEB_DIR),
-        capture_output=True,
-        text=True,
-        timeout=120,
-        check=False,
-    )
+        return {}
+    resolved = [p.resolve() for p in trace_paths]
+    by_resolved = dict(zip(resolved, trace_paths, strict=True))
+    cmd = ["node", "scripts/trace_opens.mjs", *(str(p) for p in resolved)]
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(WEB_DIR),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return dict.fromkeys(trace_paths, (False, f"trace opener error: {exc}"))
+
     if proc.returncode == 0:
-        return True, "ok"
-    detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-    return False, detail
+        return dict.fromkeys(trace_paths, (True, "ok"))
+
+    output = "\n".join(part for part in (proc.stderr, proc.stdout) if part)
+    failed_by_path = _parse_opener_failures(output, by_resolved)
+    if not failed_by_path:
+        detail = output.strip() or f"exit {proc.returncode}"
+        return dict.fromkeys(trace_paths, (False, detail))
+
+    return {
+        p: (False, failed_by_path[p]) if p in failed_by_path else (True, "ok")
+        for p in trace_paths
+    }
+
+
+def _evaluate_trace_open_outcomes(
+    trace_paths: Sequence[Path],
+    opener_fn: Callable[[Sequence[Path]], tuple[bool, str]] | None,
+) -> dict[Path, tuple[bool, str]]:
+    if opener_fn is None:
+        return _default_trace_opener_per_trace(trace_paths)
+    outcomes: dict[Path, tuple[bool, str]] = {}
+    for trace_path in trace_paths:
+        try:
+            ok, msg = opener_fn([trace_path])
+        except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as exc:
+            outcomes[trace_path] = (False, f"trace opener error: {exc}")
+        else:
+            outcomes[trace_path] = (bool(ok), str(msg))
+    return outcomes
 
 
 def _parse_withheld_map(withheld: Sequence[str]) -> dict[str, str]:
@@ -960,32 +1260,40 @@ def browser_artifacts_receipt(
 ) -> Receipt:
     """Verify expected screenshots, must-publish traces (including viewer open), and auth withholding."""
     shots_dir = sanitized_dir / "playwright" / "screenshots"
-    problems = [
-        f"missing screenshot: {shot_name}"
-        for shot_name in EXPECTED_SCREENSHOTS
-        if not (shots_dir / shot_name).is_file()
-    ]
+    problems: list[str] = []
+    for shot_name in EXPECTED_SCREENSHOTS:
+        shot_path = shots_dir / shot_name
+        if not shot_path.is_file():
+            problems.append(f"missing screenshot: {shot_name}")
+        elif not _validate_clean_png(shot_path):
+            problems.append(f"invalid or unclean screenshot: {shot_name}")
+
     withheld_map = _parse_withheld_map(withheld)
     to_open, trace_problems = _check_expected_traces(
         sanitized_dir / "playwright" / "traces", withheld_map
     )
     problems.extend(trace_problems)
 
+    opened_count = 0
     if to_open:
-        opener = opener_fn or _default_trace_opener
-        try:
-            ok, msg = opener(to_open)
-        except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as exc:
-            problems.append(f"trace opener error: {exc}")
-        else:
-            if not ok:
-                problems.append(f"trace opener rejected trace(s): {msg}")
+        outcomes = _evaluate_trace_open_outcomes(to_open, opener_fn)
+        for trace_path in to_open:
+            ok, msg = outcomes[trace_path]
+            if ok:
+                opened_count += 1
+                continue
+            with contextlib.suppress(OSError):
+                trace_path.unlink()
+            entry = f"playwright/traces/{trace_path.name}: trace_open_failed"
+            if isinstance(withheld, list) and entry not in withheld:
+                withheld.append(entry)
+            problems.append(f"trace opener rejected {trace_path.name}: {msg}")
 
     if problems:
         return Receipt("fail", "; ".join(problems))
     return Receipt(
         "pass",
-        f"{len(EXPECTED_SCREENSHOTS)} screenshots, {len(to_open)} traces opened, {len(AUTH_SEQUENCE_IDENTITIES)} auth traces withheld",
+        f"{len(EXPECTED_SCREENSHOTS)} screenshots, {opened_count} traces opened, {len(AUTH_SEQUENCE_IDENTITIES)} auth traces withheld",
     )
 
 
@@ -1026,15 +1334,18 @@ def _check_activity_rows(
 
 
 def _check_rls_probe(rls_probe: Mapping[str, Any] | None) -> list[str]:
-    if rls_probe is None:
-        return []
+    if not isinstance(rls_probe, Mapping):
+        return ["rls_probe missing"]
     problems: list[str] = []
-    if rls_probe.get("visible_own", 0) < 1:
-        problems.append(f"RLS own-org visibility={rls_probe.get('visible_own')!r}")
-    if rls_probe.get("visible_other") != 0:
-        problems.append(f"RLS other-org visibility={rls_probe.get('visible_other')!r}")
-    if rls_probe.get("visible_unset") != 0:
-        problems.append(f"RLS unset-org visibility={rls_probe.get('visible_unset')!r}")
+    own = rls_probe.get("visible_own")
+    other = rls_probe.get("visible_other")
+    unset = rls_probe.get("visible_unset")
+    if not _is_strict_int(own) or own < 1:
+        problems.append(f"RLS own-org visibility={own!r}")
+    if not _is_strict_int(other) or other != 0:
+        problems.append(f"RLS other-org visibility={other!r}")
+    if not _is_strict_int(unset) or unset != 0:
+        problems.append(f"RLS unset-org visibility={unset!r}")
     return problems
 
 
@@ -1218,14 +1529,15 @@ def backup_restore_receipt(exit_code: int | None, log_text: str | None) -> Recei
 def load_needles(needles_dir: Path, *, extra_needles: Sequence[str] = ()) -> list[str]:
     """Load raw needles from needles_dir/*.txt plus URL-encoded and base64 variants."""
     raw: list[str] = []
-    if needles_dir.is_dir():
+    if needles_dir.exists():
+        if not needles_dir.is_dir():
+            raise OSError(f"needles path is not a directory: {needles_dir.name}")
         for path in sorted(needles_dir.glob("*.txt")):
-            with contextlib.suppress(OSError):
-                raw.extend(
-                    line.strip()
-                    for line in path.read_text(encoding="utf-8").splitlines()
-                    if line.strip()
-                )
+            raw.extend(
+                line.strip()
+                for line in path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            )
     raw.extend(item.strip() for item in extra_needles if item.strip())
 
     expanded: set[str] = set()
@@ -1254,9 +1566,61 @@ def redact_text(text: str, needles: Sequence[str]) -> tuple[str, int]:
     return result, count
 
 
+def redact_sensitive_log_headers(text: str) -> tuple[str, int]:
+    """Redact sensitive HTTP headers by name in plain-text logs."""
+    count = 0
+
+    def _sub_json(match: re.Match[str]) -> str:
+        nonlocal count
+        val = match.group(2) if match.group(2) is not None else match.group(3)
+        if val == "[redacted]":
+            return match.group(0)
+        count += 1
+        quote = '"' if match.group(2) is not None else "'"
+        return f"{match.group(1)}{quote}[redacted]{quote}"
+
+    def _sub_colon(match: re.Match[str]) -> str:
+        nonlocal count
+        if match.group(2).strip() in {"[redacted]", '"[redacted]"', "'[redacted]'"}:
+            return match.group(0)
+        count += 1
+        return f"{match.group(1)}[redacted]"
+
+    def _sub_eq(match: re.Match[str]) -> str:
+        nonlocal count
+        raw_val = match.group(2) or match.group(3) or match.group(4) or ""
+        if raw_val == "[redacted]":
+            return match.group(0)
+        count += 1
+        return f"{match.group(1)}[redacted]"
+
+    result = _JSON_SENSITIVE_HEADER_RE.sub(_sub_json, text)
+    result = _COLON_SENSITIVE_HEADER_RE.sub(_sub_colon, result)
+    result = _EQ_SENSITIVE_HEADER_RE.sub(_sub_eq, result)
+    return result, count
+
+
 def strip_sensitive_headers(record: Any) -> tuple[Any, int]:
-    """Recursively redact values of sensitive HTTP headers in trace records."""
+    """Recursively redact values of sensitive HTTP headers and structured cookies in trace records."""
     redactions = 0
+
+    def _redact_cookie_entry(entry: Any) -> Any:
+        nonlocal redactions
+        if isinstance(entry, dict):
+            cleaned: dict[str, Any] = {}
+            for ck, cv in entry.items():
+                if ck.lower() == "value" and isinstance(cv, str):
+                    if cv != "[redacted]":
+                        redactions += 1
+                    cleaned[ck] = "[redacted]"
+                else:
+                    cleaned[ck] = _walk(cv)
+            return cleaned
+        if isinstance(entry, str):
+            if entry != "[redacted]":
+                redactions += 1
+            return "[redacted]"
+        return _walk(entry)
 
     def _walk(obj: Any) -> Any:
         nonlocal redactions
@@ -1275,10 +1639,44 @@ def strip_sensitive_headers(record: Any) -> tuple[Any, int]:
 
             out: dict[str, Any] = {}
             for k, v in obj.items():
-                if k.lower() in SENSITIVE_HEADER_NAMES and isinstance(v, str):
+                kl = k.lower()
+                if kl == "cookies":
+                    if isinstance(v, list):
+                        out[k] = [_redact_cookie_entry(item) for item in v]
+                    elif isinstance(v, dict):
+                        out[k] = {
+                            ck: (
+                                "[redacted]"
+                                if isinstance(cv, str)
+                                else _redact_cookie_entry(cv)
+                            )
+                            for ck, cv in v.items()
+                        }
+                        redactions += sum(
+                            1
+                            for cv in v.values()
+                            if isinstance(cv, str) and cv != "[redacted]"
+                        )
+                    elif isinstance(v, str):
+                        if v != "[redacted]":
+                            redactions += 1
+                        out[k] = "[redacted]"
+                    else:
+                        out[k] = _walk(v)
+                elif kl in SENSITIVE_HEADER_NAMES and isinstance(v, str):
                     if v != "[redacted]":
                         redactions += 1
                     out[k] = "[redacted]"
+                elif kl in SENSITIVE_HEADER_NAMES and isinstance(v, list):
+                    redacted_list: list[Any] = []
+                    for item in v:
+                        if isinstance(item, str):
+                            if item != "[redacted]":
+                                redactions += 1
+                            redacted_list.append("[redacted]")
+                        else:
+                            redacted_list.append(_walk(item))
+                    out[k] = redacted_list
                 else:
                     out[k] = _walk(v)
             return out
@@ -1376,52 +1774,91 @@ def _sanitize_trace_member(
     filename: str, raw_bytes: bytes, needles: Sequence[str]
 ) -> tuple[bytes, int]:
     ext = Path(filename).suffix.lower()
-    if ext not in TRACE_TEXT_EXTENSIONS:
-        return raw_bytes, 0
-    text = raw_bytes.decode("utf-8", errors="replace")
+    if ext not in TRACE_TEXT_EXTENSIONS or b"\x00" in raw_bytes:
+        raise ValueError("unsupported binary member in trace archive")
+    text = raw_bytes.decode("utf-8")
     if ext in {".trace", ".network"}:
         cleaned_text, count = _sanitize_ndjson_text(text, needles)
         return cleaned_text.encode("utf-8"), count
     total = 0
-    if ext == ".json":
+    if ext in {".json", ".stacks"}:
         with contextlib.suppress(json.JSONDecodeError):
             cleaned_json, h_count = strip_sensitive_headers(json.loads(text))
             total += h_count
             text = json.dumps(cleaned_json)
+    elif ext == ".txt":
+        text, h_count = redact_sensitive_log_headers(text)
+        total += h_count
     text, n = redact_text(text, needles)
     return text.encode("utf-8"), total + n
+
+
+def _inspect_zip_records(raw_zip: bytes, *, depth: int = 0) -> list[dict[str, Any]]:
+    if depth > _MAX_ZIP_DEPTH:
+        raise ValueError("zip nesting depth exceeded")
+    records: list[dict[str, Any]] = []
+    with zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zin:
+        for info in zin.infolist():
+            if info.is_dir():
+                continue
+            member_bytes = zin.read(info.filename)
+            ext = Path(info.filename).suffix.lower()
+            if ext in {".trace", ".network"}:
+                text = member_bytes.decode("utf-8", errors="replace")
+                records.extend(_parse_trace_ndjson(text))
+            elif ext == ".zip" or _is_zip_bytes(member_bytes):
+                records.extend(_inspect_zip_records(member_bytes, depth=depth + 1))
+    return records
+
+
+def _rewrite_zip_bytes(
+    raw_zip: bytes, needles: Sequence[str], *, depth: int = 0
+) -> tuple[bytes, int, int]:
+    if depth > _MAX_ZIP_DEPTH:
+        raise ValueError("zip nesting depth exceeded")
+    out_buf = io.BytesIO()
+    total_redactions = 0
+    dropped_images = 0
+    with (
+        zipfile.ZipFile(io.BytesIO(raw_zip), "r") as zin,
+        zipfile.ZipFile(out_buf, "w", compression=zipfile.ZIP_DEFLATED) as zout,
+    ):
+        for info in zin.infolist():
+            if info.is_dir():
+                continue
+            member_bytes = zin.read(info.filename)
+            ext = Path(info.filename).suffix.lower()
+            if ext in IMAGE_EXTENSIONS or _is_image_bytes(member_bytes):
+                dropped_images += 1
+                continue
+            if ext == ".zip" or _is_zip_bytes(member_bytes):
+                inner_bytes, inner_red, inner_imgs = _rewrite_zip_bytes(
+                    member_bytes, needles, depth=depth + 1
+                )
+                total_redactions += inner_red
+                dropped_images += inner_imgs
+                zout.writestr(info.filename, inner_bytes)
+                continue
+            payload, count = _sanitize_trace_member(
+                info.filename, member_bytes, needles
+            )
+            total_redactions += count
+            zout.writestr(info.filename, payload)
+    return out_buf.getvalue(), total_redactions, dropped_images
 
 
 def rewrite_trace_zip(
     src: Path, dst: Path, needles: Sequence[str]
 ) -> TraceRewriteResult:
     """Rewrite a Playwright trace zip: withhold auth traces, drop images, strip headers & needles."""
-    all_records: list[dict[str, Any]] = []
-    with zipfile.ZipFile(src, "r") as zin:
-        infos = zin.infolist()
-        for info in infos:
-            if info.filename.lower().endswith((".trace", ".network")):
-                text = zin.read(info.filename).decode("utf-8", errors="replace")
-                all_records.extend(_parse_trace_ndjson(text))
+    raw_zip = src.read_bytes()
+    all_records = _inspect_zip_records(raw_zip)
+    if has_auth_sequence(all_records):
+        return TraceRewriteResult(written=False, withheld_reason="auth_sequence")
 
-        if has_auth_sequence(all_records):
-            return TraceRewriteResult(written=False, withheld_reason="auth_sequence")
-
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        total_redactions = 0
-        dropped_images = 0
-
-        with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-            for info in infos:
-                if Path(info.filename).suffix.lower() in IMAGE_EXTENSIONS:
-                    dropped_images += 1
-                    continue
-                payload, count = _sanitize_trace_member(
-                    info.filename, zin.read(info.filename), needles
-                )
-                total_redactions += count
-                zout.writestr(info.filename, payload)
-
+    rewritten, total_redactions, dropped_images = _rewrite_zip_bytes(raw_zip, needles)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_bytes(rewritten)
     return TraceRewriteResult(
         written=True,
         redactions=total_redactions,
@@ -1444,30 +1881,81 @@ def _scan_text_blob(
     )
 
 
+def _scan_zip_bytes(
+    label_prefix: str,
+    raw_zip: bytes,
+    needles: Sequence[str],
+    hits: list[str],
+    *,
+    depth: int = 0,
+) -> None:
+    if depth > _MAX_ZIP_DEPTH:
+        hits.append(f"{label_prefix}: zip_depth_exceeded")
+        return
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw_zip), "r")
+    except zipfile.BadZipFile:
+        hits.append(f"{label_prefix}: corrupt_zip")
+        return
+
+    with zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            member_label = f"{label_prefix}!{info.filename}"
+            member_bytes = zf.read(info.filename)
+            ext = Path(info.filename).suffix.lower()
+            if ext in IMAGE_EXTENSIONS or _is_image_bytes(member_bytes):
+                hits.append(f"{member_label}: unexpected_image_in_zip")
+                continue
+            if ext == ".zip" or _is_zip_bytes(member_bytes):
+                _scan_zip_bytes(
+                    member_label, member_bytes, needles, hits, depth=depth + 1
+                )
+                continue
+            if ext not in TRACE_TEXT_EXTENSIONS or b"\x00" in member_bytes:
+                hits.append(f"{member_label}: unsupported_binary_member")
+                continue
+            try:
+                content = member_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                hits.append(f"{member_label}: unsupported_binary_member")
+                continue
+            _scan_text_blob(member_label, content, needles, hits)
+
+
 def scan_tree(root: Path, needles: Sequence[str]) -> list[str]:
-    """Scan every file under root (descending into zips) for needles and generic secret patterns."""
+    """Scan every file under root (recursively descending into zips) for secrets and disallowed binaries."""
     hits: list[str] = []
     if not root.exists():
         return hits
 
+    shots_dir = root / "playwright" / "screenshots"
     for path in sorted(root.rglob("*")):
         if not path.is_file():
             continue
         rel = str(path.relative_to(root))
         ext = path.suffix.lower()
-        if ext in IMAGE_EXTENSIONS:
+        if (
+            ext == ".png"
+            and path.parent == shots_dir
+            and path.name in SCREENSHOT_OWNER_BY_NAME
+        ):
+            if not _validate_clean_png(path):
+                hits.append(f"{rel}: invalid_or_unclean_png")
             continue
-        if ext == ".zip":
-            with zipfile.ZipFile(path, "r") as zf:
-                for info in zf.infolist():
-                    if Path(info.filename).suffix.lower() in IMAGE_EXTENSIONS:
-                        hits.append(f"{rel}!{info.filename}: unexpected_image_in_zip")
-                        continue
-                    content = zf.read(info.filename).decode("utf-8", errors="ignore")
-                    _scan_text_blob(f"{rel}!{info.filename}", content, needles, hits)
-        else:
-            content = path.read_bytes().decode("utf-8", errors="ignore")
-            _scan_text_blob(rel, content, needles, hits)
+        if ext in IMAGE_EXTENSIONS:
+            hits.append(f"{rel}: unexpected_image_file")
+            continue
+        raw_bytes = path.read_bytes()
+        if ext == ".zip" or _is_zip_bytes(raw_bytes):
+            _scan_zip_bytes(rel, raw_bytes, needles, hits, depth=0)
+            continue
+        if ext not in TEXT_EXTENSIONS or b"\x00" in raw_bytes:
+            hits.append(f"{rel}: unsupported_binary_file")
+            continue
+        content = raw_bytes.decode("utf-8", errors="ignore")
+        _scan_text_blob(rel, content, needles, hits)
 
     return hits
 
@@ -1674,21 +2162,82 @@ def write_diagnostic_bootstrap(
     return manifest_path
 
 
+_SAFE_STATIC_IDENTIFIERS: frozenset[str] = frozenset(
+    {
+        *_ALLOWLISTED_STATIC_PATHS,
+        "verification-manifest.json",
+        "SUMMARY.md",
+        "playwright/runtime-errors.json",
+        *(f"playwright/screenshots/{name}" for name in EXPECTED_SCREENSHOTS),
+        *(f"playwright/traces/{slug}" for slug in TRACE_SLUG_BY_TITLE.values()),
+    }
+)
+
+
+def _sanitize_file_identifier(rel: str) -> str:
+    if rel in _SAFE_STATIC_IDENTIFIERS:
+        return rel
+    parts = Path(rel).parts
+    top_dir = (
+        parts[0] if len(parts) > 1 and parts[0] in _KNOWN_DIAGNOSTIC_DIRS else "other"
+    )
+    ext = Path(rel).suffix.lower()
+    safe_ext = ext if ext in _KNOWN_DIAGNOSTIC_EXTS else ""
+    digest = hashlib.sha256(rel.encode("utf-8")).hexdigest()[:12]
+    return f"{top_dir}/file-{digest}{safe_ext}"
+
+
+def _hit_categories(hits: Sequence[str]) -> list[str]:
+    categories: set[str] = set()
+    for hit in hits:
+        _, _, kind = hit.rpartition(": ")
+        if kind.startswith("needle["):
+            categories.add("needle")
+        elif kind:
+            categories.add(kind)
+    return sorted(categories)
+
+
 def _write_finalize_failure(
-    publish: Path, reason: str, files: Sequence[dict[str, Any]] = ()
+    publish: Path,
+    reason: str,
+    files: Sequence[dict[str, Any]] = (),
+    *,
+    needles: Sequence[str] = (),
+    error_type: str | None = None,
+    hit_count: int | None = None,
+    hit_categories: Sequence[str] = (),
 ) -> None:
     diag_dir = publish / "diagnostic"
     diag_dir.mkdir(parents=True, exist_ok=True)
-    _atomic_write_json(
-        diag_dir / "finalize-failure.json",
-        {
+    payload: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "verdict": "fail",
+        "reason": reason,
+        "files": list(files),
+        "created_at": datetime.now(UTC).isoformat(),
+    }
+    if error_type:
+        payload["error_type"] = error_type
+    if hit_count is not None:
+        payload["hit_count"] = hit_count
+    if hit_categories:
+        payload["hit_categories"] = list(hit_categories)
+
+    # Final safety scan on the diagnostic itself so it can never disclose a secret.
+    serialized = json.dumps(payload, indent=2, sort_keys=True)
+    diag_hits: list[str] = []
+    _scan_text_blob("finalize-failure.json", serialized, needles, diag_hits)
+    if diag_hits:
+        payload = {
             "schema_version": SCHEMA_VERSION,
             "verdict": "fail",
-            "reason": reason,
-            "files": list(files),
+            "reason": "diagnostic_redacted",
+            "files": [],
             "created_at": datetime.now(UTC).isoformat(),
-        },
-    )
+        }
+
+    _atomic_write_json(diag_dir / "finalize-failure.json", payload)
 
 
 def _promote(src: Path, dst: Path) -> None:
@@ -1792,35 +2341,113 @@ def _otel_receipt_from_staging(staging: Path) -> dict[str, str]:
     return otel_receipt(spans, run_id).to_dict()
 
 
+def _expected_bundle_run_id(staging: Path) -> tuple[str | None, str | None]:
+    otel_summary = _read_json_if_present(staging / "otel" / "summary.json")
+    cit_verif = _read_json_if_present(
+        staging / "report" / "citation-digest-verification.json"
+    )
+    otel_run_id = (
+        otel_summary.get("run_id")
+        if isinstance(otel_summary, Mapping)
+        and isinstance(otel_summary.get("run_id"), str)
+        and otel_summary["run_id"].strip()
+        else None
+    )
+    cit_run_id = (
+        cit_verif.get("run_id")
+        if isinstance(cit_verif, Mapping)
+        and isinstance(cit_verif.get("run_id"), str)
+        and cit_verif["run_id"].strip()
+        else None
+    )
+    if otel_run_id and cit_run_id and otel_run_id != cit_run_id:
+        return None, (
+            f"bundle run_id mismatch (otel={otel_run_id!r}, citations={cit_run_id!r})"
+        )
+    return otel_run_id or cit_run_id, None
+
+
 def _costs_and_run_receipts(staging: Path) -> dict[str, dict[str, str]]:
     out: dict[str, dict[str, str]] = {}
     costs_data = _read_json_if_present(staging / "snapshots" / "costs.json")
     if costs_data is None:
         out["costs"] = Receipt("missing", "costs snapshot missing").to_dict()
-    elif costs_data.get("http_status", 200) != 200:
-        out["costs"] = Receipt(
-            "fail", f"/api/v1/costs returned HTTP {costs_data.get('http_status')}"
-        ).to_dict()
     else:
-        out["costs"] = Receipt("pass", "/api/v1/costs 200").to_dict()
+        costs_status = costs_data.get("http_status")
+        budget_val = costs_data.get("daily_budget_limit_usd")
+        if not _is_strict_int(costs_status) or costs_status != 200:
+            out["costs"] = Receipt(
+                "fail", f"/api/v1/costs returned HTTP {costs_status!r}"
+            ).to_dict()
+        elif not isinstance(budget_val, str) or not budget_val.strip():
+            out["costs"] = Receipt(
+                "fail", "costs snapshot missing daily_budget_limit_usd"
+            ).to_dict()
+        else:
+            out["costs"] = Receipt("pass", "/api/v1/costs 200").to_dict()
 
     snaps_dir = staging / "snapshots"
     run_snaps = sorted(snaps_dir.glob("run-*.json")) if snaps_dir.is_dir() else []
+    bundle_run_id, binding_err = _expected_bundle_run_id(staging)
+    if binding_err is not None:
+        out["run"] = Receipt("fail", binding_err).to_dict()
+        return out
     if not run_snaps:
         out["run"] = Receipt("missing", "run snapshot missing").to_dict()
+        return out
+    if bundle_run_id is None:
+        out["run"] = Receipt(
+            "fail", "bundle run_id missing from staging records"
+        ).to_dict()
+        return out
+
+    expected_snap = snaps_dir / f"run-{bundle_run_id}.json"
+    if not expected_snap.is_file():
+        out["run"] = Receipt(
+            "fail", f"run snapshot for bundle run_id {bundle_run_id!r} missing"
+        ).to_dict()
+        return out
+
+    run_data = _read_json_if_present(expected_snap)
+    if run_data is None:
+        out["run"] = Receipt("fail", "run snapshot unreadable").to_dict()
     else:
-        run_data = _read_json_if_present(run_snaps[-1])
-        if run_data is None or run_data.get("http_status", 200) != 200:
-            out["run"] = Receipt("fail", "run snapshot unreadable or non-200").to_dict()
+        run_status = run_data.get("http_status")
+        snap_run_id = run_data.get("run_id")
+        if not _is_strict_int(run_status) or run_status != 200:
+            out["run"] = Receipt(
+                "fail", f"run snapshot returned HTTP {run_status!r}"
+            ).to_dict()
+        elif not isinstance(snap_run_id, str) or snap_run_id != bundle_run_id:
+            out["run"] = Receipt(
+                "fail",
+                f"run snapshot run_id={snap_run_id!r} does not match bundle run_id={bundle_run_id!r}",
+            ).to_dict()
         elif run_data.get("status") != "succeeded":
             out["run"] = Receipt(
                 "fail", f"bundle run status={run_data.get('status')!r}"
             ).to_dict()
         else:
-            out["run"] = Receipt(
-                "pass", f"run {run_data.get('run_id', '')} succeeded"
-            ).to_dict()
+            out["run"] = Receipt("pass", f"run {snap_run_id} succeeded").to_dict()
     return out
+
+
+def _evaluate_citations_from_dir(report_dir: Path) -> Receipt:
+    published_report = _read_json_if_present(report_dir / "research-brief.json")
+    if published_report is None:
+        return Receipt("missing", "research-brief.json missing")
+    cit_verif = _read_json_if_present(report_dir / "citation-digest-verification.json")
+    if cit_verif is None:
+        return Receipt("missing", "citation-digest-verification.json missing")
+    if "report" in cit_verif and cit_verif["report"] != published_report:
+        return Receipt(
+            "fail",
+            "published research-brief.json disagrees with citation-digest-verification.json",
+        )
+    excerpts = cit_verif.get("excerpts")
+    html_path = report_dir / "research-brief.html"
+    html_text = html_path.read_text(encoding="utf-8") if html_path.is_file() else None
+    return verify_citations(published_report, excerpts, html_text)
 
 
 def _offline_staging_receipts(
@@ -1830,18 +2457,7 @@ def _offline_staging_receipts(
     alembic_block: dict[str, Any],
 ) -> dict[str, dict[str, str]]:
     receipts: dict[str, dict[str, str]] = {}
-    cit_verif = _read_json_if_present(
-        staging / "report" / "citation-digest-verification.json"
-    )
-    report_json = (cit_verif or {}).get("report") or _read_json_if_present(
-        staging / "report" / "research-brief.json"
-    )
-    excerpts = (
-        (cit_verif or {}).get("excerpts") if isinstance(cit_verif, dict) else None
-    )
-    html_path = staging / "report" / "research-brief.html"
-    html_text = html_path.read_text(encoding="utf-8") if html_path.is_file() else None
-    receipts["citations"] = verify_citations(report_json, excerpts, html_text).to_dict()
+    receipts["citations"] = _evaluate_citations_from_dir(staging / "report").to_dict()
     receipts["browser_runtime"] = browser_runtime_receipt(pw_report).to_dict()
     receipts.update(_costs_and_run_receipts(staging))
     receipts["egress"] = egress_receipt(
@@ -1876,23 +2492,187 @@ def _offline_staging_receipts(
     return receipts
 
 
-def _live_staging_receipts(staging: Path) -> dict[str, dict[str, str]]:
-    receipts: dict[str, dict[str, str]] = {}
-    for live_name in ("live_research", "live_critique", "live_spend"):
-        live_data = _read_json_if_present(staging / "live" / f"{live_name}.json")
-        if live_data is None:
-            receipts[live_name] = Receipt(
-                "missing", f"live/{live_name}.json missing"
-            ).to_dict()
-        else:
-            raw_status = live_data.get("status", "fail")
-            status: Literal["pass", "fail", "missing"] = (
-                raw_status if raw_status in {"pass", "fail", "missing"} else "fail"
+def _spend_run_entry(
+    spend_data: Mapping[str, Any] | None, owner_id: str
+) -> Mapping[str, Any] | None:
+    if not isinstance(spend_data, Mapping):
+        return None
+    runs = spend_data.get("runs")
+    if not isinstance(runs, list):
+        return None
+    for entry in runs:
+        if isinstance(entry, Mapping) and entry.get("owner_id") == owner_id:
+            return entry
+    return None
+
+
+def _check_live_call_accounting(
+    data: Mapping[str, Any],
+    spend_data: Mapping[str, Any] | None,
+    owner_id: str,
+    min_calls: int,
+) -> list[str]:
+    problems: list[str] = []
+    provider_calls = data.get("provider_calls")
+    if not _is_strict_int(provider_calls) or provider_calls < min_calls:
+        problems.append(f"provider_calls={provider_calls!r} (need >= {min_calls})")
+
+    spend_entry = _spend_run_entry(spend_data, owner_id)
+    if spend_entry is not None:
+        call_count = spend_entry.get("call_count")
+        unknown_cnt = spend_entry.get("unknown_call_count")
+        open_cnt = spend_entry.get("open_call_count")
+        if not _is_strict_int(call_count) or call_count < min_calls:
+            problems.append(f"spend entry call_count={call_count!r}")
+        elif _is_strict_int(provider_calls) and call_count != provider_calls:
+            problems.append(
+                f"provider_calls={provider_calls} != spend call_count={call_count}"
             )
-            receipts[live_name] = Receipt(
-                status, str(live_data.get("detail", ""))
-            ).to_dict()
-    return receipts
+        if not _is_strict_int(unknown_cnt) or unknown_cnt != 0:
+            problems.append(f"spend entry unknown_call_count={unknown_cnt!r}")
+        if not _is_strict_int(open_cnt) or open_cnt != 0:
+            problems.append(f"spend entry open_call_count={open_cnt!r}")
+    else:
+        unknown_cnt = data.get("unknown_call_count")
+        open_cnt = data.get("open_call_count")
+        if not _is_strict_int(unknown_cnt) or unknown_cnt != 0:
+            problems.append(f"unknown_call_count={unknown_cnt!r}")
+        if not _is_strict_int(open_cnt) or open_cnt != 0:
+            problems.append(f"open_call_count={open_cnt!r}")
+    return problems
+
+
+def live_research_receipt(
+    data: Mapping[str, Any] | None, spend_data: Mapping[str, Any] | None = None
+) -> Receipt:
+    if not isinstance(data, Mapping):
+        return Receipt("missing", "live/live_research.json missing")
+    problems: list[str] = []
+    for field in ("run_id", "workflow_id", "model", "serving_model"):
+        val = data.get(field)
+        if not isinstance(val, str) or not val.strip():
+            problems.append(f"missing {field}")
+    run_status = data.get("run_status", data.get("status"))
+    if run_status not in {"succeeded", None}:
+        problems.append(f"run status={run_status!r}")
+    if "citation_verified" not in data or data["citation_verified"] not in {
+        True,
+        "none_minted",
+    }:
+        problems.append(f"citation_verified={data.get('citation_verified')!r}")
+    tokens = data.get("tokens")
+    if not _is_strict_int(tokens) or tokens < 0:
+        problems.append(f"tokens={tokens!r}")
+    cost = _parse_decimal(data.get("cost_usd"))
+    if cost is None or cost < 0:
+        problems.append(f"cost_usd={data.get('cost_usd')!r}")
+    run_id = str(data.get("run_id") or "")
+    problems.extend(_check_live_call_accounting(data, spend_data, run_id, min_calls=1))
+    if problems:
+        return Receipt("fail", "; ".join(problems))
+    return Receipt(
+        "pass",
+        f"run {run_id} ({data['serving_model']}): {data['provider_calls']} call(s)",
+    )
+
+
+def live_critique_receipt(
+    data: Mapping[str, Any] | None, spend_data: Mapping[str, Any] | None = None
+) -> Receipt:
+    if not isinstance(data, Mapping):
+        return Receipt("missing", "live/live_critique.json missing")
+    problems: list[str] = []
+    for field in ("critique_id", "model", "serving_model"):
+        val = data.get(field)
+        if not isinstance(val, str) or not val.strip():
+            problems.append(f"missing {field}")
+    if data.get("status") != "succeeded":
+        problems.append(f"critique status={data.get('status')!r}")
+    findings = data.get("findings")
+    if not _is_strict_int(findings) or findings < 1:
+        problems.append(f"findings={findings!r}")
+    tokens = data.get("tokens")
+    if not _is_strict_int(tokens) or tokens < 0:
+        problems.append(f"tokens={tokens!r}")
+    cost = _parse_decimal(data.get("cost_usd"))
+    if cost is None or cost < 0:
+        problems.append(f"cost_usd={data.get('cost_usd')!r}")
+    critique_id = str(data.get("critique_id") or "")
+    problems.extend(
+        _check_live_call_accounting(data, spend_data, critique_id, min_calls=5)
+    )
+    if problems:
+        return Receipt("fail", "; ".join(problems))
+    return Receipt(
+        "pass",
+        f"critique {critique_id} ({data['serving_model']}): {data['provider_calls']} call(s), {findings} finding(s)",
+    )
+
+
+def _check_live_spend_runs(runs: Any) -> list[str]:
+    if not isinstance(runs, list) or not runs:
+        return ["runs list missing or empty"]
+    problems: list[str] = []
+    for idx, entry in enumerate(runs):
+        if not isinstance(entry, Mapping):
+            problems.append(f"runs[{idx}] malformed")
+            continue
+        for key in ("unknown_call_count", "open_call_count"):
+            val = entry.get(key)
+            if not _is_strict_int(val) or val != 0:
+                problems.append(f"runs[{idx}] {key}")
+    return problems
+
+
+def live_spend_receipt(data: Mapping[str, Any] | None) -> Receipt:
+    if not isinstance(data, Mapping):
+        return Receipt("missing", "live/live_spend.json missing")
+    problems: list[str] = []
+    cap = _parse_decimal(data.get("cap_usd"))
+    limit = _parse_decimal(data.get("daily_budget_limit_usd"))
+    spent = _parse_decimal(data.get("total_counted_cost_usd"))
+    if cap is None or cap <= 0:
+        problems.append(f"cap_usd={data.get('cap_usd')!r}")
+    if limit is None or cap is None or limit != cap:
+        problems.append(
+            f"daily_budget_limit_usd={data.get('daily_budget_limit_usd')!r} != cap_usd={data.get('cap_usd')!r}"
+        )
+    if spent is None or spent < 0 or (cap is not None and spent > cap):
+        problems.append(
+            f"total_counted_cost_usd={data.get('total_counted_cost_usd')!r} exceeds cap {data.get('cap_usd')!r}"
+        )
+    for key, min_val, exact in (
+        ("total_counted_tokens", 0, None),
+        ("known_calls", 1, None),
+        ("unknown_calls", 0, 0),
+        ("open_calls", 0, 0),
+    ):
+        val = data.get(key)
+        invalid = (
+            not _is_strict_int(val)
+            or val < min_val
+            or (exact is not None and val != exact)
+        )
+        if invalid:
+            problems.append(f"{key}={val!r}")
+    problems.extend(_check_live_spend_runs(data.get("runs")))
+    if problems:
+        return Receipt("fail", "; ".join(problems))
+    return Receipt(
+        "pass",
+        f"spend {spent} USD <= cap {cap} USD ({data['known_calls']} known calls)",
+    )
+
+
+def _live_staging_receipts(staging: Path) -> dict[str, dict[str, str]]:
+    spend_data = _read_json_if_present(staging / "live" / "live_spend.json")
+    research_data = _read_json_if_present(staging / "live" / "live_research.json")
+    critique_data = _read_json_if_present(staging / "live" / "live_critique.json")
+    return {
+        "live_research": live_research_receipt(research_data, spend_data).to_dict(),
+        "live_critique": live_critique_receipt(critique_data, spend_data).to_dict(),
+        "live_spend": live_spend_receipt(spend_data).to_dict(),
+    }
 
 
 def _build_staging_receipts(
@@ -1927,7 +2707,10 @@ def _list_tree_sizes(root: Path) -> list[dict[str, Any]]:
     if not root.exists():
         return []
     return [
-        {"path": str(p.relative_to(root)), "size": p.stat().st_size}
+        {
+            "path": _sanitize_file_identifier(str(p.relative_to(root))),
+            "size": p.stat().st_size,
+        }
         for p in sorted(root.rglob("*"))
         if p.is_file()
     ]
@@ -1954,13 +2737,16 @@ def _sanitize_allowlisted_files(
             continue
         dst = sanitized_tmp / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
-        if src.suffix.lower() in TEXT_EXTENSIONS:
-            raw_text = src.read_text(encoding="utf-8", errors="replace")
-            redacted, count = redact_text(raw_text, needles)
-            total_redactions += count
-            dst.write_text(redacted, encoding="utf-8")
-        else:
-            shutil.copy2(src, dst)
+        ext = src.suffix.lower()
+        if ext not in TEXT_EXTENSIONS:
+            raise ValueError("unsupported binary allowlisted file")
+        raw_text = src.read_text(encoding="utf-8", errors="replace")
+        if ext in {".log", ".txt"}:
+            raw_text, hdr_count = redact_sensitive_log_headers(raw_text)
+            total_redactions += hdr_count
+        redacted, count = redact_text(raw_text, needles)
+        total_redactions += count
+        dst.write_text(redacted, encoding="utf-8")
     return total_redactions
 
 
@@ -1982,18 +2768,25 @@ def _sanitize_offline_browser_artifacts(
     rt_dst.parent.mkdir(parents=True, exist_ok=True)
     rt_dst.write_text(rt_redacted + "\n", encoding="utf-8")
 
+    pw_by_title = pw_report.by_title() if pw_report.status == "ok" else {}
     shots_src = staging / "playwright" / "screenshots"
     shots_dst = sanitized_tmp / "playwright" / "screenshots"
-    expected_shot_set = set(EXPECTED_SCREENSHOTS)
     if shots_src.is_dir():
         for shot in sorted(shots_src.iterdir()):
             if not shot.is_file():
                 continue
-            if shot.name in expected_shot_set:
-                shots_dst.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(shot, shots_dst / shot.name)
-            else:
+            owner_title = SCREENSHOT_OWNER_BY_NAME.get(shot.name)
+            if owner_title is None:
                 withheld.append(f"playwright/screenshots/{shot.name}: not_allowlisted")
+                continue
+            owner_spec = pw_by_title.get(owner_title)
+            if owner_spec is None or owner_spec.status != "passed":
+                withheld.append(
+                    f"playwright/screenshots/{shot.name}: untrusted_capture"
+                )
+                continue
+            if not _reencode_clean_png(shot, shots_dst / shot.name):
+                withheld.append(f"playwright/screenshots/{shot.name}: invalid_image")
 
     traces_dst = sanitized_tmp / "playwright" / "traces"
     for slug, trace_src in sorted(
@@ -2041,8 +2834,11 @@ def _write_manifest_and_promote(
         shutil.rmtree(sanitized_tmp)
         _write_finalize_failure(
             publish,
-            f"secret scan failed on manifest/summary: {', '.join(meta_hits)}",
+            "meta_secret_scan_failed",
             files=files_info,
+            needles=needles,
+            hit_count=len(meta_hits),
+            hit_categories=_hit_categories(meta_hits),
         )
         return 4
 
@@ -2054,16 +2850,19 @@ def _validate_finalize_preconditions(
     staging: Path, publish: Path, tier: str
 ) -> str | None:
     if tier not in REQUIRED:
-        return f"unknown tier: {tier}"
+        return "unknown_tier"
     bundle_dst = publish / "bundle"
     if bundle_dst.exists():
-        return f"publish/bundle already exists at {bundle_dst}"
+        return "publish_bundle_already_exists"
     control_needle_file = staging / "needles" / "control.txt"
-    if (
-        not control_needle_file.is_file()
-        or not control_needle_file.read_text(encoding="utf-8").strip()
-    ):
-        return "missing or empty staging/needles/control.txt"
+    if not control_needle_file.is_file():
+        return "missing_control_needle"
+    try:
+        content = control_needle_file.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return "needle_read_error"
+    if not content:
+        return "missing_control_needle"
     return None
 
 
@@ -2104,6 +2903,10 @@ def _finalize_inner(
             staging, sanitized_tmp, pw_report, needles
         )
         total_redactions += bw_redactions
+        # Verify citations against the sanitized report files that will be published.
+        receipts["citations"] = _evaluate_citations_from_dir(
+            sanitized_tmp / "report"
+        ).to_dict()
 
     hits = scan_tree(sanitized_tmp, needles)
     if hits:
@@ -2111,8 +2914,11 @@ def _finalize_inner(
         shutil.rmtree(sanitized_tmp)
         _write_finalize_failure(
             publish,
-            f"secret scan failed on sanitized tree ({len(hits)} hit(s)): {', '.join(hits[:10])}",
+            "secret_scan_failed",
             files=files_info,
+            needles=needles,
+            hit_count=len(hits),
+            hit_categories=_hit_categories(hits),
         )
         return 4
 
@@ -2187,8 +2993,9 @@ def finalize(
             shutil.rmtree(sanitized_tmp, ignore_errors=True)
         _write_finalize_failure(
             publish,
-            f"packaging error ({exc.__class__.__name__}): {exc}",
+            "packaging_error",
             files=files_info,
+            error_type=exc.__class__.__name__,
         )
         return 4
     else:
@@ -2461,15 +3268,17 @@ async def _wait_for_run_and_claims(
 ) -> None:
     deadline = time.monotonic() + 90.0
     run_body: dict[str, Any] = {}
+    last_status = 0
     while time.monotonic() < deadline:
         r = await client.get(f"/api/v1/runs/{run_id}", headers=auth_headers)
+        last_status = r.status_code
         if r.status_code == 200:
             run_body = r.json()
             if run_body.get("status") in {"succeeded", "failed", "cancelled"}:
                 break
         await asyncio.sleep(0.5)
     (staging / "snapshots" / f"run-{run_id}.json").write_text(
-        json.dumps({"http_status": 200, **run_body}, indent=2) + "\n",
+        json.dumps({"http_status": last_status, **run_body}, indent=2) + "\n",
         encoding="utf-8",
     )
 
