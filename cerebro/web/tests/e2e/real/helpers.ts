@@ -158,6 +158,13 @@ function decodeJwtOrganizationId(token: string): string {
   return claims.organization_id;
 }
 
+export function buildRegistrationPassword(): string {
+  // Interleave hex chars with 'x' (non-adjacent to [0-9a-f] in ASCII) so backend
+  // sequential, repeating, and common-pattern checks cannot reject generated passwords.
+  const interleaved = [...crypto.randomBytes(4).toString('hex')].join('x');
+  return `RealPw9!${interleaved}`;
+}
+
 export async function registerAccount(
   prefix: string,
   targetBackendUrl = backendUrl,
@@ -165,7 +172,7 @@ export async function registerAccount(
   const suffix = crypto.randomBytes(4).toString('hex');
   const email = `${prefix}_${suffix}@example.com`;
   const username = `${prefix}_${suffix}`;
-  const password = `RealPw9!${crypto.randomBytes(4).toString('hex')}`;
+  const password = buildRegistrationPassword();
   recordSecret(password);
 
   const response = await fetch(`${targetBackendUrl}/api/v1/auth/register`, {
