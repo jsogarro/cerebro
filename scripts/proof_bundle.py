@@ -257,6 +257,7 @@ _ALLOWLISTED_STATIC_PATHS: tuple[str, ...] = (
 )
 
 _PACKAGING_ERRORS = (
+    ImportError,
     OSError,
     ValueError,
     KeyError,
@@ -265,6 +266,7 @@ _PACKAGING_ERRORS = (
     subprocess.SubprocessError,
     shutil.Error,
 )
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 @dataclass(frozen=True)
@@ -303,8 +305,16 @@ OFFLINE_SUBSYSTEM_SPECS: tuple[SubsystemSpec, ...] = (
             "tests.e2e.journeys.test_j2_tenant_isolation.test_run_evidence_hides_another_organizations_run",
             "tests.e2e.journeys.test_j2_tenant_isolation.test_evidence_reads_are_scoped_to_the_callers_organization",
             "tests.e2e.journeys.test_j2_tenant_isolation.test_row_level_security_hides_rows_from_a_non_owner_role",
-            "tests.e2e.journeys.test_j2_tenant_isolation.test_run_read_route_is_served_and_isolated",
-            "tests.e2e.journeys.test_j2_tenant_isolation.test_a_tenant_user_cannot_read_global_audit_or_alerts",
+            "tests.e2e.journeys.test_j2_tenant_isolation.test_run_read_route_is_served_and_isolated[runs]",
+            "tests.e2e.journeys.test_j2_tenant_isolation.test_run_read_route_is_served_and_isolated[detail]",
+            "tests.e2e.journeys.test_j2_tenant_isolation.test_run_read_route_is_served_and_isolated[tasks]",
+            "tests.e2e.journeys.test_j2_tenant_isolation.test_run_read_route_is_served_and_isolated[evidence]",
+            "tests.e2e.journeys.test_j2_tenant_isolation.test_run_read_route_is_served_and_isolated[evidence-excerpt]",
+            "tests.e2e.journeys.test_j2_tenant_isolation.test_run_read_route_is_served_and_isolated[artifacts]",
+            "tests.e2e.journeys.test_j2_tenant_isolation.test_run_read_route_is_served_and_isolated[evaluations]",
+            "tests.e2e.journeys.test_j2_tenant_isolation.test_run_read_route_is_served_and_isolated[event-history]",
+            "tests.e2e.journeys.test_j2_tenant_isolation.test_a_tenant_user_cannot_read_global_audit_or_alerts[/api/v1/admin/alerts]",
+            "tests.e2e.journeys.test_j2_tenant_isolation.test_a_tenant_user_cannot_read_global_audit_or_alerts[/api/v1/admin/audit-events]",
             "tests.e2e.journeys.test_j2_tenant_isolation.test_documents_listing_is_served",
             "tests.e2e.journeys.test_j2_tenant_isolation.test_memory_is_invisible_across_organizations",
         ),
@@ -824,15 +834,22 @@ def _parse_json_dict(raw: str) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-def _decode_attachment_json(att: Mapping[str, Any]) -> dict[str, Any] | None:
+def _decode_inline_attachment_json(att: Mapping[str, Any]) -> dict[str, Any] | None:
     body = att.get("body")
-    if isinstance(body, str):
-        with contextlib.suppress(ValueError, UnicodeDecodeError):
-            decoded = base64.b64decode(body, validate=True).decode("utf-8")
-            parsed = _parse_json_dict(decoded)
-            if parsed is not None:
-                return parsed
-        return _parse_json_dict(body)
+    if not isinstance(body, str):
+        return None
+    with contextlib.suppress(ValueError, UnicodeDecodeError):
+        decoded = base64.b64decode(body, validate=True).decode("utf-8")
+        parsed = _parse_json_dict(decoded)
+        if parsed is not None:
+            return parsed
+    return _parse_json_dict(body)
+
+
+def _decode_attachment_json(att: Mapping[str, Any]) -> dict[str, Any] | None:
+    parsed = _decode_inline_attachment_json(att)
+    if parsed is not None:
+        return parsed
     att_path = att.get("path")
     if isinstance(att_path, str):
         return _read_json_if_present(Path(att_path))
@@ -840,10 +857,7 @@ def _decode_attachment_json(att: Mapping[str, Any]) -> dict[str, Any] | None:
 
 
 def _matches_pytest_identity(case: JUnitCase, identity: str) -> bool:
-    full = case.full_name
-    base_name = case.name.split("[", 1)[0]
-    base_full = f"{case.classname}.{base_name}" if case.classname else base_name
-    return identity in {full, base_full}
+    return case.full_name == identity
 
 
 def classify_subsystems(
@@ -1115,16 +1129,22 @@ def _validate_clean_png(path: Path) -> bool:
             if img.format != "PNG" or img.width < 1 or img.height < 1:
                 return False
             img.load()
-    except (OSError, ValueError, SyntaxError, EOFError, UnidentifiedImageError):
+    except (
+        OSError,
+        ValueError,
+        SyntaxError,
+        EOFError,
+        UnidentifiedImageError,
+        Image.DecompressionBombError,
+    ):
         return False
     return True
 
 
-def _reencode_clean_png(src: Path, dst: Path) -> bool:
+def _reencode_clean_png_bytes(raw: bytes, dst: Path) -> bool:
     from PIL import Image, UnidentifiedImageError
 
     try:
-        raw = src.read_bytes()
         with Image.open(io.BytesIO(raw)) as img:
             if img.format != "PNG" or img.width < 1 or img.height < 1:
                 return False
@@ -1134,11 +1154,26 @@ def _reencode_clean_png(src: Path, dst: Path) -> bool:
             clean = Image.frombytes(converted.mode, converted.size, converted.tobytes())
             dst.parent.mkdir(parents=True, exist_ok=True)
             clean.save(dst, format="PNG")
-    except (OSError, ValueError, SyntaxError, EOFError, UnidentifiedImageError):
+    except (
+        OSError,
+        ValueError,
+        SyntaxError,
+        EOFError,
+        UnidentifiedImageError,
+        Image.DecompressionBombError,
+    ):
         with contextlib.suppress(OSError):
             dst.unlink()
         return False
     return _validate_clean_png(dst)
+
+
+def _reencode_clean_png(src: Path, dst: Path) -> bool:
+    try:
+        raw = src.read_bytes()
+    except OSError:
+        return False
+    return _reencode_clean_png_bytes(raw, dst)
 
 
 def _parse_opener_failures(
@@ -1532,7 +1567,12 @@ def load_needles(needles_dir: Path, *, extra_needles: Sequence[str] = ()) -> lis
     if needles_dir.exists():
         if not needles_dir.is_dir():
             raise OSError(f"needles path is not a directory: {needles_dir.name}")
-        for path in sorted(needles_dir.glob("*.txt")):
+        with os.scandir(needles_dir) as entries:
+            txt_paths = sorted(
+                (Path(entry.path) for entry in entries if entry.name.endswith(".txt")),
+                key=lambda p: p.name,
+            )
+        for path in txt_paths:
             raw.extend(
                 line.strip()
                 for line in path.read_text(encoding="utf-8").splitlines()
@@ -1793,6 +1833,17 @@ def _sanitize_trace_member(
     return text.encode("utf-8"), total + n
 
 
+def _classify_zip_member(
+    filename: str, member_bytes: bytes
+) -> Literal["image", "zip", "text"]:
+    ext = Path(filename).suffix.lower()
+    if ext in IMAGE_EXTENSIONS or _is_image_bytes(member_bytes):
+        return "image"
+    if ext == ".zip" or _is_zip_bytes(member_bytes):
+        return "zip"
+    return "text"
+
+
 def _inspect_zip_records(raw_zip: bytes, *, depth: int = 0) -> list[dict[str, Any]]:
     if depth > _MAX_ZIP_DEPTH:
         raise ValueError("zip nesting depth exceeded")
@@ -1802,12 +1853,14 @@ def _inspect_zip_records(raw_zip: bytes, *, depth: int = 0) -> list[dict[str, An
             if info.is_dir():
                 continue
             member_bytes = zin.read(info.filename)
-            ext = Path(info.filename).suffix.lower()
-            if ext in {".trace", ".network"}:
+            kind = _classify_zip_member(info.filename, member_bytes)
+            if kind == "image":
+                continue
+            if kind == "zip":
+                records.extend(_inspect_zip_records(member_bytes, depth=depth + 1))
+            elif Path(info.filename).suffix.lower() in {".trace", ".network"}:
                 text = member_bytes.decode("utf-8", errors="replace")
                 records.extend(_parse_trace_ndjson(text))
-            elif ext == ".zip" or _is_zip_bytes(member_bytes):
-                records.extend(_inspect_zip_records(member_bytes, depth=depth + 1))
     return records
 
 
@@ -1827,11 +1880,11 @@ def _rewrite_zip_bytes(
             if info.is_dir():
                 continue
             member_bytes = zin.read(info.filename)
-            ext = Path(info.filename).suffix.lower()
-            if ext in IMAGE_EXTENSIONS or _is_image_bytes(member_bytes):
+            kind = _classify_zip_member(info.filename, member_bytes)
+            if kind == "image":
                 dropped_images += 1
                 continue
-            if ext == ".zip" or _is_zip_bytes(member_bytes):
+            if kind == "zip":
                 inner_bytes, inner_red, inner_imgs = _rewrite_zip_bytes(
                     member_bytes, needles, depth=depth + 1
                 )
@@ -1904,15 +1957,16 @@ def _scan_zip_bytes(
                 continue
             member_label = f"{label_prefix}!{info.filename}"
             member_bytes = zf.read(info.filename)
-            ext = Path(info.filename).suffix.lower()
-            if ext in IMAGE_EXTENSIONS or _is_image_bytes(member_bytes):
+            kind = _classify_zip_member(info.filename, member_bytes)
+            if kind == "image":
                 hits.append(f"{member_label}: unexpected_image_in_zip")
                 continue
-            if ext == ".zip" or _is_zip_bytes(member_bytes):
+            if kind == "zip":
                 _scan_zip_bytes(
                     member_label, member_bytes, needles, hits, depth=depth + 1
                 )
                 continue
+            ext = Path(info.filename).suffix.lower()
             if ext not in TRACE_TEXT_EXTENSIONS or b"\x00" in member_bytes:
                 hits.append(f"{member_label}: unsupported_binary_member")
                 continue
@@ -1924,6 +1978,10 @@ def _scan_zip_bytes(
             _scan_text_blob(member_label, content, needles, hits)
 
 
+def _raise_os_error(exc: OSError) -> None:
+    raise exc
+
+
 def scan_tree(root: Path, needles: Sequence[str]) -> list[str]:
     """Scan every file under root (recursively descending into zips) for secrets and disallowed binaries."""
     hits: list[str] = []
@@ -1931,7 +1989,12 @@ def scan_tree(root: Path, needles: Sequence[str]) -> list[str]:
         return hits
 
     shots_dir = root / "playwright" / "screenshots"
-    for path in sorted(root.rglob("*")):
+    file_paths: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_raise_os_error):
+        dirnames.sort()
+        file_paths.extend(Path(dirpath) / name for name in sorted(filenames))
+
+    for path in sorted(file_paths):
         if not path.is_file():
             continue
         rel = str(path.relative_to(root))
@@ -2495,15 +2558,17 @@ def _offline_staging_receipts(
 def _spend_run_entry(
     spend_data: Mapping[str, Any] | None, owner_id: str
 ) -> Mapping[str, Any] | None:
-    if not isinstance(spend_data, Mapping):
+    if not isinstance(spend_data, Mapping) or not owner_id:
         return None
     runs = spend_data.get("runs")
     if not isinstance(runs, list):
         return None
-    for entry in runs:
-        if isinstance(entry, Mapping) and entry.get("owner_id") == owner_id:
-            return entry
-    return None
+    matches = [
+        entry
+        for entry in runs
+        if isinstance(entry, Mapping) and entry.get("owner_id") == owner_id
+    ]
+    return matches[0] if len(matches) == 1 else None
 
 
 def _check_live_call_accounting(
@@ -2517,28 +2582,28 @@ def _check_live_call_accounting(
     if not _is_strict_int(provider_calls) or provider_calls < min_calls:
         problems.append(f"provider_calls={provider_calls!r} (need >= {min_calls})")
 
+    if not owner_id:
+        problems.append("missing owner_id for spend corroboration")
+        return problems
+
     spend_entry = _spend_run_entry(spend_data, owner_id)
-    if spend_entry is not None:
-        call_count = spend_entry.get("call_count")
-        unknown_cnt = spend_entry.get("unknown_call_count")
-        open_cnt = spend_entry.get("open_call_count")
-        if not _is_strict_int(call_count) or call_count < min_calls:
-            problems.append(f"spend entry call_count={call_count!r}")
-        elif _is_strict_int(provider_calls) and call_count != provider_calls:
-            problems.append(
-                f"provider_calls={provider_calls} != spend call_count={call_count}"
-            )
-        if not _is_strict_int(unknown_cnt) or unknown_cnt != 0:
-            problems.append(f"spend entry unknown_call_count={unknown_cnt!r}")
-        if not _is_strict_int(open_cnt) or open_cnt != 0:
-            problems.append(f"spend entry open_call_count={open_cnt!r}")
-    else:
-        unknown_cnt = data.get("unknown_call_count")
-        open_cnt = data.get("open_call_count")
-        if not _is_strict_int(unknown_cnt) or unknown_cnt != 0:
-            problems.append(f"unknown_call_count={unknown_cnt!r}")
-        if not _is_strict_int(open_cnt) or open_cnt != 0:
-            problems.append(f"open_call_count={open_cnt!r}")
+    if spend_entry is None:
+        problems.append(f"missing corroborating spend entry for owner_id={owner_id!r}")
+        return problems
+
+    call_count = spend_entry.get("call_count")
+    unknown_cnt = spend_entry.get("unknown_call_count")
+    open_cnt = spend_entry.get("open_call_count")
+    if not _is_strict_int(call_count) or call_count < min_calls:
+        problems.append(f"spend entry call_count={call_count!r}")
+    elif _is_strict_int(provider_calls) and call_count != provider_calls:
+        problems.append(
+            f"provider_calls={provider_calls} != spend call_count={call_count}"
+        )
+    if not _is_strict_int(unknown_cnt) or unknown_cnt != 0:
+        problems.append(f"spend entry unknown_call_count={unknown_cnt!r}")
+    if not _is_strict_int(open_cnt) or open_cnt != 0:
+        problems.append(f"spend entry open_call_count={open_cnt!r}")
     return problems
 
 
@@ -2553,7 +2618,7 @@ def live_research_receipt(
         if not isinstance(val, str) or not val.strip():
             problems.append(f"missing {field}")
     run_status = data.get("run_status", data.get("status"))
-    if run_status not in {"succeeded", None}:
+    if run_status != "succeeded":
         problems.append(f"run status={run_status!r}")
     if "citation_verified" not in data or data["citation_verified"] not in {
         True,
@@ -2613,10 +2678,21 @@ def _check_live_spend_runs(runs: Any) -> list[str]:
     if not isinstance(runs, list) or not runs:
         return ["runs list missing or empty"]
     problems: list[str] = []
+    seen_owners: set[str] = set()
     for idx, entry in enumerate(runs):
         if not isinstance(entry, Mapping):
             problems.append(f"runs[{idx}] malformed")
             continue
+        owner_id = entry.get("owner_id")
+        if not isinstance(owner_id, str) or not owner_id.strip():
+            problems.append(f"runs[{idx}] missing owner_id")
+        elif owner_id in seen_owners:
+            problems.append(f"runs[{idx}] duplicate owner_id={owner_id!r}")
+        else:
+            seen_owners.add(owner_id)
+        call_count = entry.get("call_count")
+        if not _is_strict_int(call_count) or call_count < 1:
+            problems.append(f"runs[{idx}] call_count={call_count!r}")
         for key in ("unknown_call_count", "open_call_count"):
             val = entry.get(key)
             if not _is_strict_int(val) or val != 0:
@@ -2750,6 +2826,89 @@ def _sanitize_allowlisted_files(
     return total_redactions
 
 
+def _normalize_screenshot_name(raw_name: Any) -> str | None:
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        return None
+    name = raw_name.strip()
+    return name if name.endswith(".png") else f"{name}.png"
+
+
+def _extract_screenshot_digests_from_payload(
+    payload: Mapping[str, Any],
+) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    single_name = _normalize_screenshot_name(
+        payload.get("name", payload.get("filename"))
+    )
+    single_sha = payload.get("sha256")
+    if (
+        single_name is not None
+        and isinstance(single_sha, str)
+        and _SHA256_HEX_RE.fullmatch(single_sha)
+    ):
+        out.append((single_name, single_sha.lower()))
+
+    screenshots = payload.get("screenshots")
+    if isinstance(screenshots, Mapping):
+        for k, v in screenshots.items():
+            norm = _normalize_screenshot_name(k)
+            if norm is not None and isinstance(v, str) and _SHA256_HEX_RE.fullmatch(v):
+                out.append((norm, v.lower()))
+    elif isinstance(screenshots, list):
+        for item in screenshots:
+            if not isinstance(item, Mapping):
+                continue
+            norm = _normalize_screenshot_name(item.get("name", item.get("filename")))
+            sha = item.get("sha256")
+            if (
+                norm is not None
+                and isinstance(sha, str)
+                and _SHA256_HEX_RE.fullmatch(sha)
+            ):
+                out.append((norm, sha.lower()))
+    return out
+
+
+def _expected_screenshot_digest(
+    spec: PlaywrightSpecResult, shot_name: str
+) -> str | None:
+    stem = Path(shot_name).stem
+    receipt_names = {
+        "screenshot-receipt",
+        "screenshot-digests",
+        f"screenshot-receipt:{shot_name}",
+        f"screenshot-receipt:{stem}",
+    }
+    png_names = {
+        shot_name,
+        stem,
+        f"screenshot:{shot_name}",
+        f"screenshot:{stem}",
+    }
+    digests: list[str] = []
+    for att in spec.attachments:
+        att_name = att.get("name")
+        if att_name in receipt_names:
+            payload = _decode_inline_attachment_json(att)
+            if payload is not None:
+                digests.extend(
+                    sha
+                    for name, sha in _extract_screenshot_digests_from_payload(payload)
+                    if name == shot_name
+                )
+        elif (
+            att.get("contentType") == "image/png"
+            and att_name in png_names
+            and isinstance(att.get("body"), str)
+        ):
+            with contextlib.suppress(ValueError):
+                raw_png = base64.b64decode(att["body"], validate=True)
+                digests.append(hashlib.sha256(raw_png).hexdigest())
+
+    unique = set(digests)
+    return next(iter(unique)) if len(unique) == 1 else None
+
+
 def _sanitize_offline_browser_artifacts(
     staging: Path,
     sanitized_tmp: Path,
@@ -2785,7 +2944,17 @@ def _sanitize_offline_browser_artifacts(
                     f"playwright/screenshots/{shot.name}: untrusted_capture"
                 )
                 continue
-            if not _reencode_clean_png(shot, shots_dst / shot.name):
+            expected_digest = _expected_screenshot_digest(owner_spec, shot.name)
+            if expected_digest is None:
+                withheld.append(
+                    f"playwright/screenshots/{shot.name}: untrusted_capture"
+                )
+                continue
+            raw_shot = shot.read_bytes()
+            if hashlib.sha256(raw_shot).hexdigest() != expected_digest:
+                withheld.append(f"playwright/screenshots/{shot.name}: digest_mismatch")
+                continue
+            if not _reencode_clean_png_bytes(raw_shot, shots_dst / shot.name):
                 withheld.append(f"playwright/screenshots/{shot.name}: invalid_image")
 
     traces_dst = sanitized_tmp / "playwright" / "traces"

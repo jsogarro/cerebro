@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import shutil
@@ -131,6 +132,7 @@ def _build_green_staging(
     write_control_needle: bool = True,
     python_cases: list[dict[str, str]] | None = None,
     pw_overrides: dict[str, dict[str, Any]] | None = None,
+    screenshot_bytes: dict[str, bytes] | None = None,
 ) -> tuple[Path, Path]:
     staging = run_dir / "staging"
     publish = run_dir / "publish"
@@ -157,6 +159,20 @@ def _build_green_staging(
         encoding="utf-8",
     )
 
+    # Screenshots (built before Playwright JSON so each spec records approved capture digests)
+    shots_dir = staging / "playwright" / "screenshots"
+    shots_dir.mkdir(parents=True, exist_ok=True)
+    clean_png = _png_bytes_with_optional_metadata()
+    shot_overrides = screenshot_bytes or {}
+    digests_by_owner: dict[str, dict[str, str]] = {}
+    for shot in pb.EXPECTED_SCREENSHOTS:
+        raw_png = shot_overrides.get(shot, clean_png)
+        (shots_dir / shot).write_bytes(raw_png)
+        owner = pb.SCREENSHOT_OWNER_BY_NAME[shot]
+        digests_by_owner.setdefault(owner, {})[shot] = hashlib.sha256(
+            raw_png
+        ).hexdigest()
+
     # JUnit + Playwright JSON
     _write_junit(
         staging / "junit" / "python-e2e.xml",
@@ -166,17 +182,26 @@ def _build_green_staging(
         '<?xml version="1.0"?><testsuites><testsuite name="pw" tests="11" failures="0" errors="0" skipped="0"/></testsuites>',
         encoding="utf-8",
     )
-    _write_playwright_json(
-        staging / "playwright" / "results.json",
-        _green_playwright_payload(overrides=pw_overrides),
-    )
-
-    # Screenshots
-    shots_dir = staging / "playwright" / "screenshots"
-    shots_dir.mkdir(parents=True, exist_ok=True)
-    clean_png = _png_bytes_with_optional_metadata()
-    for shot in pb.EXPECTED_SCREENSHOTS:
-        (shots_dir / shot).write_bytes(clean_png)
+    pw_payload = _green_playwright_payload(overrides=pw_overrides)
+    explicit_attachment_titles = {
+        title for title, ov in (pw_overrides or {}).items() if "attachments" in ov
+    }
+    for suite in pw_payload["suites"]:
+        for spec in suite["specs"]:
+            title = spec["title"]
+            if title in explicit_attachment_titles:
+                continue
+            owned_digests = digests_by_owner.get(title)
+            if not owned_digests:
+                continue
+            spec["tests"][0]["results"][0]["attachments"].append(
+                {
+                    "name": "screenshot-receipt",
+                    "contentType": "application/json",
+                    "body": _b64_json({"screenshots": owned_digests}),
+                }
+            )
+    _write_playwright_json(staging / "playwright" / "results.json", pw_payload)
 
     # Traces (5 clean must-publish, 4 auth-sequence)
     traces_dir = staging / "playwright" / "traces"
@@ -1025,20 +1050,75 @@ def _png_bytes_with_optional_metadata(secret_text: str | None = None) -> bytes:
     return buf.getvalue()
 
 
+def _secret_free_trace_members(
+    extra: dict[str, bytes | str] | None = None,
+) -> dict[str, bytes | str]:
+    members: dict[str, bytes | str] = {
+        "trace.trace": json.dumps(
+            {
+                "type": "before",
+                "callId": "call@1",
+                "apiName": "page.goto",
+                "params": {"url": "http://127.0.0.1:15173/app/costs"},
+            }
+        )
+        + "\n",
+        "trace.network": json.dumps(
+            {
+                "type": "resource-snapshot",
+                "snapshot": {
+                    "request": {
+                        "method": "GET",
+                        "url": "http://127.0.0.1:18000/api/v1/costs",
+                        "headers": [{"name": "Accept", "value": "application/json"}],
+                    },
+                    "response": {"status": 200, "headers": []},
+                },
+            }
+        )
+        + "\n",
+    }
+    if extra:
+        members.update(extra)
+    return members
+
+
 def test_zip_scan_catches_unredacted_nested_resource_when_redaction_is_disabled(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Designated M5 test: redaction disabled, ZIP scanning must catch credential and exit 4."""
-    staging, publish = _build_green_staging(tmp_path)
+    """Designated M5 test: nested JSON resource is the sole secret source when redaction is disabled."""
     costs_slug = pb.TRACE_SLUG_BY_TITLE[pb.COSTS_SEEDED_IDENTITY]
-    _make_trace_zip(
-        staging / "playwright" / "traces" / costs_slug,
-        _clean_trace_members(
-            {"resources/deadbeef.json": json.dumps({"pat": SYNTH_PAT})}
-        ),
-    )
     monkeypatch.setattr(pb, "redact_text", lambda text, _needles: (text, 0))
-    monkeypatch.setattr(pb, "strip_sensitive_headers", lambda rec: (rec, 0))
+
+    # Negative control: identical secret-free traces with redaction disabled must finalize cleanly.
+    ctrl_staging, ctrl_publish = _build_green_staging(tmp_path / "control")
+    for title in pb.MUST_PUBLISH_TRACE_IDENTITIES:
+        slug = pb.TRACE_SLUG_BY_TITLE[title]
+        _make_trace_zip(
+            ctrl_staging / "playwright" / "traces" / slug,
+            _secret_free_trace_members(),
+        )
+    ctrl_rc = pb.finalize(
+        ctrl_staging,
+        ctrl_publish,
+        tier="offline",
+        opener_fn=lambda _p: (True, "ok"),
+    )
+    assert ctrl_rc == 0
+
+    # Target: only resources/deadbeef.json inside costs trace contains a secret.
+    staging, publish = _build_green_staging(tmp_path / "target")
+    for title in pb.MUST_PUBLISH_TRACE_IDENTITIES:
+        slug = pb.TRACE_SLUG_BY_TITLE[title]
+        extra = (
+            {"resources/deadbeef.json": json.dumps({"pat": SYNTH_PAT})}
+            if slug == costs_slug
+            else None
+        )
+        _make_trace_zip(
+            staging / "playwright" / "traces" / slug,
+            _secret_free_trace_members(extra),
+        )
 
     rc = pb.finalize(
         staging,
@@ -1048,7 +1128,10 @@ def test_zip_scan_catches_unredacted_nested_resource_when_redaction_is_disabled(
     )
     assert rc == 4
     assert not (publish / "bundle").exists()
-    assert (publish / "diagnostic" / "finalize-failure.json").is_file()
+    failure_path = publish / "diagnostic" / "finalize-failure.json"
+    assert failure_path.is_file()
+    failure = json.loads(failure_path.read_text(encoding="utf-8"))
+    assert failure["reason"] == "secret_scan_failed"
     assert pb.select_upload_dir(publish) == publish / "diagnostic"
 
 
@@ -1269,14 +1352,13 @@ def test_failure_diagnostic_never_discloses_member_names_paths_or_exception_text
 def test_screenshots_are_reencoded_without_metadata_and_invalid_or_untrusted_withheld(
     tmp_path: Path,
 ) -> None:
-    # 1. Valid PNG with credential in PNG tEXt metadata chunk must be re-encoded without metadata
-    staging1, publish1 = _build_green_staging(tmp_path / "meta")
-    shots1 = staging1 / "playwright" / "screenshots"
-    clean_png = _png_bytes_with_optional_metadata()
-    for name in pb.EXPECTED_SCREENSHOTS:
-        (shots1 / name).write_bytes(clean_png)
-    (shots1 / "costs.png").write_bytes(
-        _png_bytes_with_optional_metadata(f"leaked={SYNTH_PASSWORD}")
+    # 1. Valid PNG with credential in PNG tEXt metadata chunk recorded by capture
+    # must be re-encoded without metadata
+    staging1, publish1 = _build_green_staging(
+        tmp_path / "meta",
+        screenshot_bytes={
+            "costs.png": _png_bytes_with_optional_metadata(f"leaked={SYNTH_PASSWORD}")
+        },
     )
     rc1 = pb.finalize(
         staging1, publish1, tier="offline", opener_fn=lambda _p: (True, "ok")
@@ -1288,12 +1370,11 @@ def test_screenshots_are_reencoded_without_metadata_and_invalid_or_untrusted_wit
     assert SYNTH_PASSWORD.encode("utf-8") not in pub_costs_png
     assert b"tEXt" not in pub_costs_png
 
-    # 2. Truncated 8-byte PNG must be withheld and fail browser_artifacts
-    staging2, publish2 = _build_green_staging(tmp_path / "truncated")
-    shots2 = staging2 / "playwright" / "screenshots"
-    for name in pb.EXPECTED_SCREENSHOTS:
-        (shots2 / name).write_bytes(clean_png)
-    (shots2 / "costs.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+    # 2. Truncated 8-byte PNG (even when recorded in capture) must be withheld and fail browser_artifacts
+    staging2, publish2 = _build_green_staging(
+        tmp_path / "truncated",
+        screenshot_bytes={"costs.png": b"\x89PNG\r\n\x1a\n"},
+    )
     rc2 = pb.finalize(
         staging2, publish2, tier="offline", opener_fn=lambda _p: (True, "ok")
     )
@@ -1305,7 +1386,10 @@ def test_screenshots_are_reencoded_without_metadata_and_invalid_or_untrusted_wit
         (publish2 / "bundle" / "verification-manifest.json").read_text(encoding="utf-8")
     )
     assert manifest2["receipts"]["browser_artifacts"]["status"] == "fail"
-    assert any("costs.png" in item for item in manifest2["sanitization"]["withheld"])
+    assert (
+        "playwright/screenshots/costs.png: invalid_image"
+        in manifest2["sanitization"]["withheld"]
+    )
 
     # 3. Screenshot whose owning Playwright spec failed must be withheld as untrusted
     staging3, publish3 = _build_green_staging(
@@ -1317,9 +1401,6 @@ def test_screenshots_are_reencoded_without_metadata_and_invalid_or_untrusted_wit
             }
         },
     )
-    shots3 = staging3 / "playwright" / "screenshots"
-    for name in pb.EXPECTED_SCREENSHOTS:
-        (shots3 / name).write_bytes(clean_png)
     rc3 = pb.finalize(
         staging3, publish3, tier="offline", opener_fn=lambda _p: (True, "ok")
     )
@@ -1363,3 +1444,184 @@ def test_finalize_removes_viewer_rejected_trace_before_promotion(
         f"playwright/traces/{rejected_slug}: trace_open_failed"
         in manifest["sanitization"]["withheld"]
     )
+
+
+def test_replaced_screenshot_after_capture_is_withheld_for_digest_mismatch(
+    tmp_path: Path,
+) -> None:
+    import io
+
+    from PIL import Image
+
+    staging, publish = _build_green_staging(tmp_path / "replaced")
+    # Replace costs.png with a different valid PNG after the passing Playwright report was recorded.
+    buf = io.BytesIO()
+    Image.new("RGB", (4, 4), color=(200, 10, 10)).save(buf, format="PNG")
+    (staging / "playwright" / "screenshots" / "costs.png").write_bytes(buf.getvalue())
+
+    rc = pb.finalize(
+        staging, publish, tier="offline", opener_fn=lambda _p: (True, "ok")
+    )
+    assert rc == 1
+    assert not (
+        publish / "bundle" / "playwright" / "screenshots" / "costs.png"
+    ).exists()
+    manifest = json.loads(
+        (publish / "bundle" / "verification-manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["receipts"]["browser_artifacts"]["status"] == "fail"
+    assert (
+        "playwright/screenshots/costs.png: digest_mismatch"
+        in manifest["sanitization"]["withheld"]
+    )
+
+    # A passing spec with no recorded screenshot digest attachment must also withhold the file.
+    staging_no_att, publish_no_att = _build_green_staging(
+        tmp_path / "missing_digest",
+        pw_overrides={
+            pb.COSTS_SEEDED_IDENTITY: {
+                "attachments": [
+                    {
+                        "name": "runtime-evidence",
+                        "contentType": "application/json",
+                        "body": _b64_json(
+                            {
+                                "consoleErrors": [],
+                                "pageErrors": [],
+                                "requestFailures": [],
+                                "unexpectedHttpFailures": [],
+                                "expectedHttpFailures": [],
+                            }
+                        ),
+                    }
+                ]
+            }
+        },
+    )
+    rc_no_att = pb.finalize(
+        staging_no_att,
+        publish_no_att,
+        tier="offline",
+        opener_fn=lambda _p: (True, "ok"),
+    )
+    assert rc_no_att == 1
+    assert not (
+        publish_no_att / "bundle" / "playwright" / "screenshots" / "costs.png"
+    ).exists()
+    manifest_no_att = json.loads(
+        (publish_no_att / "bundle" / "verification-manifest.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert (
+        "playwright/screenshots/costs.png: untrusted_capture"
+        in manifest_no_att["sanitization"]["withheld"]
+    )
+
+
+def test_unreadable_needle_directory_fails_packaging_with_diagnostic_only(
+    tmp_path: Path,
+) -> None:
+    staging, publish = _build_green_staging(tmp_path)
+    needles_dir = staging / "needles"
+    # Traverse-only (0o111): control.txt can still be read, but directory listing is denied.
+    needles_dir.chmod(0o111)
+    try:
+        assert (needles_dir / "control.txt").read_text(encoding="utf-8").strip()
+        with pytest.raises(PermissionError):
+            pb.load_needles(needles_dir)
+        rc = pb.finalize(
+            staging, publish, tier="offline", opener_fn=lambda _p: (True, "ok")
+        )
+    finally:
+        needles_dir.chmod(0o700)
+
+    assert rc == 4
+    assert not (publish / "bundle").exists()
+    failure_path = publish / "diagnostic" / "finalize-failure.json"
+    assert failure_path.is_file()
+    failure = json.loads(failure_path.read_text(encoding="utf-8"))
+    assert failure["reason"] == "packaging_error"
+    assert pb.select_upload_dir(publish) == publish / "diagnostic"
+
+
+def test_missing_pillow_fails_finalization_with_finalize_failure_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import builtins
+
+    staging, publish = _build_green_staging(tmp_path)
+    real_import = builtins.__import__
+
+    def _block_pil(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "PIL" or name.startswith("PIL."):
+            raise ModuleNotFoundError("No module named 'PIL'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _block_pil)
+    rc = pb.finalize(
+        staging, publish, tier="offline", opener_fn=lambda _p: (True, "ok")
+    )
+    assert rc == 4
+    assert not (publish / "bundle").exists()
+    failure_path = publish / "diagnostic" / "finalize-failure.json"
+    assert failure_path.is_file()
+    failure = json.loads(failure_path.read_text(encoding="utf-8"))
+    assert failure["reason"] == "packaging_error"
+    assert pb.select_upload_dir(publish) == publish / "diagnostic"
+
+
+def test_decompression_bomb_screenshot_is_withheld_and_fails_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PIL import Image
+
+    staging, publish = _build_green_staging(tmp_path)
+    costs_src = staging / "playwright" / "screenshots" / "costs.png"
+    real_open = Image.open
+    bomb_bytes = costs_src.read_bytes()
+
+    def _bomb_on_costs(fp: Any, *args: Any, **kwargs: Any) -> Any:
+        if hasattr(fp, "getvalue") and fp.getvalue() == bomb_bytes:
+            raise Image.DecompressionBombError("Image size exceeds limit")
+        return real_open(fp, *args, **kwargs)
+
+    monkeypatch.setattr(Image, "open", _bomb_on_costs)
+    assert pb._validate_clean_png(costs_src) is False
+
+    rc = pb.finalize(
+        staging, publish, tier="offline", opener_fn=lambda _p: (True, "ok")
+    )
+    assert rc == 1
+    assert not (
+        publish / "bundle" / "playwright" / "screenshots" / "costs.png"
+    ).exists()
+    manifest = json.loads(
+        (publish / "bundle" / "verification-manifest.json").read_text(encoding="utf-8")
+    )
+    assert manifest["receipts"]["browser_artifacts"]["status"] == "fail"
+    assert (
+        "playwright/screenshots/costs.png: invalid_image"
+        in manifest["sanitization"]["withheld"]
+    )
+
+
+def test_nested_zip_disguised_with_network_extension_still_withholds_auth_sequence(
+    tmp_path: Path,
+) -> None:
+    import io
+
+    inner_buf = io.BytesIO()
+    with zipfile.ZipFile(inner_buf, "w", compression=zipfile.ZIP_DEFLATED) as zinner:
+        for name, data in _auth_trace_members().items():
+            zinner.writestr(name, data)
+    inner_zip = inner_buf.getvalue()
+
+    for disguised_name in ("disguised.network", "disguised.trace"):
+        src = tmp_path / f"outer_{disguised_name}.zip"
+        dst = tmp_path / f"out_{disguised_name}.zip"
+        _make_trace_zip(src, {disguised_name: inner_zip})
+        res = pb.rewrite_trace_zip(src, dst, needles=[SYNTH_PASSWORD])
+        assert res.written is False
+        assert res.withheld_reason == "auth_sequence"
+        assert not dst.exists()

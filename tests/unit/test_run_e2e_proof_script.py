@@ -249,6 +249,8 @@ sys.exit(proc.returncode)
         "PATH": _path_without_timeout(stub_dir),
         "HOME": os.environ.get("HOME", str(tmp_path)),
         "TMPDIR": str(tmp_path),
+        "E2E_PYTHON_CMD": str(stub_dir / "python"),
+        "E2E_PYTEST_CMD": str(stub_dir / "pytest"),
         "E2E_PROOF_ROOT": str(proof_root),
         "E2E_PHASE_TIMEOUT_PYTHON": "2" if hang_pytest else "30",
         "E2E_PHASE_TIMEOUT_PLAYWRIGHT": "30",
@@ -544,3 +546,214 @@ console.log('ALL_CLEANUP_CASES_PASSED');
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert "ALL_CLEANUP_CASES_PASSED" in proc.stdout
+
+
+def test_sigterm_during_up_after_owner_file_creation_still_calls_down(
+    tmp_path: Path,
+) -> None:
+    stub_dir, log_file, _, env = _setup_stubs(tmp_path)
+    _make_executable(
+        stub_dir / "e2e_stack.sh",
+        f"""#!/usr/bin/env python3
+import json, os, signal, sys
+from pathlib import Path
+
+log_path = Path({str(log_file)!r})
+args = sys.argv[1:]
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "e2e_stack", "args": args}}) + "\\n")
+
+if args and args[0] == "up":
+    owner_file = Path(args[args.index("--owner-file") + 1])
+    owner_file.parent.mkdir(parents=True, exist_ok=True)
+    owner_file.write_text("E2E_CONTROL_TOKEN='{"e" * 48}'\\n", encoding="utf-8")
+    # Signal the runner right as up finishes, before post-up statements run.
+    os.kill(os.getppid(), signal.SIGTERM)
+    sys.exit(0)
+sys.exit(0)
+""",
+    )
+
+    subprocess.run(
+        ["bash", str(RUNNER_SCRIPT), "--skip-restore-drill"],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    calls = _read_calls(log_file)
+    stack_calls = [c["args"] for c in calls if c["tool"] == "e2e_stack"]
+    assert any(a and a[0] == "up" for a in stack_calls)
+    assert any(a and a[0] == "down" for a in stack_calls), stack_calls
+
+
+def test_sigterm_during_finish_finalization_does_not_strand_stack(
+    tmp_path: Path,
+) -> None:
+    stub_dir, log_file, _, env = _setup_stubs(tmp_path)
+    real_py = sys.executable
+
+    # Trigger early exit while sourcing OWNER_FILE so finish() invokes run_finalize() then down.
+    _make_executable(
+        stub_dir / "e2e_stack.sh",
+        f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+
+log_path = Path({str(log_file)!r})
+args = sys.argv[1:]
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "e2e_stack", "args": args}}) + "\\n")
+
+if args and args[0] == "up":
+    owner_file = Path(args[args.index("--owner-file") + 1])
+    owner_file.parent.mkdir(parents=True, exist_ok=True)
+    owner_file.write_text("exit 99\\n", encoding="utf-8")
+    sys.exit(0)
+sys.exit(0)
+""",
+    )
+
+    # During finalize inside finish(), send SIGTERM directly to the runner shell (os.getppid()).
+    _make_executable(
+        stub_dir / "python",
+        f"""#!/usr/bin/env python3
+import json, os, signal, subprocess, sys, time
+from pathlib import Path
+
+log_path = Path({str(log_file)!r})
+args = sys.argv[1:]
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "python", "args": args}}) + "\\n")
+
+if len(args) >= 2 and args[0].endswith("proof_bundle.py") and args[1] == "finalize":
+    os.kill(os.getppid(), signal.SIGTERM)
+    time.sleep(0.2)
+    sys.exit(1)
+
+proc = subprocess.run([{real_py!r}, *args], check=False)
+sys.exit(proc.returncode)
+""",
+    )
+
+    subprocess.run(
+        ["bash", str(RUNNER_SCRIPT), "--skip-restore-drill"],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    calls = _read_calls(log_file)
+    stack_calls = [c["args"] for c in calls if c["tool"] == "e2e_stack"]
+    assert any(a and a[0] == "up" for a in stack_calls)
+    assert any(a and a[0] == "down" for a in stack_calls), stack_calls
+
+
+def test_runner_selects_project_venv_or_uv_over_system_python(tmp_path: Path) -> None:
+    real_py = sys.executable
+
+    # Case 1: fake repo with .venv/bin/python and a poison 'python' on PATH
+    repo1 = tmp_path / "repo_venv"
+    (repo1 / "scripts").mkdir(parents=True)
+    (repo1 / ".venv" / "bin").mkdir(parents=True)
+    shutil.copy2(RUNNER_SCRIPT, repo1 / "scripts" / "run_e2e_proof.sh")
+    shutil.copy2(
+        REPO_ROOT / "scripts" / "proof_bundle.py",
+        repo1 / "scripts" / "proof_bundle.py",
+    )
+    log1 = tmp_path / "venv_calls.jsonl"
+    _make_executable(
+        repo1 / ".venv" / "bin" / "python",
+        f"""#!/usr/bin/env python3
+import json, subprocess, sys
+from pathlib import Path
+with Path({str(log1)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"selected": "venv_python", "args": sys.argv[1:]}}) + "\\n")
+sys.exit(subprocess.run([{real_py!r}, *sys.argv[1:]], check=False).returncode)
+""",
+    )
+    stub1 = tmp_path / "stubs1"
+    stub1.mkdir()
+    _make_executable(
+        stub1 / "python",
+        f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+with Path({str(log1)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"selected": "path_python", "args": sys.argv[1:]}}) + "\\n")
+sys.exit(99)
+""",
+    )
+    _make_executable(stub1 / "e2e_stack.sh", "#!/usr/bin/env bash\nexit 75\n")
+    env1 = {
+        "PATH": _path_without_timeout(stub1),
+        "HOME": os.environ.get("HOME", str(tmp_path)),
+        "TMPDIR": str(tmp_path),
+        "E2E_PROOF_ROOT": str(tmp_path / "proof1"),
+    }
+    proc1 = subprocess.run(
+        ["bash", str(repo1 / "scripts" / "run_e2e_proof.sh")],
+        cwd=str(repo1),
+        env=env1,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc1.returncode == 75, proc1.stderr
+    calls1 = _read_calls(log1)
+    assert calls1 and all(c["selected"] == "venv_python" for c in calls1), calls1
+
+    # Case 2: fake repo WITHOUT .venv/bin/python, with 'uv' on PATH and poison 'python' on PATH
+    repo2 = tmp_path / "repo_uv"
+    (repo2 / "scripts").mkdir(parents=True)
+    shutil.copy2(RUNNER_SCRIPT, repo2 / "scripts" / "run_e2e_proof.sh")
+    shutil.copy2(
+        REPO_ROOT / "scripts" / "proof_bundle.py",
+        repo2 / "scripts" / "proof_bundle.py",
+    )
+    log2 = tmp_path / "uv_calls.jsonl"
+    stub2 = tmp_path / "stubs2"
+    stub2.mkdir()
+    _make_executable(
+        stub2 / "uv",
+        f"""#!/usr/bin/env python3
+import json, subprocess, sys
+from pathlib import Path
+args = sys.argv[1:]
+with Path({str(log2)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"selected": "uv", "args": args}}) + "\\n")
+# Expected: uv run python ...
+assert args[:2] == ["run", "python"], args
+sys.exit(subprocess.run([{real_py!r}, *args[2:]], check=False).returncode)
+""",
+    )
+    _make_executable(
+        stub2 / "python",
+        f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+with Path({str(log2)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"selected": "path_python", "args": sys.argv[1:]}}) + "\\n")
+sys.exit(99)
+""",
+    )
+    _make_executable(stub2 / "e2e_stack.sh", "#!/usr/bin/env bash\nexit 75\n")
+    env2 = {
+        "PATH": _path_without_timeout(stub2),
+        "HOME": os.environ.get("HOME", str(tmp_path)),
+        "TMPDIR": str(tmp_path),
+        "E2E_PROOF_ROOT": str(tmp_path / "proof2"),
+    }
+    proc2 = subprocess.run(
+        ["bash", str(repo2 / "scripts" / "run_e2e_proof.sh")],
+        cwd=str(repo2),
+        env=env2,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc2.returncode == 75, proc2.stderr
+    calls2 = _read_calls(log2)
+    assert calls2 and all(c["selected"] == "uv" for c in calls2), calls2

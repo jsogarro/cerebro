@@ -77,7 +77,9 @@ def _green_python_cases() -> list[dict[str, str]]:
     ordered_identities.extend(auth_identities[1:])
 
     for identity in ordered_identities:
-        classname, name = identity.rsplit(".", 1)
+        prefix = identity.split("[", 1)[0]
+        classname = prefix.rsplit(".", 1)[0]
+        name = identity[len(classname) + 1 :]
         cases.append({"classname": classname, "name": name, "outcome": "passed"})
     return cases
 
@@ -1084,69 +1086,114 @@ def test_empty_costs_and_unbound_run_snapshots_fail(tmp_path: Path) -> None:
 
 
 def test_citations_fail_when_published_report_is_missing_or_disagrees(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: Any
 ) -> None:
-    staging = tmp_path / "staging"
-    report_dir = staging / "report"
-    report_dir.mkdir(parents=True)
-    digest = "1" * 64
-    good_report = {
-        "id": "rep-1",
+    from tests.unit.test_proof_bundle_packaging import _build_green_staging
+
+    monkeypatch.setattr(pb, "_git_info_from_repo", lambda: ("c" * 40, False))
+
+    # 1. Missing research-brief.json must fail citations through finalization
+    staging_miss, publish_miss = _build_green_staging(tmp_path / "missing")
+    (staging_miss / "report" / "research-brief.json").unlink()
+    rc_miss = pb.finalize(
+        staging_miss, publish_miss, tier="offline", opener_fn=lambda _p: (True, "ok")
+    )
+    assert rc_miss == 1
+    manifest_miss = json.loads(
+        (publish_miss / "bundle" / "verification-manifest.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert manifest_miss["receipts"]["citations"]["status"] == "missing"
+
+    # 2. Two individually valid but different reports must fail specifically for disagreement
+    staging_dis, publish_dis = _build_green_staging(tmp_path / "disagree")
+    digest_a = "1" * 64
+    digest_b = "2" * 64
+    report_a = {
+        "id": "rep-a",
         "citation_binding": "run_bound",
         "citations": [
             {
                 "evidence_id": "ev-1",
-                "evidence_sha256": digest,
+                "evidence_sha256": digest_a,
                 "locator": "char:0-10",
-                "in_text": "(Fixture, 2026)",
+                "in_text": "(Fixture A, 2026)",
             }
         ],
     }
-    (report_dir / "research-brief.html").write_text(
-        "<p>Claim (Fixture, 2026).</p>", encoding="utf-8"
-    )
-    (report_dir / "citation-digest-verification.json").write_text(
-        json.dumps(
-            {
-                "report": good_report,
-                "excerpts": {
-                    "ev-1": {
-                        "evidence_id": "ev-1",
-                        "availability": "available",
-                        "content_sha256": digest,
-                        "locator": "char:0-10",
-                    }
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    pw = pb.PlaywrightReport(status="missing")
-    alembic_block: dict[str, Any] = {"expected": [], "database": [], "match": False}
-
-    # Missing research-brief.json must not pass
-    rec_missing = pb._offline_staging_receipts(staging, {}, pw, alembic_block)
-    assert rec_missing["citations"]["status"] != "pass"
-
-    # Disagreeing research-brief.json must fail
-    bad_report = {
-        "id": "rep-1",
+    report_b = {
+        "id": "rep-b",
         "citation_binding": "run_bound",
         "citations": [
             {
-                "evidence_id": "ev-tampered",
-                "evidence_sha256": "9" * 64,
-                "locator": "char:0-10",
-                "in_text": "(Fixture, 2026)",
+                "evidence_id": "ev-2",
+                "evidence_sha256": digest_b,
+                "locator": "char:10-20",
+                "in_text": "(Fixture B, 2026)",
             }
         ],
     }
+    excerpts = {
+        "ev-1": {
+            "evidence_id": "ev-1",
+            "availability": "available",
+            "content_sha256": digest_a,
+            "locator": "char:0-10",
+        },
+        "ev-2": {
+            "evidence_id": "ev-2",
+            "availability": "available",
+            "content_sha256": digest_b,
+            "locator": "char:10-20",
+        },
+    }
+    html = "<p>Claim A (Fixture A, 2026) and Claim B (Fixture B, 2026).</p>"
+    assert pb.verify_citations(report_a, excerpts, html).status == "pass"
+    assert pb.verify_citations(report_b, excerpts, html).status == "pass"
+
+    report_dir = staging_dis / "report"
+    (report_dir / "research-brief.html").write_text(html, encoding="utf-8")
     (report_dir / "research-brief.json").write_text(
-        json.dumps(bad_report), encoding="utf-8"
+        json.dumps(report_b), encoding="utf-8"
     )
-    rec_disagree = pb._offline_staging_receipts(staging, {}, pw, alembic_block)
-    assert rec_disagree["citations"]["status"] == "fail"
+    (report_dir / "citation-digest-verification.json").write_text(
+        json.dumps({"report": report_a, "excerpts": excerpts}), encoding="utf-8"
+    )
+    rc_dis = pb.finalize(
+        staging_dis, publish_dis, tier="offline", opener_fn=lambda _p: (True, "ok")
+    )
+    assert rc_dis == 1
+    manifest_dis = json.loads(
+        (publish_dis / "bundle" / "verification-manifest.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert manifest_dis["receipts"]["citations"]["status"] == "fail"
+    assert "disagrees" in manifest_dis["receipts"]["citations"]["detail"]
+
+    # 3. Sanitized report is re-checked during finalization (staging valid, sanitized HTML breaks in_text)
+    staging_san, publish_san = _build_green_staging(tmp_path / "sanitized_check")
+    san_report_dir = staging_san / "report"
+    (san_report_dir / "research-brief.html").write_text(
+        "<html><body><p>Supported claim (Fixture, 2026)</p></body></html>",
+        encoding="utf-8",
+    )
+    assert pb._evaluate_citations_from_dir(san_report_dir).status == "pass"
+    # Needle spans the closing tag so only the sanitized HTML loses the citation in_text.
+    with (staging_san / "needles" / "python.txt").open("a", encoding="utf-8") as fh:
+        fh.write("2026)</p>\n")
+    rc_san = pb.finalize(
+        staging_san, publish_san, tier="offline", opener_fn=lambda _p: (True, "ok")
+    )
+    assert rc_san == 1
+    manifest_san = json.loads(
+        (publish_san / "bundle" / "verification-manifest.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert manifest_san["receipts"]["citations"]["status"] == "fail"
+    assert "absent from HTML" in manifest_san["receipts"]["citations"]["detail"]
 
 
 def test_partial_junit_results_for_a_multi_test_subsystem_fail(tmp_path: Path) -> None:
@@ -1248,6 +1295,169 @@ def test_live_receipts_reject_status_pass_without_observations(tmp_path: Path) -
         "live_critique"
     ]
     assert ok_receipts["live_spend"]["status"] == "pass", ok_receipts["live_spend"]
+
+
+def test_omitting_one_parametrized_tenant_isolation_route_fails_verdict(
+    tmp_path: Path,
+) -> None:
+    # Build an otherwise complete JUnit report containing all 8 route cases and both admin cases.
+    base_cases = [
+        c
+        for c in _green_python_cases()
+        if not c["name"].startswith("test_run_read_route_is_served_and_isolated")
+        and not c["name"].startswith(
+            "test_a_tenant_user_cannot_read_global_audit_or_alerts"
+        )
+    ]
+    route_ids = (
+        "runs",
+        "detail",
+        "tasks",
+        "evidence",
+        "evidence-excerpt",
+        "artifacts",
+        "evaluations",
+        "event-history",
+    )
+    admin_paths = ("/api/v1/admin/alerts", "/api/v1/admin/audit-events")
+    j2_cls = "tests.e2e.journeys.test_j2_tenant_isolation"
+    base_cases.extend(
+        {
+            "classname": j2_cls,
+            "name": f"test_run_read_route_is_served_and_isolated[{route_id}]",
+            "outcome": "passed",
+        }
+        for route_id in route_ids
+        if route_id != "event-history"
+    )
+    base_cases.extend(
+        {
+            "classname": j2_cls,
+            "name": f"test_a_tenant_user_cannot_read_global_audit_or_alerts[{admin_path}]",
+            "outcome": "passed",
+        }
+        for admin_path in admin_paths
+    )
+
+    manifest = _green_offline_manifest(tmp_path / "omit_route", python_cases=base_cases)
+    tenant_sub = next(
+        s for s in manifest["subsystems"] if s["id"] == "tenant_isolation"
+    )
+    assert tenant_sub["status"] == "missing", tenant_sub
+    assert tenant_sub["passed"] == tenant_sub["expected"] - 1
+    verdict, failures = pb.decide(manifest, pb.REQUIRED["offline"])
+    assert verdict == "fail"
+    assert any("tenant_isolation" in f for f in failures)
+
+    # Also verify omitting one of the two parametrized admin routes fails tenant_isolation.
+    admin_omit_cases = [
+        c
+        for c in base_cases
+        if c["name"]
+        != "test_a_tenant_user_cannot_read_global_audit_or_alerts[/api/v1/admin/audit-events]"
+    ]
+    admin_omit_cases.append(
+        {
+            "classname": j2_cls,
+            "name": "test_run_read_route_is_served_and_isolated[event-history]",
+            "outcome": "passed",
+        }
+    )
+    manifest2 = _green_offline_manifest(
+        tmp_path / "omit_admin", python_cases=admin_omit_cases
+    )
+    tenant_sub2 = next(
+        s for s in manifest2["subsystems"] if s["id"] == "tenant_isolation"
+    )
+    assert tenant_sub2["status"] == "missing", tenant_sub2
+    assert tenant_sub2["passed"] == tenant_sub2["expected"] - 1
+
+
+def test_live_receipts_require_explicit_research_success_and_spend_corroboration(
+    tmp_path: Path,
+) -> None:
+    base_spend: dict[str, Any] = {
+        "cap_usd": "0.05",
+        "daily_budget_limit_usd": "0.05",
+        "total_counted_cost_usd": "0.02",
+        "total_counted_tokens": 500,
+        "known_calls": 6,
+        "unknown_calls": 0,
+        "open_calls": 0,
+        "runs": [
+            {
+                "owner_id": "run-live-1",
+                "call_count": 1,
+                "unknown_call_count": 0,
+                "open_call_count": 0,
+            },
+            {
+                "owner_id": "crit-live-1",
+                "call_count": 5,
+                "unknown_call_count": 0,
+                "open_call_count": 0,
+            },
+        ],
+    }
+    base_research: dict[str, Any] = {
+        "run_id": "run-live-1",
+        "workflow_id": "research.single-worker",
+        "model": "gemini-2.5-flash",
+        "serving_model": "gemini-3.5-flash-lite",
+        "status": "succeeded",
+        "provider_calls": 1,
+        "unknown_call_count": 0,
+        "open_call_count": 0,
+        "tokens": 100,
+        "cost_usd": "0.005",
+        "citation_verified": True,
+    }
+    base_critique: dict[str, Any] = {
+        "critique_id": "crit-live-1",
+        "model": "gemini-2.5-flash",
+        "serving_model": "gemini-3.5-flash-lite",
+        "status": "succeeded",
+        "provider_calls": 5,
+        "unknown_call_count": 0,
+        "open_call_count": 0,
+        "tokens": 400,
+        "cost_usd": "0.015",
+        "findings": 2,
+    }
+
+    # 1. Absent research status must fail
+    no_status_research = {k: v for k, v in base_research.items() if k != "status"}
+    assert pb.live_research_receipt(no_status_research, base_spend).status == "fail"
+
+    # 2. Missing spend owner for research must fail (no fallback to self-reported counters)
+    spend_without_research = {
+        **base_spend,
+        "runs": [r for r in base_spend["runs"] if r["owner_id"] != "run-live-1"],
+    }
+    assert (
+        pb.live_research_receipt(base_research, spend_without_research).status == "fail"
+    )
+    assert pb.live_research_receipt(base_research, None).status == "fail"
+
+    # 3. Missing spend owner for critique must fail (no fallback to self-reported counters)
+    spend_without_critique = {
+        **base_spend,
+        "runs": [r for r in base_spend["runs"] if r["owner_id"] != "crit-live-1"],
+    }
+    assert (
+        pb.live_critique_receipt(base_critique, spend_without_critique).status == "fail"
+    )
+    assert pb.live_critique_receipt(base_critique, None).status == "fail"
+
+    # 4. Spend row missing owner_id must fail live_spend_receipt
+    spend_missing_owner_id = {
+        **base_spend,
+        "runs": [
+            {"call_count": 1, "unknown_call_count": 0, "open_call_count": 0},
+            base_spend["runs"][1],
+        ],
+    }
+    assert pb.live_spend_receipt(spend_missing_owner_id).status == "fail"
 
 
 def test_viewer_rejection_removes_only_rejected_trace_and_records_withheld(

@@ -103,22 +103,30 @@ else
     STACK_BIN="${SCRIPT_DIR}/e2e_stack.sh"
 fi
 
+declare -a PYTHON_CMD=()
 if [[ -n "${E2E_PYTHON_CMD:-}" ]]; then
-    PYTHON_BIN="${E2E_PYTHON_CMD}"
-elif command -v python >/dev/null 2>&1; then
-    PYTHON_BIN="python"
+    read -r -a PYTHON_CMD <<< "${E2E_PYTHON_CMD}"
 elif [[ -x "${REPO_ROOT}/.venv/bin/python" ]]; then
-    PYTHON_BIN="${REPO_ROOT}/.venv/bin/python"
+    PYTHON_CMD=("${REPO_ROOT}/.venv/bin/python")
+elif command -v uv >/dev/null 2>&1; then
+    PYTHON_CMD=("uv" "run" "python")
+elif command -v python >/dev/null 2>&1; then
+    PYTHON_CMD=("python")
 else
-    PYTHON_BIN="python3"
+    PYTHON_CMD=("python3")
 fi
 
+declare -a PYTEST_CMD=()
 if [[ -n "${E2E_PYTEST_CMD:-}" ]]; then
-    PYTEST_BIN="${E2E_PYTEST_CMD}"
+    read -r -a PYTEST_CMD <<< "${E2E_PYTEST_CMD}"
+elif [[ -x "${REPO_ROOT}/.venv/bin/pytest" ]]; then
+    PYTEST_CMD=("${REPO_ROOT}/.venv/bin/pytest")
+elif command -v uv >/dev/null 2>&1; then
+    PYTEST_CMD=("uv" "run" "pytest")
 elif command -v pytest >/dev/null 2>&1; then
-    PYTEST_BIN="pytest"
+    PYTEST_CMD=("pytest")
 else
-    PYTEST_BIN="${REPO_ROOT}/.venv/bin/pytest"
+    PYTEST_CMD=("${REPO_ROOT}/.venv/bin/pytest")
 fi
 
 PROOF_ROOT="${E2E_PROOF_ROOT:-${REPO_ROOT}/proof-artifacts}"
@@ -147,7 +155,7 @@ mkdir -p \
     "${PUBLISH_DIR}/diagnostic"
 
 prep_rc=0
-"${PYTHON_BIN}" "${SCRIPT_DIR}/proof_bundle.py" prepare --publish "${PUBLISH_DIR}" --tier offline >&2 || prep_rc=$?
+"${PYTHON_CMD[@]}" "${SCRIPT_DIR}/proof_bundle.py" prepare --publish "${PUBLISH_DIR}" --tier offline >&2 || prep_rc=$?
 if [[ "${prep_rc}" -ne 0 ]]; then
     echo "run_e2e_proof: diagnostic prepare failed (exit ${prep_rc})" >&2
     exit "${prep_rc}"
@@ -158,10 +166,11 @@ if [[ -n "${WAIT_SECONDS}" ]]; then
     UP_ARGS+=(--wait-seconds "${WAIT_SECONDS}")
 fi
 
-STACK_OWNED=0
 FINALIZED=0
 FINALIZE_RC=1
 FINISH_RAN=0
+UP_FAILED_RC=""
+SIGNAL_RC=""
 
 run_finalize() {
     if [[ "${FINALIZED}" -eq 1 ]]; then
@@ -169,7 +178,7 @@ run_finalize() {
     fi
     FINALIZED=1
     local rc=0
-    "${PYTHON_BIN}" "${SCRIPT_DIR}/proof_bundle.py" finalize \
+    "${PYTHON_CMD[@]}" "${SCRIPT_DIR}/proof_bundle.py" finalize \
         --staging "${STAGING}" \
         --publish "${PUBLISH_DIR}" \
         --tier offline >&2 || rc=$?
@@ -181,31 +190,38 @@ finish() {
         return 0
     fi
     FINISH_RAN=1
-    trap - EXIT INT TERM
-    if [[ "${FINALIZED}" -eq 0 ]]; then
-        run_finalize
+    # Keep teardown protected from INT/TERM through completion.
+    trap - EXIT
+    trap '' INT TERM
+    if [[ -f "${OWNER_FILE}" ]]; then
+        if [[ "${FINALIZED}" -eq 0 ]]; then
+            run_finalize
+        fi
+        if [[ "${KEEP_STACK}" -eq 0 ]]; then
+            "${STACK_BIN}" down --owner-file "${OWNER_FILE}" >&2 || true
+        fi
     fi
-    if [[ "${STACK_OWNED}" -eq 1 && "${KEEP_STACK}" -eq 0 ]]; then
-        STACK_OWNED=0
-        "${STACK_BIN}" down --owner-file "${OWNER_FILE}" >&2 || true
+    "${PYTHON_CMD[@]}" "${SCRIPT_DIR}/proof_bundle.py" select --publish "${PUBLISH_DIR}"
+    if [[ -n "${UP_FAILED_RC}" ]]; then
+        exit "${UP_FAILED_RC}"
     fi
-    "${PYTHON_BIN}" "${SCRIPT_DIR}/proof_bundle.py" select --publish "${PUBLISH_DIR}"
+    if [[ -n "${SIGNAL_RC}" ]]; then
+        exit "${SIGNAL_RC}"
+    fi
     exit "${FINALIZE_RC}"
 }
+
+# Arm cleanup before acquisition; teardown is decided by the ownership record.
+trap finish EXIT
+trap 'SIGNAL_RC=130; exit 130' INT
+trap 'SIGNAL_RC=143; exit 143' TERM
 
 up_rc=0
 "${STACK_BIN}" "${UP_ARGS[@]}" >/dev/null || up_rc=$?
 if [[ "${up_rc}" -ne 0 ]]; then
-    "${PYTHON_BIN}" "${SCRIPT_DIR}/proof_bundle.py" select --publish "${PUBLISH_DIR}"
+    UP_FAILED_RC="${up_rc}"
     exit "${up_rc}"
 fi
-
-# Arm cleanup immediately after stack acquisition so termination before
-# token registration still tears down the owned stack.
-STACK_OWNED=1
-trap finish EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
 
 set -a
 # shellcheck disable=SC1090
@@ -244,7 +260,7 @@ T_LOGS="${E2E_PHASE_TIMEOUT_LOGS:-45}"
 
 # Phase 1: Python E2E suite
 run_phase python_e2e "${T_PYTHON}" \
-    "${PYTEST_BIN}" "${REPO_ROOT}/tests/e2e/" --no-cov \
+    "${PYTEST_CMD[@]}" "${REPO_ROOT}/tests/e2e/" --no-cov \
     --junit-xml="${STAGING}/junit/python-e2e.xml" -v
 
 # Phase 2: Playwright real-backend suite
@@ -254,7 +270,7 @@ run_phase playwright "${T_PW}" \
 
 # Phase 3: Collect stack receipts, report, and OTel spans
 run_phase collect "${T_COLLECT}" \
-    "${PYTHON_BIN}" "${SCRIPT_DIR}/proof_bundle.py" collect \
+    "${PYTHON_CMD[@]}" "${SCRIPT_DIR}/proof_bundle.py" collect \
     --base-url "${BASE_URL}" \
     --database-url "${E2E_DATABASE_URL}" \
     --app-database-url "${E2E_APP_DATABASE_URL}" \
