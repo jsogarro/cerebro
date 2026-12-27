@@ -60,7 +60,7 @@ from src.services.document_fence import FencedReviewModel
 from src.services.document_jobs import JobLimits, Outcome, SessionFactory
 from src.services.gemini_limiter import RateLimiter
 from src.services.model_invocation import (
-    DOCUMENT_MODEL_PRICING,
+    MODEL_PRICING,
     CallJournal,
     CallPrice,
     ModelInvocationContext,
@@ -287,7 +287,7 @@ def document_job_ceilings(
     job_kind: DocumentJobKind, reserved_units_count: int, model_id: str
 ) -> tuple[int, Decimal]:
     """Derive a document job's token and USD ceilings from ``reserved_units`` and call bound."""
-    pricing = DOCUMENT_MODEL_PRICING.get(model_id)
+    pricing = MODEL_PRICING.get(model_id)
     if pricing is None:
         return 0, Decimal(0)
     max_tokens = (
@@ -356,7 +356,7 @@ def make_document_job_governor(
         if fence_check is not None and not await fence_check():
             raise asyncio.CancelledError("document deletion fence invalidated")
         ctx = ModelInvocationContext(journal=governed_journal)
-        pricing = DOCUMENT_MODEL_PRICING.get(model_id)
+        pricing = MODEL_PRICING.get(model_id)
         if pricing is None:
 
             async def _unpriced(_remaining: float | None) -> AdaptedReviewResponse:

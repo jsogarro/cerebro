@@ -26,7 +26,7 @@ import yaml  # type: ignore[import-untyped]
 from structlog import get_logger
 
 from src.core.observability import LLMCallMetrics, record_llm_call
-from src.services.model_invocation import DOCUMENT_MODEL_PRICING
+from src.services.model_invocation import MODEL_PRICING
 
 if TYPE_CHECKING:
     from ..config.model_config_manager import ModelConfigManager
@@ -619,11 +619,7 @@ class BaseProvider(ABC):
             or completion_tokens < 0
         ):
             raise ValueError("token counts must be non-negative integers")
-        pricing = (
-            DOCUMENT_MODEL_PRICING.get(model_name)
-            if isinstance(model_name, str)
-            else None
-        )
+        pricing = MODEL_PRICING.get(model_name) if isinstance(model_name, str) else None
         if pricing is None:
             raise ValueError(f"no published pricing for model {model_name!r}")
         return (
@@ -635,7 +631,7 @@ class BaseProvider(ABC):
         self, prompt_tokens: int, completion_tokens: int, model_name: str
     ) -> float:
         """Calculate cost for token usage."""
-        pricing = DOCUMENT_MODEL_PRICING.get(model_name)
+        pricing = MODEL_PRICING.get(model_name)
         if pricing is not None:
             return float(
                 Decimal(prompt_tokens) * pricing.input_usd_per_token

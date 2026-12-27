@@ -44,13 +44,13 @@ from src.repositories.uploaded_document_repository import UploadedDocumentReposi
 from src.services.critique_service import (
     CRITIQUE_MAX_OUTPUT_TOKENS,
     CRITIQUE_MODEL_ID,
-    DOCUMENT_MODEL_PRICING,
     make_document_job_governor,
     make_document_job_owner,
 )
 from src.services.document_fence import is_fence_intact
 from src.services.document_jobs import STALE_GRACE_S, run_job
 from src.services.gemini_limiter import RateLimiter
+from src.services.model_invocation import MODEL_PRICING
 from tests.integration.rls_fixtures import (
     Factory,
     admin_fixture,
@@ -274,7 +274,7 @@ async def test_postgres_journal_round_trip_liveness_same_uuid_and_reconcile(
 
     # Exact UTF-8 reservation, settlement, and cost read model on real Postgres.
     job_id = await _seed_critique(app, doc_id, org=ORG_A, user=USER_A, status="running")
-    pricing = DOCUMENT_MODEL_PRICING[CRITIQUE_MODEL_ID]
+    pricing = MODEL_PRICING[CRITIQUE_MODEL_ID]
     prompt = "€" * 100
 
     async def fake_ainvoke(self: Any, p: str, *a: Any, **kw: Any) -> AIMessage:

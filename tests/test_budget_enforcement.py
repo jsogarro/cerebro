@@ -317,9 +317,9 @@ class TestModelCallBoundary:
         from src.ai_brain.providers.gemini_provider import GeminiProvider
         from src.core.budget import estimate_prompt_tokens
         from src.services import gemini_service as gemini_service_module
-        from src.services.critique_service import DOCUMENT_MODEL_PRICING
         from src.services.model_invocation import (
             MODEL_INVOCATION_CONTEXT_KEY,
+            MODEL_PRICING,
             ModelInvocationContext,
         )
 
@@ -327,7 +327,7 @@ class TestModelCallBoundary:
             gemini_service_module, "ChatGoogleGenerativeAI", lambda **_k: None
         )
         provider = GeminiProvider({"api_key": "k"})
-        pricing = DOCUMENT_MODEL_PRICING["gemini-2.5-flash"]
+        pricing = MODEL_PRICING["gemini-2.5-flash"]
         prompt = "Summarize."
         output_tokens = 10_000
         prompt_tokens = estimate_prompt_tokens(prompt)
@@ -395,13 +395,125 @@ class TestModelCallBoundary:
         assert caught.value.dimension is BudgetDimension.COST
         tight_route.router.route_and_generate.assert_not_called()
 
+    async def test_every_enabled_catalog_model_has_pricing_entry(self) -> None:
+        from pathlib import Path
+
+        import yaml  # type: ignore[import-untyped]
+
+        from src.services.model_invocation import MODEL_PRICING
+
+        catalog_path = (
+            Path(__file__).resolve().parents[1] / "configs" / "models" / "base.yaml"
+        )
+        catalog = yaml.safe_load(catalog_path.read_text(encoding="utf-8"))
+        providers = catalog.get("providers", {})
+        enabled_models = [
+            model_id
+            for model_id, cfg in catalog.get("models", {}).items()
+            if cfg.get("enabled", True)
+            and providers.get(cfg.get("provider"), {}).get("enabled", True)
+        ]
+        assert enabled_models, "base.yaml must enable at least one catalog model"
+
+        missing = sorted(m for m in enabled_models if m not in MODEL_PRICING)
+        assert not missing, f"enabled catalog models missing pricing entries: {missing}"
+
+        for model_id in enabled_models:
+            pricing = MODEL_PRICING[model_id]
+            assert pricing.input_usd_per_token >= 0
+            assert pricing.output_usd_per_token >= 0
+            assert pricing.max_output_tokens > 0
+
+    async def test_enabled_deepseek_and_llama_models_reserve_with_table_rates(
+        self,
+    ) -> None:
+        from src.ai_brain.providers.deepseek_provider import DeepSeekProvider
+        from src.ai_brain.providers.llama_provider import LlamaProvider
+        from src.core.budget import estimate_prompt_tokens
+        from src.services.model_invocation import (
+            MODEL_INVOCATION_CONTEXT_KEY,
+            MODEL_PRICING,
+            ModelInvocationContext,
+        )
+
+        deepseek = DeepSeekProvider({"api_key": "k"})
+        llama = LlamaProvider({})
+
+        prompt = "Summarize."
+        prompt_tokens = estimate_prompt_tokens(prompt)
+        ds_pricing = MODEL_PRICING["deepseek-v3"]
+        expected_ds_cost = (
+            Decimal(prompt_tokens) * ds_pricing.input_usd_per_token
+            + Decimal(8_000) * ds_pricing.output_usd_per_token
+        )
+        assert expected_ds_cost > 0
+        assert (
+            deepseek.estimate_cost(prompt_tokens, 8_000, "deepseek-v3")
+            == expected_ds_cost
+        )
+        assert llama.estimate_cost(prompt_tokens, 4_000, "llama3.3:70b") == Decimal(0)
+        assert llama.estimate_cost(prompt_tokens, 4_000, "llama3.3:8b") == Decimal(0)
+
+        reserved: list[tuple[int, Decimal]] = []
+
+        class _RecordingJournal:
+            async def reserve(
+                self, call_id: str, *, tokens: int, cost_usd: Decimal, **_kwargs: Any
+            ) -> None:
+                del call_id
+                reserved.append((tokens, cost_usd))
+
+            async def mark_may_have_sent(self, call_id: str, **_kwargs: Any) -> None:
+                del call_id
+
+            async def settle_known(self, call_id: str, **_kwargs: Any) -> bool:
+                del call_id
+                return True
+
+            async def settle_unknown(self, call_id: str, **_kwargs: Any) -> bool:
+                del call_id
+                return True
+
+            async def release_unsent(self, call_id: str, **_kwargs: Any) -> bool:
+                del call_id
+                return True
+
+        for provider_name, provider, model_name, max_tokens, expected_cost in [
+            ("deepseek", deepseek, "deepseek-v3", 8_000, expected_ds_cost),
+            ("llama", llama, "llama3.3:70b", 4_000, Decimal(0)),
+        ]:
+            reserved.clear()
+            route = _route([_response(100)])
+            route.router.registry.providers = {provider_name: provider}
+            decision = {
+                "primary_model": {"provider": provider_name, "name": model_name}
+            }
+            task = AgentTask(
+                id=f"t-{provider_name}",
+                agent_type="test_budget",
+                input_data={"query": "q"},
+                context={
+                    MODEL_INVOCATION_CONTEXT_KEY: ModelInvocationContext(
+                        ledger=BudgetLedger(_budget(cost="1")),
+                        journal=_RecordingJournal(),
+                    )
+                },
+            )
+            await _Worker()._metered_route_and_generate(
+                route,
+                SimpleNamespace(prompt=prompt, max_tokens=max_tokens),
+                task,
+                decision,
+            )
+            assert reserved == [(prompt_tokens + max_tokens, expected_cost)]
+
     @pytest.mark.parametrize(
         ("provider_name", "model_name"),
         [
-            ("gemini", "gemini-2.5-pro"),
-            ("gemini", "gemini-pro"),
-            ("deepseek", "deepseek-v3"),
-            ("llama", "llama3.3:70b"),
+            ("gemini", "unpriced-test-model"),
+            ("deepseek", "unpriced-test-model"),
+            ("llama", "unpriced-test-model"),
+            ("gemini", "gemini-pro-vision"),
         ],
     )
     async def test_research_model_without_pricing_entry_is_refused(
@@ -414,13 +526,13 @@ class TestModelCallBoundary:
         from src.ai_brain.providers.gemini_provider import GeminiProvider
         from src.ai_brain.providers.llama_provider import LlamaProvider
         from src.services import gemini_service as gemini_service_module
-        from src.services.critique_service import DOCUMENT_MODEL_PRICING
         from src.services.model_invocation import (
             MODEL_INVOCATION_CONTEXT_KEY,
+            MODEL_PRICING,
             ModelInvocationContext,
         )
 
-        assert model_name not in DOCUMENT_MODEL_PRICING
+        assert model_name not in MODEL_PRICING
         monkeypatch.setattr(
             gemini_service_module, "ChatGoogleGenerativeAI", lambda **_k: None
         )
@@ -482,8 +594,8 @@ class TestModelCallBoundary:
         from src.ai_brain.providers.base_provider import ModelRequest
         from src.ai_brain.providers.gemini_provider import GeminiProvider
         from src.services import gemini_service as gemini_service_module
-        from src.services.critique_service import DOCUMENT_MODEL_PRICING
         from src.services.gemini_service import GeminiResult
+        from src.services.model_invocation import MODEL_PRICING
 
         monkeypatch.setattr(
             gemini_service_module, "ChatGoogleGenerativeAI", lambda **_k: None
@@ -504,7 +616,7 @@ class TestModelCallBoundary:
             "generate_content_result",
             fake_generate,
         )
-        pricing = DOCUMENT_MODEL_PRICING["gemini-2.5-flash"]
+        pricing = MODEL_PRICING["gemini-2.5-flash"]
         provider = GeminiProvider({"api_key": "k"})
         response = await provider.generate(
             ModelRequest(prompt="hi", max_tokens=10_000), "gemini-2.5-flash"

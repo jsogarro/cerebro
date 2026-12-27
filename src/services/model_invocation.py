@@ -91,11 +91,34 @@ class ModelPricing:
 # Max output tokens: 65,536.
 # Source: https://ai.google.dev/gemini-api/docs/pricing and
 # https://ai.google.dev/gemini-api/docs/models (checked 2026-12-24).
-DOCUMENT_MODEL_PRICING: dict[str, ModelPricing] = {
+MODEL_PRICING: dict[str, ModelPricing] = {
     "gemini-2.5-flash": ModelPricing(
         input_usd_per_token=Decimal("0.30") / Decimal(1_000_000),
         output_usd_per_token=Decimal("2.50") / Decimal(1_000_000),
         max_output_tokens=65_536,
+    ),
+    # deepseek-v3 is a retired DeepSeek id (issue #499 tracks migrating the
+    # catalog). Reservations use the highest current published DeepSeek rate
+    # (deepseek-v4-pro peak: input cache-miss $1.32 / 1M, output $3.96 / 1M) so
+    # they can never under-price; max_output_tokens matches the 8,000 limit
+    # enforced by DeepSeekProvider.validate_request.
+    # Source: https://api-docs.deepseek.com/quick_start/pricing (checked 2026-12-27).
+    "deepseek-v3": ModelPricing(
+        input_usd_per_token=Decimal("1.32") / Decimal(1_000_000),
+        output_usd_per_token=Decimal("3.96") / Decimal(1_000_000),
+        max_output_tokens=8_000,
+    ),
+    # Self-hosted Ollama models have no per-token API charge; max_output_tokens
+    # matches configs/models/base.yaml.
+    "llama3.3:70b": ModelPricing(
+        input_usd_per_token=Decimal(0),
+        output_usd_per_token=Decimal(0),
+        max_output_tokens=4_000,
+    ),
+    "llama3.3:8b": ModelPricing(
+        input_usd_per_token=Decimal(0),
+        output_usd_per_token=Decimal(0),
+        max_output_tokens=4_000,
     ),
 }
 
@@ -461,8 +484,8 @@ async def _best_effort(write: Awaitable[Any]) -> None:
 
 
 __all__ = [
-    "DOCUMENT_MODEL_PRICING",
     "MODEL_INVOCATION_CONTEXT_KEY",
+    "MODEL_PRICING",
     "CallJournal",
     "CallPrice",
     "CallStatus",

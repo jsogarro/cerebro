@@ -125,11 +125,9 @@ class FixtureDeepSeekProvider(BaseProvider):
         self, prompt_tokens: int, completion_tokens: int, model_name: str | None
     ) -> Decimal:
         # Offline fixture provider uses explicit fixture rates rather than published pricing.
-        return Decimal(
-            str(
-                self._calculate_cost(prompt_tokens, completion_tokens, model_name or "")
-            )
-        )
+        total_tokens = prompt_tokens + completion_tokens
+        cost_per_1k = self._get_model_cost(model_name or "")
+        return Decimal(str((total_tokens / 1000) * cost_per_1k))
 
     async def generate(
         self, request: ModelRequest, model_name: str | None = None
