@@ -13,7 +13,7 @@ import hashlib
 import json
 import uuid
 from datetime import UTC, datetime
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -67,11 +67,93 @@ def public_reason(reason: str | None) -> str | None:
     return _GENERIC_FAILURE
 
 
+def public_verifier_rounds(value: object) -> list[dict[str, object]]:
+    if not isinstance(value, list):
+        return []
+    projected: list[dict[str, object]] = []
+    for entry in value:
+        if not isinstance(entry, dict):
+            continue
+        worker_id = entry.get("worker_id")
+        round_num = entry.get("round")
+        verdict = entry.get("verdict")
+        if (
+            not isinstance(worker_id, str)
+            or not isinstance(round_num, int)
+            or isinstance(round_num, bool)
+            or not isinstance(verdict, str)
+        ):
+            continue
+        issues = entry.get("issues")
+        issue_count = len(issues) if isinstance(issues, list) else 0
+        projected.append(
+            {
+                "worker_id": worker_id,
+                "round": round_num,
+                "verdict": verdict,
+                "issue_count": issue_count,
+            }
+        )
+    return projected
+
+
+def public_verification_summary(value: object) -> dict[str, dict[str, object]]:
+    if not isinstance(value, dict):
+        return {}
+    summary: dict[str, dict[str, object]] = {}
+    for worker_id, record in value.items():
+        if not isinstance(worker_id, str) or not isinstance(record, dict):
+            continue
+        verdict = record.get("verdict")
+        rounds = record.get("rounds")
+        if (
+            not isinstance(verdict, str)
+            or not isinstance(rounds, int)
+            or isinstance(rounds, bool)
+        ):
+            continue
+        issues = record.get("issues")
+        issue_count = len(issues) if isinstance(issues, list) else 0
+        summary[worker_id] = {
+            "verdict": verdict,
+            "rounds": rounds,
+            "issue_count": issue_count,
+        }
+    return summary
+
+
+def public_report_content(content: object) -> object:
+    if isinstance(content, dict) and "verification" in content:
+        return {
+            **content,
+            "verification": public_verification_summary(content["verification"]),
+        }
+    return content
+
+
+def public_report_text(text: str) -> str:
+    """Project canonical JSON report text before claim segmentation so raw
+    verifier issue strings never enter claim-support records."""
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return text
+    if not isinstance(parsed, dict) or "verification" not in parsed:
+        return text
+    return json.dumps(
+        public_report_content(parsed),
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
 def _public_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return {
         key: (
             public_reason(value)
             if key == "reason"
+            else public_verifier_rounds(value)
+            if key == "verification_rounds"
             else _GENERIC_FAILURE
             if key in _FREE_TEXT_KEYS
             else value
@@ -168,6 +250,8 @@ class ArtifactView(BaseModel):
     producer: str
     created_at: datetime
     content: Any | None = None
+    content_projection: Literal["stored", "public"] = "stored"
+    verification_rounds: list[dict[str, object]] = Field(default_factory=list)
     evidence_ids: list[str] = Field(default_factory=list)
     claims: list[ClaimSupportView] = Field(default_factory=list)
 
@@ -474,6 +558,17 @@ class RunReadService:
             evidence_ids = sorted(
                 {ev_id for claim in claims for ev_id in claim.evidence_ids}
             )
+            metadata = row.metadata_ if isinstance(row.metadata_, dict) else {}
+            verified_content = _verified_report_content(row)
+            if (
+                isinstance(verified_content, dict)
+                and "verification" in verified_content
+            ):
+                content: Any | None = public_report_content(verified_content)
+                content_projection: Literal["stored", "public"] = "public"
+            else:
+                content = verified_content
+                content_projection = "stored"
             items.append(
                 ArtifactView(
                     artifact_id=row.artifact_id,
@@ -489,7 +584,11 @@ class RunReadService:
                     trust=row.trust,
                     producer=row.producer,
                     created_at=row.created_at,
-                    content=_verified_report_content(row),
+                    content=content,
+                    content_projection=content_projection,
+                    verification_rounds=public_verifier_rounds(
+                        metadata.get("verification_rounds")
+                    ),
                     evidence_ids=evidence_ids,
                     claims=claims,
                 )
@@ -603,7 +702,7 @@ class RunReadService:
                 "run_id": artifact.run_id,
                 "artifact_id": artifact.artifact_id,
                 "content_sha256": artifact.content_sha256,
-                "results": parsed,
+                "results": public_report_content(parsed),
             }
         return None
 
@@ -675,4 +774,8 @@ __all__ = [
     "RunSummary",
     "TaskView",
     "public_reason",
+    "public_report_content",
+    "public_report_text",
+    "public_verification_summary",
+    "public_verifier_rounds",
 ]

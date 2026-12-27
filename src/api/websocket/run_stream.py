@@ -45,6 +45,7 @@ from typing import Any, Self
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from structlog import get_logger
 
+from src.api.services.run_read_service import _public_payload
 from src.core.contracts import RunEventCursor, delivery_idempotency_key
 from src.core.contracts.states import TERMINAL_RUN_STATUSES
 from src.models.db.session import tenant_session
@@ -272,7 +273,7 @@ class RunEventStreamReader:
                     event_id=row.event_id,
                     event_type=row.event_type,
                     occurred_at=row.occurred_at,
-                    payload=dict(row.payload or {}),
+                    payload=_public_payload(dict(row.payload or {})),
                     cursor=advanced,
                     destination=self.destination,
                     deduplication_key=row.deduplication_key,

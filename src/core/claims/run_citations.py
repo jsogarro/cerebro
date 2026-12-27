@@ -106,8 +106,12 @@ async def bind_run_citations(
     ):
         return None
 
+    from src.api.services.run_read_service import public_report_text
+
     inventory = build_inventory(
-        artifact_id=artifact_id, artifact_kind=artifact.kind, source=text
+        artifact_id=artifact_id,
+        artifact_kind=artifact.kind,
+        source=public_report_text(text),
     )
     support_rows = {
         row.claim_id: row

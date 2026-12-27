@@ -165,6 +165,7 @@ from .execution_authority_resolver import (
     serialize_execution_authority_binding,
     tenant_owns_authority,
 )
+from .run_read_service import public_report_content, public_report_text
 from .workflow_catalog import ExecutableWorkflowCatalog
 
 logger = get_logger()
@@ -1444,7 +1445,7 @@ class DirectExecutionService:
         inventory = build_inventory(
             artifact_id=artifact.artifact_id,
             artifact_kind=artifact.kind,
-            source=report_text,
+            source=public_report_text(report_text),
         )
         return ClaimSupportResolver(
             id_factory=self._claim_support_id_factory(artifact.artifact_id)
@@ -4091,7 +4092,10 @@ class DirectExecutionService:
             return None
 
         if execution.status == "completed":
-            return execution.final_output
+            return cast(
+                dict[str, Any] | None,
+                public_report_content(execution.final_output),
+            )
         elif execution.status == "failed":
             return {"error": "Execution failed", "details": execution.errors}
         else:

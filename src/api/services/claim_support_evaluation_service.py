@@ -16,6 +16,7 @@ import uuid
 from collections.abc import Sequence
 from typing import Final
 
+from src.api.services.run_read_service import public_report_text
 from src.core.acquisition.resolution import resolve
 from src.core.acquisition.snapshots import (
     UPLOADED_DOCUMENT_URI_PREFIX,
@@ -79,7 +80,9 @@ class ClaimSupportEvaluationService:
             ]
 
         inventory = build_inventory(
-            artifact_id=artifact.artifact_id, artifact_kind=artifact.kind, source=text
+            artifact_id=artifact.artifact_id,
+            artifact_kind=artifact.kind,
+            source=public_report_text(text),
         )
         evidence = await self._read_evidence(ctx)
         judgement = judge(

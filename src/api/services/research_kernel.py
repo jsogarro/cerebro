@@ -25,6 +25,7 @@ from src.api.services.execution_authority_resolver import (
     ExecutionAuthorityError,
     ExecutionAuthorityUnavailableError,
 )
+from src.api.services.run_read_service import public_report_content
 from src.core.contracts.trust import TrustClassification
 from src.core.kernel import (
     ResearchKernel,
@@ -592,9 +593,12 @@ async def get_kernel_execution_results(
 ) -> dict[str, Any] | None:
     """Read results through the adapter owned by the canonical kernel."""
 
-    return await _execution_adapter(kernel).get_execution_results(
+    raw = await _execution_adapter(kernel).get_execution_results(
         execution_id, organization_id=organization_id
     )
+    if raw is None:
+        return None
+    return cast(dict[str, Any], public_report_content(raw))
 
 
 async def resume_kernel_execution(
@@ -763,7 +767,7 @@ async def build_research_results_payload(
         "execution_id": execution_id,
         "run_id": run_id,
         "content_trust": TrustClassification.EXTERNAL_UNTRUSTED.value,
-        "results": _label_external_content(results),
+        "results": _label_external_content(public_report_content(results)),
         "claim_verdicts": _summarize_claim_verdicts(claim_rows),
     }
 

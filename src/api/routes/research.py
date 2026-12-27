@@ -23,7 +23,7 @@ from src.api.services.direct_execution_service import (
 )
 from src.api.services.execution_authority_resolver import tenant_owns_authority
 from src.api.services.launch_errors import raise_launch_http_error, refuse_dry_run
-from src.api.services.run_read_service import RunReadService
+from src.api.services.run_read_service import RunReadService, public_report_content
 from src.api.services.workflow_catalog import DEFAULT_RESEARCH_WORKFLOW_ID
 from src.api.services.workflow_launch_service import (
     BudgetHint,
@@ -1202,7 +1202,9 @@ async def get_research_results(
             ):
                 return {
                     "project_id": str(project_id),
-                    "results": execution.agent_results or execution.final_output or {},
+                    "results": public_report_content(
+                        execution.agent_results or execution.final_output or {}
+                    ),
                     "quality_scores": execution.quality_scores,
                     "execution_time_seconds": execution.execution_time_seconds,
                 }
