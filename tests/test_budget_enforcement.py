@@ -1584,6 +1584,393 @@ class TestModelCallBoundary:
         assert legacy_response.model_name == "gemini-2.5-flash"
         assert dispatched_models == ["gemini-2.5-flash"]
 
+    async def test_openrouter_only_multimodal_routes_to_priced_sonnet_slug(
+        self,
+    ) -> None:
+        from src.ai_brain.providers.base_provider import ModelRequest
+        from src.ai_brain.providers.model_router import ModelRouter
+        from src.ai_brain.providers.openrouter_provider import OpenRouterProvider
+        from src.services.model_invocation import MODEL_PRICING
+
+        openrouter = OpenRouterProvider(
+            {"api_key": "k", "validate_slugs_on_startup": False}
+        )
+        openrouter._config_loaded = True
+        openrouter.supported_capabilities = (
+            openrouter._get_supported_capabilities_legacy()
+        )
+        openrouter.supported_models = openrouter._get_supported_models_legacy()
+
+        mock_http_response = MagicMock()
+        mock_http_response.status_code = 200
+        mock_http_response.raise_for_status = MagicMock()
+        mock_http_response.json.return_value = {
+            "choices": [
+                {
+                    "message": {"content": "chart description"},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 20,
+                "completion_tokens": 10,
+                "total_tokens": 30,
+            },
+        }
+        mock_client = AsyncMock()
+        mock_client.post = AsyncMock(return_value=mock_http_response)
+        openrouter.client = mock_client
+
+        router = ModelRouter({"providers": {}, "enable_fallback": False})
+        router.registry.providers["openrouter"] = openrouter
+
+        for complexity in (0.5, 0.9):
+            mock_client.post.reset_mock()
+            response = await router.route_and_generate(
+                ModelRequest(
+                    prompt="Describe this chart.",
+                    domain="multimodal",
+                    complexity_score=complexity,
+                )
+            )
+            assert response.success is True, response.error_message
+            assert response.provider == "openrouter"
+            assert response.model_name == "anthropic/claude-sonnet-4.6"
+            assert response.model_name in MODEL_PRICING
+            dispatched_payload = mock_client.post.await_args.kwargs["json"]
+            assert dispatched_payload["model"] == "anthropic/claude-sonnet-4.6"
+
+        # Explicit model capabilities lacking multimodal must still be rejected.
+        restricted = OpenRouterProvider(
+            {"api_key": "k", "validate_slugs_on_startup": False}
+        )
+        restricted._legacy_model_specs["anthropic/claude-sonnet-4.6"][
+            "capabilities"
+        ] = ["text_generation", "chat"]
+        restricted_client = AsyncMock()
+        restricted.client = restricted_client
+        restricted_router = ModelRouter({"providers": {}, "enable_fallback": False})
+        restricted_router.registry.providers["openrouter"] = restricted
+        rejected = await restricted_router.route_and_generate(
+            ModelRequest(prompt="Describe this chart.", domain="multimodal")
+        )
+        assert rejected.success is False
+        assert rejected.error_type == "unsupported_route"
+        restricted_client.post.assert_not_called()
+
+        # Unpriced OpenRouter tier slug must still be rejected.
+        unpriced = OpenRouterProvider(
+            {
+                "api_key": "k",
+                "validate_slugs_on_startup": False,
+                "tier_mapping": {"balanced": "unpriced/custom-vision"},
+            }
+        )
+        unpriced_client = AsyncMock()
+        unpriced.client = unpriced_client
+        unpriced_router = ModelRouter({"providers": {}, "enable_fallback": False})
+        unpriced_router.registry.providers["openrouter"] = unpriced
+        unpriced_resp = await unpriced_router.route_and_generate(
+            ModelRequest(prompt="Describe this chart.", domain="multimodal")
+        )
+        assert unpriced_resp.success is False
+        assert unpriced_resp.error_type == "unsupported_route"
+        unpriced_client.post.assert_not_called()
+
+    async def test_multimodal_failed_primary_falls_back_to_second_capable_route(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from src.ai_brain.providers.base_provider import ModelRequest
+        from src.ai_brain.providers.gemini_provider import GeminiProvider
+        from src.ai_brain.providers.model_router import ModelRouter
+        from src.ai_brain.providers.openrouter_provider import OpenRouterProvider
+        from src.services import gemini_service as gemini_service_module
+
+        monkeypatch.setattr(
+            gemini_service_module, "ChatGoogleGenerativeAI", lambda **_k: None
+        )
+
+        async def fail_gemini(*_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("gemini outage")
+
+        monkeypatch.setattr(
+            gemini_service_module.GeminiService,
+            "generate_content_result",
+            fail_gemini,
+        )
+
+        gemini = GeminiProvider({"api_key": "k"})
+        openrouter = OpenRouterProvider(
+            {"api_key": "k", "validate_slugs_on_startup": False}
+        )
+        openrouter._config_loaded = True
+        openrouter.supported_capabilities = (
+            openrouter._get_supported_capabilities_legacy()
+        )
+        openrouter.supported_models = openrouter._get_supported_models_legacy()
+
+        mock_http_response = MagicMock()
+        mock_http_response.status_code = 200
+        mock_http_response.raise_for_status = MagicMock()
+        mock_http_response.json.return_value = {
+            "choices": [
+                {
+                    "message": {"content": "fallback multimodal answer"},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 20,
+                "completion_tokens": 10,
+                "total_tokens": 30,
+            },
+        }
+        mock_client = AsyncMock()
+        mock_client.post = AsyncMock(return_value=mock_http_response)
+        openrouter.client = mock_client
+
+        router = ModelRouter({"providers": {}, "enable_fallback": True})
+        router.registry.providers["gemini"] = gemini
+        router.registry.providers["openrouter"] = openrouter
+
+        response = await router.route_and_generate(
+            ModelRequest(prompt="Describe this chart.", domain="multimodal")
+        )
+        assert response.success is True, response.error_message
+        assert response.provider == "openrouter"
+        assert response.model_name == "anthropic/claude-sonnet-4.6"
+        assert response.content == "fallback multimodal answer"
+        assert router.fallback_count == 1
+        assert router.success_count == 1
+
+    async def test_default_route_failed_primary_falls_back_without_attribute_error(
+        self,
+    ) -> None:
+        from src.ai_brain.providers.base_provider import ModelRequest, ModelResponse
+        from src.ai_brain.providers.model_router import ModelRouter
+
+        primary = MagicMock()
+        primary.generate = AsyncMock(
+            return_value=ModelResponse(
+                request_id="req-1",
+                provider="deepseek",
+                success=False,
+                error_message="primary failed",
+                error_type="generation_error",
+            )
+        )
+        fallback = MagicMock()
+        fallback.generate = AsyncMock(
+            return_value=ModelResponse(
+                request_id="req-1",
+                provider="openrouter",
+                model_name="anthropic/claude-sonnet-4.6",
+                content="fallback ok",
+                success=True,
+                prompt_tokens=10,
+                completion_tokens=5,
+                total_tokens=15,
+            )
+        )
+
+        router = ModelRouter({"providers": {}, "enable_fallback": True})
+        router.registry.providers["deepseek"] = primary
+        router.registry.providers["openrouter"] = fallback
+
+        response = await router.route_and_generate(
+            ModelRequest(prompt="Analyze this.", complexity_score=0.9)
+        )
+        assert response.success is True
+        assert response.provider == "openrouter"
+        assert response.content == "fallback ok"
+        assert router.fallback_count == 1
+        assert router.success_count == 1
+
+    @pytest.mark.parametrize(
+        ("provider_name", "model_name"),
+        [
+            ("openrouter", "deepseek/deepseek-chat"),
+            ("deepseek", "deepseek-v3"),
+        ],
+    )
+    async def test_null_tool_only_response_fails_router_and_allows_fallback(
+        self,
+        provider_name: str,
+        model_name: str,
+    ) -> None:
+        from src.ai_brain.providers.base_provider import ModelRequest, ModelResponse
+        from src.ai_brain.providers.deepseek_provider import DeepSeekProvider
+        from src.ai_brain.providers.model_router import ModelRouter
+        from src.ai_brain.providers.openrouter_provider import OpenRouterProvider
+        from src.services.model_invocation import MODEL_PRICING
+
+        def _make_provider() -> Any:
+            if provider_name == "deepseek":
+                prov: Any = DeepSeekProvider({"api_key": "k"})
+            else:
+                prov = OpenRouterProvider(
+                    {"api_key": "k", "validate_slugs_on_startup": False}
+                )
+            prov._config_loaded = True
+            prov.supported_models = [model_name]
+            tool_only_http = MagicMock()
+            tool_only_http.status_code = 200
+            tool_only_http.raise_for_status = MagicMock()
+            tool_only_http.json.return_value = {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "search",
+                                        "arguments": "{}",
+                                    },
+                                }
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 60,
+                    "completion_tokens": 40,
+                    "total_tokens": 100,
+                },
+            }
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=tool_only_http)
+            prov.client = mock_client
+            return prov
+
+        pricing = MODEL_PRICING[model_name]
+        expected_cost = float(
+            Decimal(60) * pricing.input_usd_per_token
+            + Decimal(40) * pricing.output_usd_per_token
+        )
+
+        # Without fallback: router reports failure, does not count success, keeps billed usage.
+        no_fb_router = ModelRouter({"providers": {}, "enable_fallback": False})
+        no_fb_router.registry.providers[provider_name] = _make_provider()
+        no_fb_response = await no_fb_router.route_and_generate(
+            ModelRequest(prompt="Search papers.", max_tokens=500),
+            routing_decision={
+                "primary_model": {"provider": provider_name, "name": model_name},
+                "fallback_models": [],
+            },
+        )
+        assert no_fb_response.success is False
+        assert no_fb_router.success_count == 0
+        assert no_fb_response.total_tokens == 100
+        assert no_fb_response.usage_estimated is False
+        assert no_fb_response.cost_estimate == pytest.approx(expected_cost)
+
+        # With fallback: router takes the fallback and succeeds.
+        fb_provider = MagicMock()
+        fb_provider.generate = AsyncMock(
+            return_value=ModelResponse(
+                request_id="req-fb",
+                provider="fallback",
+                model_name="fallback-model",
+                content="fallback text answer",
+                success=True,
+                prompt_tokens=10,
+                completion_tokens=10,
+                total_tokens=20,
+            )
+        )
+        fb_router = ModelRouter({"providers": {}, "enable_fallback": True})
+        fb_router.registry.providers[provider_name] = _make_provider()
+        fb_router.registry.providers["fallback"] = fb_provider
+        fb_response = await fb_router.route_and_generate(
+            ModelRequest(prompt="Search papers.", max_tokens=500),
+            routing_decision={
+                "primary_model": {"provider": provider_name, "name": model_name},
+                "fallback_models": [
+                    SimpleNamespace(provider="fallback", name="fallback-model")
+                ],
+            },
+        )
+        assert fb_response.success is True
+        assert fb_response.provider == "fallback"
+        assert fb_response.content == "fallback text answer"
+        assert fb_router.fallback_count == 1
+        assert fb_router.success_count == 1
+
+    async def test_openrouter_stream_does_not_yield_empty_text_for_null_tool_only_response(
+        self,
+    ) -> None:
+        from src.ai_brain.providers.base_provider import ModelRequest
+        from src.ai_brain.providers.model_router import ModelRouter
+        from src.ai_brain.providers.openrouter_provider import OpenRouterProvider
+
+        openrouter = OpenRouterProvider(
+            {"api_key": "k", "validate_slugs_on_startup": False}
+        )
+        openrouter._config_loaded = True
+        openrouter.supported_models = ["deepseek/deepseek-chat"]
+        tool_only_http = MagicMock()
+        tool_only_http.status_code = 200
+        tool_only_http.raise_for_status = MagicMock()
+        tool_only_http.json.return_value = {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "search", "arguments": "{}"},
+                            }
+                        ],
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": 60,
+                "completion_tokens": 40,
+                "total_tokens": 100,
+            },
+        }
+        mock_client = AsyncMock()
+        mock_client.post = AsyncMock(return_value=tool_only_http)
+        openrouter.client = mock_client
+
+        request = ModelRequest(prompt="Search papers.", max_tokens=500)
+        direct_chunks = [
+            chunk
+            async for chunk in openrouter.stream(request, "deepseek/deepseek-chat")
+        ]
+        assert "" not in direct_chunks
+        assert len(direct_chunks) == 1
+        assert direct_chunks[0].startswith("Error: ")
+
+        router = ModelRouter({"providers": {}, "enable_fallback": False})
+        router.registry.providers["openrouter"] = openrouter
+        routed_chunks = [
+            chunk
+            async for chunk in router.stream_response(
+                request,
+                {
+                    "primary_model": {
+                        "provider": "openrouter",
+                        "name": "deepseek/deepseek-chat",
+                    }
+                },
+            )
+        ]
+        assert "" not in routed_chunks
+        assert len(routed_chunks) == 1
+        assert routed_chunks[0].startswith("Error: ")
+
     @pytest.mark.parametrize(
         ("provider_name", "model_name"),
         [
@@ -1745,6 +2132,8 @@ class TestModelCallBoundary:
             )
             # Tool-only result is not a usable text answer, yet settles its reported charge.
             assert first_result.succeeded is False
+            assert first_result.response.success is False
+            assert router.success_count == 0
             assert first_result.usage_certainty is UsageCertainty.REPORTED
             assert first_result.total_tokens == 100
             assert ledger.unknown_usage_calls == 0
@@ -1758,6 +2147,7 @@ class TestModelCallBoundary:
             )
             assert second_result.succeeded is True
             assert second_result.content == "final answer"
+            assert router.success_count == 1
 
             async with factory() as session:
                 rows = (

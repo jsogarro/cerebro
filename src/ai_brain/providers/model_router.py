@@ -32,7 +32,15 @@ from .base_provider import (
 
 logger = get_logger(__name__)
 
-_REQUEST_FAULTS = frozenset({"validation_error", "model_error"})
+_REQUEST_FAULTS = frozenset({"validation_error", "model_error", "empty_response"})
+
+
+@dataclass(frozen=True)
+class _FallbackModel:
+    """Fallback target matching the attribute contract read by route_and_generate."""
+
+    provider: str
+    name: str | None = None
 
 
 class _RouterStateError(RuntimeError):
@@ -172,9 +180,12 @@ class ModelRouter:
                 request, primary_provider, primary_model
             )
 
-            if response.success:
+            if self._is_usable_text_response(response):
                 self.success_count += 1
                 return response
+
+            billed_failure = response if self._has_reported_usage(response) else None
+            fallback_dispatched = False
 
             # Try fallback providers if enabled
             if self.fallback_enabled and fallback_models:
@@ -188,11 +199,12 @@ class ModelRouter:
                     fallback_model_name = fallback_model.name
 
                     try:
+                        fallback_dispatched = True
                         response = await self._try_provider(
                             request, fallback_provider, fallback_model_name
                         )
 
-                        if response.success:
+                        if self._is_usable_text_response(response):
                             self.fallback_count += 1
                             self.success_count += 1
                             return response
@@ -208,6 +220,17 @@ class ModelRouter:
 
             # All providers failed
             logger.error("All providers failed for request")
+            if billed_failure is not None and not fallback_dispatched:
+                if billed_failure.success:
+                    billed_failure.success = False
+                    billed_failure.error_type = (
+                        billed_failure.error_type or "empty_response"
+                    )
+                    billed_failure.error_message = (
+                        billed_failure.error_message
+                        or "Response contained no text content"
+                    )
+                return billed_failure
             return self._create_failure_response(request, "All providers failed")
 
         except _RouterStateError as e:
@@ -238,6 +261,24 @@ class ModelRouter:
         self._record_outcome(provider_name, response)
 
         return response
+
+    @staticmethod
+    def _is_usable_text_response(response: ModelResponse) -> bool:
+        return bool(
+            response.success
+            and isinstance(response.content, str)
+            and response.content.strip()
+        )
+
+    @staticmethod
+    def _has_reported_usage(response: ModelResponse) -> bool:
+        total = response.total_tokens
+        return (
+            isinstance(total, int)
+            and not isinstance(total, bool)
+            and total > 0
+            and not response.usage_estimated
+        )
 
     @staticmethod
     def _spec_has_capability(spec: Any, capability: ModelCapability) -> bool:
@@ -286,7 +327,13 @@ class ModelRouter:
         if spec_map is None:
             spec_map = getattr(provider, "model_specs", None)
         if isinstance(spec_map, dict) and model_id in spec_map:
-            return "multimodal" in spec_map[model_id].get("strengths", ())
+            explicit_caps = spec_map[model_id].get("capabilities")
+            if explicit_caps is not None:
+                return any(
+                    (cap.value if hasattr(cap, "value") else str(cap))
+                    == capability.value
+                    for cap in explicit_caps
+                )
         return True
 
     def _legacy_capable_models(
@@ -294,6 +341,8 @@ class ModelRouter:
         provider_name: str,
         provider: BaseProvider,
         capability: ModelCapability,
+        *,
+        request: ModelRequest | None = None,
     ) -> list[tuple[str, str]]:
         config_loaded = bool(getattr(provider, "_config_loaded", False))
         raw_caps = list(getattr(provider, "supported_capabilities", ()))
@@ -304,11 +353,15 @@ class ModelRouter:
         if capability not in raw_caps:
             return []
 
-        raw_models = list(getattr(provider, "supported_models", ()))
-        if not config_loaded and not raw_models:
-            legacy_models = getattr(provider, "_get_supported_models_legacy", None)
-            if callable(legacy_models):
-                raw_models = list(legacy_models())
+        resolve_model = getattr(provider, "resolve_model_name", None)
+        if request is not None and callable(resolve_model):
+            raw_models = [str(resolve_model(request))]
+        else:
+            raw_models = list(getattr(provider, "supported_models", ()))
+            if not config_loaded and not raw_models:
+                legacy_models = getattr(provider, "_get_supported_models_legacy", None)
+                if callable(legacy_models):
+                    raw_models = list(legacy_models())
         return [
             (provider_name, model_id)
             for model_id in raw_models
@@ -320,6 +373,8 @@ class ModelRouter:
         available_providers: list[str],
         capability: ModelCapability,
         preferred_providers: tuple[str, ...] = (),
+        *,
+        request: ModelRequest | None = None,
     ) -> list[tuple[str, str]]:
         """Return ``(provider, model)`` pairs that are enabled, priced, and capable."""
         ordered = [p for p in preferred_providers if p in available_providers] + [
@@ -337,7 +392,9 @@ class ModelRouter:
                 )
             else:
                 candidates.extend(
-                    self._legacy_capable_models(provider_name, provider, capability)
+                    self._legacy_capable_models(
+                        provider_name, provider, capability, request=request
+                    )
                 )
         return candidates
 
@@ -361,6 +418,7 @@ class ModelRouter:
                 available_providers,
                 ModelCapability.MULTIMODAL,
                 preferred_providers=("gemini",),
+                request=request,
             )
             if not candidates:
                 raise _UnsupportedRouteError(
@@ -373,7 +431,7 @@ class ModelRouter:
                     "name": selected_model,
                 },
                 "fallback_models": [
-                    {"provider": fp, "name": fm} for fp, fm in candidates[1:3]
+                    _FallbackModel(provider=fp, name=fm) for fp, fm in candidates[1:3]
                 ],
             }
 
@@ -402,7 +460,7 @@ class ModelRouter:
         return {
             "primary_model": {"provider": primary_provider, "name": primary_model},
             "fallback_models": [
-                {"provider": fp, "name": None} for fp in fallback_providers[:2]
+                _FallbackModel(provider=fp, name=None) for fp in fallback_providers[:2]
             ],
         }
 

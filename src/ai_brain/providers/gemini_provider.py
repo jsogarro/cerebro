@@ -80,24 +80,40 @@ class GeminiProvider(BaseProvider):
                 "context_window": 1000000,
                 "cost_per_1k_tokens": 0.001,
                 "max_output_tokens": 65536,
+                "capabilities": [
+                    "text_generation",
+                    "chat",
+                    "reasoning",
+                    "analysis",
+                    "multimodal",
+                ],
                 "strengths": ["general_purpose", "reliable", "balanced", "multimodal"],
             },
             "gemini-pro": {
                 "context_window": 100000,
                 "cost_per_1k_tokens": 0.001,
                 "max_output_tokens": 8000,
+                "capabilities": ["text_generation", "chat", "reasoning", "analysis"],
                 "strengths": ["general_purpose", "reliable", "balanced"],
             },
             "gemini-pro-vision": {
                 "context_window": 100000,
                 "cost_per_1k_tokens": 0.0015,
                 "max_output_tokens": 8000,
+                "capabilities": ["text_generation", "multimodal", "vision"],
                 "strengths": ["multimodal", "vision", "image_analysis"],
             },
             "gemini-ultra": {
                 "context_window": 100000,
                 "cost_per_1k_tokens": 0.003,
                 "max_output_tokens": 8000,
+                "capabilities": [
+                    "text_generation",
+                    "chat",
+                    "reasoning",
+                    "analysis",
+                    "multimodal",
+                ],
                 "strengths": ["high_quality", "complex_reasoning", "premium"],
             },
         }
@@ -466,9 +482,13 @@ class GeminiProvider(BaseProvider):
             )
         legacy_spec = self.model_specs.get(model_name)
         if legacy_spec is not None:
-            strengths = legacy_spec.get("strengths", ())
-            if isinstance(strengths, (list, tuple, set)):
-                return "multimodal" in strengths
+            capabilities = legacy_spec.get("capabilities")
+            if isinstance(capabilities, (list, tuple, set)):
+                return any(
+                    (cap.value if hasattr(cap, "value") else str(cap))
+                    == ModelCapability.MULTIMODAL.value
+                    for cap in capabilities
+                )
         return "vision" in model_name or "ultra" in model_name
 
     def get_rate_limits(self) -> dict[str, int]:

@@ -328,6 +328,7 @@ class DeepSeekProvider(BaseProvider):
         message = choices[0].get("message") or {}
         raw_content = message.get("content")
         content = raw_content if isinstance(raw_content, str) else ""
+        has_usable_text = isinstance(raw_content, str) and bool(raw_content.strip())
         finish_reason = choices[0].get("finish_reason") or "completed"
 
         # Extract usage information
@@ -348,6 +349,33 @@ class DeepSeekProvider(BaseProvider):
         end_time = datetime.now()
         latency_ms = int((end_time - start_time).total_seconds() * 1000)
         cost = self._calculate_cost(prompt_tokens, completion_tokens, model_name)
+
+        metadata = {
+            "api_response_id": response_data.get("id"),
+            "model_version": response_data.get("model"),
+            "created": response_data.get("created"),
+        }
+
+        if not has_usable_text:
+            return ModelResponse(
+                request_id=request.request_id,
+                content=content,
+                model_name=model_name,
+                provider=self.provider_name,
+                completion_tokens=completion_tokens,
+                prompt_tokens=prompt_tokens,
+                total_tokens=total_tokens,
+                usage_estimated=usage_estimated,
+                latency_ms=latency_ms,
+                processing_time_ms=latency_ms,
+                confidence_score=0.0,
+                success=False,
+                error_message="DeepSeek error: empty_response",
+                error_type="empty_response",
+                cost_estimate=cost,
+                finish_reason=finish_reason,
+                metadata=metadata,
+            )
 
         # Calculate confidence score (heuristic based on response characteristics)
         confidence_score = self._calculate_confidence_score(
@@ -377,11 +405,7 @@ class DeepSeekProvider(BaseProvider):
             success=True,
             cost_estimate=cost,
             finish_reason=finish_reason,
-            metadata={
-                "api_response_id": response_data.get("id"),
-                "model_version": response_data.get("model"),
-                "created": response_data.get("created"),
-            },
+            metadata=metadata,
         )
 
     def _calculate_confidence_score(
