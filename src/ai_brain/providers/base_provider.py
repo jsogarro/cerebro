@@ -56,20 +56,22 @@ def resolve_reported_usage(
     completion_tokens: object,
     total_tokens: object,
     *,
-    content: str,
+    content: str | None,
 ) -> tuple[int, int, int] | None:
     """Return ``(prompt, completion, total)`` only for a complete, consistent breakdown."""
-    if not (
-        _is_token_count(prompt_tokens)
-        and _is_token_count(completion_tokens)
-        and _is_token_count(total_tokens)
-    ):
+    if not (_is_token_count(prompt_tokens) and _is_token_count(completion_tokens)):
         return None
-    if total_tokens <= 0 or prompt_tokens + completion_tokens != total_tokens:
+    if total_tokens is None:
+        resolved_total = prompt_tokens + completion_tokens
+    elif _is_token_count(total_tokens):
+        resolved_total = total_tokens
+    else:
+        return None
+    if resolved_total <= 0 or prompt_tokens + completion_tokens != resolved_total:
         return None
     if content and completion_tokens == 0:
         return None
-    return prompt_tokens, completion_tokens, total_tokens
+    return prompt_tokens, completion_tokens, resolved_total
 
 
 class ProviderHttpError(RuntimeError):

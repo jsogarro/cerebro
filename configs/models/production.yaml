@@ -113,8 +113,8 @@ selection_rules:
       quality_threshold: 0.80
 
     multimodal:
-      preferred_models: ["gemini-pro-vision"]
-      required_capabilities: ["multimodal", "vision"]
+      preferred_models: ["gemini-2.5-flash"]
+      required_capabilities: ["multimodal"]
       quality_threshold: 0.85
 
 # Production monitoring and alerting

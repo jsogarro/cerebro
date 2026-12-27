@@ -325,8 +325,10 @@ class DeepSeekProvider(BaseProvider):
         if not choices:
             raise RuntimeError("No response choices returned")
 
-        content = choices[0].get("message", {}).get("content", "")
-        finish_reason = choices[0].get("finish_reason", "completed")
+        message = choices[0].get("message") or {}
+        raw_content = message.get("content")
+        content = raw_content if isinstance(raw_content, str) else ""
+        finish_reason = choices[0].get("finish_reason") or "completed"
 
         # Extract usage information
         raw_usage = response_data.get("usage")
@@ -384,7 +386,7 @@ class DeepSeekProvider(BaseProvider):
 
     def _calculate_confidence_score(
         self,
-        content: str,
+        content: str | None,
         finish_reason: str,
         request: ModelRequest,
         response_data: dict[str, Any],
@@ -392,6 +394,7 @@ class DeepSeekProvider(BaseProvider):
         """Calculate confidence score for the response."""
 
         base_confidence = 0.8  # Base confidence for DeepSeek
+        text = content or ""
 
         # Adjust based on finish reason
         if finish_reason == "stop":
@@ -400,7 +403,7 @@ class DeepSeekProvider(BaseProvider):
             base_confidence -= 0.1  # Truncated response
 
         # Adjust based on response length and request
-        if len(content) < 10:
+        if len(text) < 10:
             base_confidence -= 0.2  # Very short response might be incomplete
 
         # Adjust based on complexity requirements
@@ -409,7 +412,7 @@ class DeepSeekProvider(BaseProvider):
             base_confidence += 0.1
 
         if any(
-            keyword in content.lower()
+            keyword in text.lower()
             for keyword in ["equation", "formula", "calculate", "proof", "theorem"]
         ):
             base_confidence += 0.1

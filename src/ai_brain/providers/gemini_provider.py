@@ -455,6 +455,20 @@ class GeminiProvider(BaseProvider):
 
     def supports_multimodal(self, model_name: str) -> bool:
         """Check if a specific model supports multimodal inputs."""
+        if self._config_loaded and self.model_config_manager is not None:
+            spec = self._model_specs.get(model_name)
+            if spec is None or not spec.enabled:
+                return False
+            return any(
+                (cap.value if hasattr(cap, "value") else str(cap))
+                == ModelCapability.MULTIMODAL.value
+                for cap in spec.capabilities
+            )
+        legacy_spec = self.model_specs.get(model_name)
+        if legacy_spec is not None:
+            strengths = legacy_spec.get("strengths", ())
+            if isinstance(strengths, (list, tuple, set)):
+                return "multimodal" in strengths
         return "vision" in model_name or "ultra" in model_name
 
     def get_rate_limits(self) -> dict[str, int]:

@@ -442,8 +442,9 @@ class OpenRouterProvider(BaseProvider):
                 request, ValueError("No choices in response"), "empty_response"
             )
 
-        message = choices[0].get("message", {})
-        content = message.get("content", "")
+        message = choices[0].get("message") or {}
+        raw_content = message.get("content")
+        content = raw_content if isinstance(raw_content, str) else ""
 
         # Extract token usage
         raw_usage = response_data.get("usage")
@@ -466,7 +467,7 @@ class OpenRouterProvider(BaseProvider):
         confidence = self._estimate_confidence(content, request)
 
         # Extract finish reason
-        finish_reason = choices[0].get("finish_reason", "completed")
+        finish_reason = choices[0].get("finish_reason") or "completed"
 
         return ModelResponse(
             request_id=request.request_id,
@@ -485,7 +486,7 @@ class OpenRouterProvider(BaseProvider):
             finish_reason=finish_reason,
         )
 
-    def _estimate_confidence(self, content: str, request: ModelRequest) -> float:
+    def _estimate_confidence(self, content: str | None, request: ModelRequest) -> float:
         """Estimate confidence score for the response.
 
         Simple heuristic based on response characteristics.
@@ -499,11 +500,12 @@ class OpenRouterProvider(BaseProvider):
             Confidence score between 0.0 and 1.0
         """
         base_confidence = 0.85
+        text = content or ""
 
         # Adjust based on response length
-        if len(content) < 10:
+        if len(text) < 10:
             base_confidence -= 0.2
-        elif len(content) > 100:
+        elif len(text) > 100:
             base_confidence += 0.05
 
         # Adjust based on complexity

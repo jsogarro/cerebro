@@ -1211,6 +1211,586 @@ class TestModelCallBoundary:
         assert reserved == []
         mock_client.post.assert_not_called()
 
+    @pytest.mark.parametrize(
+        ("prompt_tokens", "completion_tokens", "total_tokens", "content", "expected"),
+        [
+            (60, 40, None, "answer text", (60, 40, 100)),
+            (100, 0, None, "", (100, 0, 100)),
+            (60, None, None, "answer text", None),
+            (None, 40, None, "answer text", None),
+            (None, None, 100, "answer text", None),
+            (60, 40, 99, "answer text", None),
+            (60, 40, 101, "answer text", None),
+            (60, 40, "100", "answer text", None),
+            (60, 40, True, "answer text", None),
+            (0, 0, None, "", None),
+            (100, 0, None, "answer text", None),
+        ],
+    )
+    def test_resolve_reported_usage_derives_absent_total_and_rejects_invalid(
+        self,
+        prompt_tokens: object,
+        completion_tokens: object,
+        total_tokens: object,
+        content: str,
+        expected: tuple[int, int, int] | None,
+    ) -> None:
+        from src.ai_brain.providers.base_provider import resolve_reported_usage
+
+        assert (
+            resolve_reported_usage(
+                prompt_tokens, completion_tokens, total_tokens, content=content
+            )
+            == expected
+        )
+
+    @pytest.mark.parametrize(
+        ("provider_name", "model_name"),
+        [
+            ("deepseek", "deepseek-v3"),
+            ("openrouter", "deepseek/deepseek-chat"),
+        ],
+    )
+    async def test_missing_total_tokens_settles_known_and_admits_second_reservation(
+        self,
+        tmp_path: Any,
+        provider_name: str,
+        model_name: str,
+    ) -> None:
+        import uuid
+
+        from sqlalchemy import select
+        from sqlalchemy.ext.asyncio import (
+            AsyncSession,
+            async_sessionmaker,
+            create_async_engine,
+        )
+
+        from src.ai_brain.providers.base_provider import ModelRequest
+        from src.ai_brain.providers.deepseek_provider import DeepSeekProvider
+        from src.ai_brain.providers.model_router import ModelRouter
+        from src.ai_brain.providers.openrouter_provider import OpenRouterProvider
+        from src.models.db.base import Base
+        from src.models.db.model_call_reservation import ModelCallReservation
+        from src.repositories.model_call_reservation_repository import (
+            ModelCallReservationRepository,
+            OwnerBudget,
+        )
+        from src.services.model_invocation import (
+            MODEL_INVOCATION_CONTEXT_KEY,
+            MODEL_PRICING,
+            ModelInvocationContext,
+        )
+
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path}/{provider_name}_no_total.db"
+        )
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            factory = async_sessionmaker(engine, expire_on_commit=False)
+
+            class _LiveOwner:
+                kind = "research_run"
+                owner_id = f"run-{uuid.uuid4()}"
+
+                async def lock(
+                    self, session: AsyncSession, organization_id: uuid.UUID
+                ) -> OwnerBudget:
+                    del session, organization_id
+                    return OwnerBudget(
+                        max_tokens=100_000,
+                        max_cost_usd=Decimal("1"),
+                        fencing_token=1,
+                        live=True,
+                    )
+
+            journal = ModelCallReservationRepository(
+                factory,
+                organization_id=uuid.uuid4(),
+                owner=_LiveOwner(),
+                daily_limit_usd=Decimal("100"),
+            )
+            ledger = BudgetLedger(_budget(cost="1"))
+
+            provider: Any
+            if provider_name == "deepseek":
+                provider = DeepSeekProvider({"api_key": "k"})
+            else:
+                provider = OpenRouterProvider(
+                    {"api_key": "k", "validate_slugs_on_startup": False}
+                )
+            provider._config_loaded = True
+            provider.supported_models = [model_name]
+
+            mock_http_response = MagicMock()
+            mock_http_response.status_code = 200
+            mock_http_response.raise_for_status = MagicMock()
+            mock_http_response.json.return_value = {
+                "choices": [
+                    {
+                        "message": {"content": "answer text"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 60,
+                    "completion_tokens": 40,
+                },
+            }
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(return_value=mock_http_response)
+            provider.client = mock_client
+
+            router = ModelRouter({"providers": {}, "enable_fallback": False})
+            router.registry.providers[provider_name] = provider
+
+            task = AgentTask(
+                id=f"t-{provider_name}-no-total",
+                agent_type="test_budget",
+                input_data={"query": "q"},
+                context={
+                    MODEL_INVOCATION_CONTEXT_KEY: ModelInvocationContext(
+                        ledger=ledger,
+                        journal=journal,
+                        fencing_token=1,
+                    )
+                },
+            )
+            decision = {
+                "primary_model": {"provider": provider_name, "name": model_name}
+            }
+            pricing = MODEL_PRICING[model_name]
+            expected_call_cost = (
+                Decimal(60) * pricing.input_usd_per_token
+                + Decimal(40) * pricing.output_usd_per_token
+            )
+
+            first = await _Worker()._metered_route_and_generate(
+                SimpleNamespace(router=router),
+                ModelRequest(prompt="Summarize.", max_tokens=500),
+                task,
+                decision,
+            )
+            assert first.success is True
+            assert first.total_tokens == 100
+            assert first.usage_estimated is False
+            assert ledger.unknown_usage_calls == 0
+
+            # Second reservation for the same owner must be admitted.
+            second = await _Worker()._metered_route_and_generate(
+                SimpleNamespace(router=router),
+                ModelRequest(prompt="Continue.", max_tokens=500),
+                task,
+                decision,
+            )
+            assert second.success is True
+
+            async with factory() as session:
+                rows = (
+                    (await session.execute(select(ModelCallReservation)))
+                    .scalars()
+                    .all()
+                )
+            assert len(rows) == 2
+            for row in rows:
+                assert row.settlement_state == "settled_known"
+                assert row.actual_tokens == 100
+                assert float(Decimal(str(row.actual_cost_usd))) == pytest.approx(
+                    float(expected_call_cost)
+                )
+            totals = await journal.totals()
+            assert totals.uncertain_cost_usd == Decimal(0)
+            assert totals.known_tokens == 200
+        finally:
+            await engine.dispose()
+
+    async def test_production_selection_rules_prefer_enabled_priced_capable_models(
+        self,
+    ) -> None:
+        from src.ai_brain.config.model_config_manager import ModelConfigManager
+        from src.services.model_invocation import MODEL_PRICING
+
+        manager = ModelConfigManager({"environment": "production"})
+        try:
+            snapshot = await manager.reload_configuration()
+        finally:
+            await manager.close()
+
+        enabled_providers = snapshot.config.get_enabled_providers()
+        enabled_models = {
+            model_id: spec
+            for model_id, spec in snapshot.config.get_enabled_models().items()
+            if spec.provider in enabled_providers
+        }
+        raw = snapshot.config.model_dump()
+        selection_rules = raw["selection_rules"]
+        multimodal_pref = selection_rules["domain_preferences"]["multimodal"]
+        assert multimodal_pref["preferred_models"]
+        assert "gemini-pro-vision" not in multimodal_pref["preferred_models"]
+        assert "gemini-2.5-flash" in multimodal_pref["preferred_models"]
+
+        rule_entries: list[tuple[str, dict[str, Any]]] = [
+            (name, rule)
+            for name, rule in selection_rules.items()
+            if isinstance(rule, dict) and "preferred_models" in rule
+        ]
+        rule_entries.extend(
+            (f"domain_preferences.{domain}", rule)
+            for domain, rule in selection_rules["domain_preferences"].items()
+        )
+        for rule_name, rule in rule_entries:
+            required_caps = set(rule.get("required_capabilities", []))
+            for model_id in rule["preferred_models"]:
+                assert model_id in enabled_models, (
+                    f"production {rule_name} prefers disabled/unroutable model {model_id!r}"
+                )
+                assert model_id in MODEL_PRICING, (
+                    f"production {rule_name} prefers unpriced model {model_id!r}"
+                )
+                model_caps = {
+                    cap.value if hasattr(cap, "value") else str(cap)
+                    for cap in enabled_models[model_id].capabilities
+                }
+                assert required_caps <= model_caps, (
+                    f"production {rule_name} model {model_id!r} lacks {required_caps - model_caps}"
+                )
+
+    async def test_model_router_selects_enabled_priced_multimodal_model_or_fails_explicitly(
+        self,
+        tmp_path: Any,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import shutil
+
+        from src.ai_brain.config.model_config_manager import (
+            DEFAULT_MODEL_CONFIG_DIR,
+            ModelConfigManager,
+        )
+        from src.ai_brain.providers.base_provider import ModelRequest
+        from src.ai_brain.providers.deepseek_provider import DeepSeekProvider
+        from src.ai_brain.providers.gemini_provider import GeminiProvider
+        from src.ai_brain.providers.model_router import ModelRouter
+        from src.services import gemini_service as gemini_service_module
+        from src.services.gemini_service import GeminiResult
+        from src.services.model_invocation import MODEL_PRICING
+
+        monkeypatch.setattr(
+            gemini_service_module, "ChatGoogleGenerativeAI", lambda **_k: None
+        )
+        dispatched_models: list[str] = []
+
+        async def fake_generate(
+            _self: Any,
+            _prompt: str,
+            *,
+            record_metrics: bool = True,
+            options: Any = None,
+        ) -> GeminiResult:
+            del record_metrics
+            dispatched_models.append(options.model_name if options else "")
+            return GeminiResult("image description", "STOP", 20, 10, 30)
+
+        monkeypatch.setattr(
+            gemini_service_module.GeminiService,
+            "generate_content_result",
+            fake_generate,
+        )
+
+        # Case 1: production catalog + Gemini available selects gemini-2.5-flash.
+        prod_manager = ModelConfigManager({"environment": "production"})
+        await prod_manager.initialize()
+        try:
+            gemini = GeminiProvider({"api_key": "k"})
+            gemini.model_config_manager = prod_manager
+            deepseek = DeepSeekProvider({"api_key": "k"})
+            deepseek.model_config_manager = prod_manager
+
+            router = ModelRouter({"providers": {}, "enable_fallback": False})
+            router.registry.providers["deepseek"] = deepseek
+            router.registry.providers["gemini"] = gemini
+
+            for complexity in (0.5, 0.9):
+                dispatched_models.clear()
+                response = await router.route_and_generate(
+                    ModelRequest(
+                        prompt="Describe this chart.",
+                        domain="multimodal",
+                        complexity_score=complexity,
+                    )
+                )
+                assert response.success is True, response.error_message
+                assert response.provider == "gemini"
+                assert response.model_name == "gemini-2.5-flash"
+                assert response.model_name in MODEL_PRICING
+                assert dispatched_models == ["gemini-2.5-flash"]
+        finally:
+            await prod_manager.close()
+
+        # Case 2: only non-multimodal provider available returns explicit unsupported route.
+        ds_only_router = ModelRouter({"providers": {}, "enable_fallback": False})
+        ds_provider = DeepSeekProvider({"api_key": "k"})
+        ds_provider.generate = AsyncMock(side_effect=AssertionError("must not call"))  # type: ignore[method-assign]
+        ds_only_router.registry.providers["deepseek"] = ds_provider
+        unsupported = await ds_only_router.route_and_generate(
+            ModelRequest(prompt="Describe this chart.", domain="multimodal")
+        )
+        assert unsupported.success is False
+        assert unsupported.provider == "router"
+        assert unsupported.error_type == "unsupported_route"
+        ds_provider.generate.assert_not_called()
+
+        # Case 3: Gemini registered, but no enabled priced multimodal model exists.
+        catalog_dir = tmp_path / "models_no_mm"
+        shutil.copytree(DEFAULT_MODEL_CONFIG_DIR, catalog_dir)
+        prod_yaml = catalog_dir / "production.yaml"
+        prod_yaml.write_text(
+            prod_yaml.read_text(encoding="utf-8").replace(
+                "  gemini-2.5-flash:\n    enabled: true",
+                "  gemini-2.5-flash:\n    enabled: false",
+            ),
+            encoding="utf-8",
+        )
+        no_mm_manager = ModelConfigManager(
+            {"config_dir": str(catalog_dir), "environment": "production"}
+        )
+        await no_mm_manager.initialize()
+        try:
+            disabled_gemini = GeminiProvider({"api_key": "k"})
+            disabled_gemini.model_config_manager = no_mm_manager
+            disabled_gemini.generate = AsyncMock(  # type: ignore[method-assign]
+                side_effect=AssertionError("must not call")
+            )
+            no_mm_router = ModelRouter({"providers": {}, "enable_fallback": False})
+            no_mm_router.registry.providers["gemini"] = disabled_gemini
+            no_mm_response = await no_mm_router.route_and_generate(
+                ModelRequest(prompt="Describe this chart.", domain="multimodal")
+            )
+            assert no_mm_response.success is False
+            assert no_mm_response.provider == "router"
+            assert no_mm_response.error_type == "unsupported_route"
+            disabled_gemini.generate.assert_not_called()
+        finally:
+            await no_mm_manager.close()
+
+        # Case 4: legacy GeminiProvider (no ModelConfigManager) still picks gemini-2.5-flash.
+        legacy_router = ModelRouter({"providers": {}, "enable_fallback": False})
+        legacy_router.registry.providers["gemini"] = GeminiProvider({"api_key": "k"})
+        dispatched_models.clear()
+        legacy_response = await legacy_router.route_and_generate(
+            ModelRequest(prompt="Describe this chart.", domain="multimodal")
+        )
+        assert legacy_response.success is True, legacy_response.error_message
+        assert legacy_response.model_name == "gemini-2.5-flash"
+        assert dispatched_models == ["gemini-2.5-flash"]
+
+    @pytest.mark.parametrize(
+        ("provider_name", "model_name"),
+        [
+            ("openrouter", "deepseek/deepseek-chat"),
+            ("deepseek", "deepseek-v3"),
+        ],
+    )
+    async def test_tool_only_null_content_response_settles_known_and_admits_next_call(
+        self,
+        tmp_path: Any,
+        provider_name: str,
+        model_name: str,
+    ) -> None:
+        import uuid
+
+        from sqlalchemy import select
+        from sqlalchemy.ext.asyncio import (
+            AsyncSession,
+            async_sessionmaker,
+            create_async_engine,
+        )
+
+        from src.ai_brain.providers.base_provider import ModelRequest
+        from src.ai_brain.providers.deepseek_provider import DeepSeekProvider
+        from src.ai_brain.providers.model_router import ModelRouter
+        from src.ai_brain.providers.openrouter_provider import OpenRouterProvider
+        from src.models.db.base import Base
+        from src.models.db.model_call_reservation import ModelCallReservation
+        from src.repositories.model_call_reservation_repository import (
+            ModelCallReservationRepository,
+            OwnerBudget,
+        )
+        from src.services.model_invocation import (
+            MODEL_INVOCATION_CONTEXT_KEY,
+            MODEL_PRICING,
+            ModelInvocationContext,
+            UsageCertainty,
+        )
+
+        engine = create_async_engine(
+            f"sqlite+aiosqlite:///{tmp_path}/{provider_name}_tool_null.db"
+        )
+        try:
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            factory = async_sessionmaker(engine, expire_on_commit=False)
+
+            class _LiveOwner:
+                kind = "research_run"
+                owner_id = f"run-{uuid.uuid4()}"
+
+                async def lock(
+                    self, session: AsyncSession, organization_id: uuid.UUID
+                ) -> OwnerBudget:
+                    del session, organization_id
+                    return OwnerBudget(
+                        max_tokens=100_000,
+                        max_cost_usd=Decimal("1"),
+                        fencing_token=1,
+                        live=True,
+                    )
+
+            journal = ModelCallReservationRepository(
+                factory,
+                organization_id=uuid.uuid4(),
+                owner=_LiveOwner(),
+                daily_limit_usd=Decimal("100"),
+            )
+            ledger = BudgetLedger(_budget(cost="1"))
+
+            provider: Any
+            if provider_name == "deepseek":
+                provider = DeepSeekProvider({"api_key": "k"})
+            else:
+                provider = OpenRouterProvider(
+                    {"api_key": "k", "validate_slugs_on_startup": False}
+                )
+            provider._config_loaded = True
+            provider.supported_models = [model_name]
+
+            tool_only_http = MagicMock()
+            tool_only_http.status_code = 200
+            tool_only_http.raise_for_status = MagicMock()
+            tool_only_http.json.return_value = {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "search",
+                                        "arguments": "{}",
+                                    },
+                                }
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 60,
+                    "completion_tokens": 40,
+                    "total_tokens": 100,
+                },
+            }
+            followup_http = MagicMock()
+            followup_http.status_code = 200
+            followup_http.raise_for_status = MagicMock()
+            followup_http.json.return_value = {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "final answer"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 60,
+                    "completion_tokens": 40,
+                    "total_tokens": 100,
+                },
+            }
+            mock_client = AsyncMock()
+            mock_client.post = AsyncMock(side_effect=[tool_only_http, followup_http])
+            provider.client = mock_client
+
+            router = ModelRouter({"providers": {}, "enable_fallback": False})
+            router.registry.providers[provider_name] = provider
+
+            task = AgentTask(
+                id=f"t-{provider_name}-tool-null",
+                agent_type="test_budget",
+                input_data={"query": "q"},
+                context={
+                    MODEL_INVOCATION_CONTEXT_KEY: ModelInvocationContext(
+                        ledger=ledger,
+                        journal=journal,
+                        fencing_token=1,
+                    )
+                },
+            )
+            decision = {
+                "primary_model": {"provider": provider_name, "name": model_name}
+            }
+            pricing = MODEL_PRICING[model_name]
+            expected_call_cost = (
+                Decimal(60) * pricing.input_usd_per_token
+                + Decimal(40) * pricing.output_usd_per_token
+            )
+
+            first_result = await _Worker()._route_call(
+                SimpleNamespace(router=router),
+                ModelRequest(prompt="Search papers.", max_tokens=500),
+                task,
+                decision,
+            )
+            # Tool-only result is not a usable text answer, yet settles its reported charge.
+            assert first_result.succeeded is False
+            assert first_result.usage_certainty is UsageCertainty.REPORTED
+            assert first_result.total_tokens == 100
+            assert ledger.unknown_usage_calls == 0
+
+            # Follow-up reservation for the same owner is admitted.
+            second_result = await _Worker()._route_call(
+                SimpleNamespace(router=router),
+                ModelRequest(prompt="Summarize.", max_tokens=500),
+                task,
+                decision,
+            )
+            assert second_result.succeeded is True
+            assert second_result.content == "final answer"
+
+            async with factory() as session:
+                rows = (
+                    (await session.execute(select(ModelCallReservation)))
+                    .scalars()
+                    .all()
+                )
+            assert len(rows) == 2
+            for row in rows:
+                assert row.settlement_state == "settled_known"
+                assert row.actual_tokens == 100
+                assert float(Decimal(str(row.actual_cost_usd))) == pytest.approx(
+                    float(expected_call_cost)
+                )
+            totals = await journal.totals()
+            assert totals.uncertain_cost_usd == Decimal(0)
+            assert totals.known_tokens == 200
+        finally:
+            await engine.dispose()
+
+    def test_provider_confidence_helpers_accept_null_content(self) -> None:
+        from src.ai_brain.providers.base_provider import ModelRequest
+        from src.ai_brain.providers.deepseek_provider import DeepSeekProvider
+        from src.ai_brain.providers.openrouter_provider import OpenRouterProvider
+
+        req = ModelRequest(prompt="test", max_tokens=100)
+        or_conf = OpenRouterProvider({"api_key": "k"})._estimate_confidence(None, req)
+        ds_conf = DeepSeekProvider({"api_key": "k"})._calculate_confidence_score(
+            None, "tool_calls", req, {}
+        )
+        assert 0.0 <= or_conf <= 1.0
+        assert 0.0 <= ds_conf <= 1.0
+
     async def test_retries_draw_on_the_same_budget(self) -> None:
         ledger = BudgetLedger(_budget(tokens=3000))
         route = _route([_response(1000), _response(1000)])
