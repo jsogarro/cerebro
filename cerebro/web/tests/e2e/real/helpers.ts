@@ -3,7 +3,14 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
-import { expect, test, type BrowserContext, type Page, type TestInfo } from '@playwright/test';
+import {
+  expect,
+  test,
+  type BrowserContext,
+  type Page,
+  type Response,
+  type TestInfo,
+} from '@playwright/test';
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const WEB_ROOT = path.resolve(THIS_DIR, '../../..');
@@ -194,14 +201,41 @@ export async function registerAccount(
   };
 }
 
+export async function submitSignInForm(page: Page): Promise<Response> {
+  const [response] = await Promise.all([
+    page.waitForResponse(
+      (resp) =>
+        resp.request().method() === 'POST' &&
+        new URL(resp.url()).pathname === '/api/v1/auth/login',
+    ),
+    page.getByRole('button', { name: 'Sign in' }).click(),
+  ]);
+  return response;
+}
+
 export async function signInThroughUi(
   page: Page,
   email: string,
   password: string,
-): Promise<void> {
+): Promise<Response> {
   await page.getByLabel('Email').fill(email);
   await page.getByLabel('Password').fill(password);
-  await page.getByRole('button', { name: 'Sign in' }).click();
+  return submitSignInForm(page);
+}
+
+export async function recordAuthResponseTokens(response: Response): Promise<{
+  accessToken: string;
+  refreshToken: string;
+}> {
+  expect(response.status(), 'UI login response status').toBe(200);
+  const body = (await response.json()) as Partial<AuthResponseBody>;
+  const accessToken = body.tokens?.access_token ?? '';
+  const refreshToken = body.tokens?.refresh_token ?? '';
+  expect(accessToken, 'UI login response access_token').toBeTruthy();
+  expect(refreshToken, 'UI login response refresh_token').toBeTruthy();
+  recordSecret(accessToken);
+  recordSecret(refreshToken);
+  return { accessToken, refreshToken };
 }
 
 export async function sessionOutsideTrace(

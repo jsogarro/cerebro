@@ -2,12 +2,14 @@ import { expect, test } from '@playwright/test';
 import { finishRuntime, observeRuntime } from '../helpers/runtime-observer';
 import {
   backendUrl,
+  recordAuthResponseTokens,
   recordSecret,
   registerAccount,
   shot,
   SIGNED_OUT,
   signInThroughUi,
   skipUnlessRealBackend,
+  submitSignInForm,
   totp,
 } from './helpers';
 
@@ -24,7 +26,8 @@ test.describe('real-backend sign-in', () => {
     await page.goto('/app/workflows');
     await expect(page).toHaveURL(/\/login$/);
 
-    await signInThroughUi(page, account.email, account.password);
+    const loginResponse = await signInThroughUi(page, account.email, account.password);
+    const { accessToken } = await recordAuthResponseTokens(loginResponse);
     await expect(page).toHaveURL(/\/app\/workflows$/, { timeout: 15_000 });
     await expect(
       page.getByRole('heading', { name: 'Workflow catalog', exact: true }),
@@ -33,9 +36,7 @@ test.describe('real-backend sign-in', () => {
     const token = await page.evaluate(() =>
       window.localStorage.getItem('cerebro.access_token'),
     );
-    expect(token, 'access token stored after password sign-in').toBeTruthy();
-    if (!token) throw new Error('access token missing after password sign-in');
-    recordSecret(token);
+    expect(token, 'access token stored after password sign-in').toBe(accessToken);
 
     await shot(page, testInfo, 'sign-in-success');
     await finishRuntime(runtime, testInfo);
@@ -106,15 +107,14 @@ test.describe('real-backend sign-in', () => {
     const loginStep = Math.max(Math.floor(Date.now() / 30_000), enrollStep + 1);
     const loginCode = totp(seed, loginStep);
     await totpInput.fill(loginCode);
-    await page.getByRole('button', { name: 'Sign in' }).click();
+    const loginResponse = await submitSignInForm(page);
+    const { accessToken } = await recordAuthResponseTokens(loginResponse);
 
     await expect(page).toHaveURL(/\/app\/workflows$/, { timeout: 15_000 });
     const token = await page.evaluate(() =>
       window.localStorage.getItem('cerebro.access_token'),
     );
-    expect(token, 'access token stored after TOTP sign-in').toBeTruthy();
-    if (!token) throw new Error('access token missing after TOTP sign-in');
-    recordSecret(token);
+    expect(token, 'access token stored after TOTP sign-in').toBe(accessToken);
     await shot(page, testInfo, 'totp-success');
 
     // Replaying the same TOTP code on a second sign-in must be refused.
@@ -123,7 +123,7 @@ test.describe('real-backend sign-in', () => {
     await page.getByLabel('Email').fill(account.email);
     await page.getByLabel('Password').fill(account.password);
     await page.getByLabel(/Authenticator or recovery code/i).fill(loginCode);
-    await page.getByRole('button', { name: 'Sign in' }).click();
+    await submitSignInForm(page);
 
     await expect(page.getByRole('alert')).toContainText(/MFA/i, { timeout: 15_000 });
     await expect(page).toHaveURL(/\/login$/);

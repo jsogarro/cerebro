@@ -55,13 +55,14 @@ test.describe('real-backend costs', () => {
     await expect(seededRow).toContainText('$1.37');
     await expect(page.getByText(`of ${expectedLimit} limit`)).toBeVisible();
 
-    const refreshResponsePromise = page.waitForResponse(
-      (resp) =>
-        resp.request().method() === 'GET' &&
-        new URL(resp.url()).pathname === '/api/v1/costs',
-    );
-    await page.getByRole('button', { name: 'Refresh' }).click();
-    const refreshResponse = await refreshResponsePromise;
+    const [refreshResponse] = await Promise.all([
+      page.waitForResponse(
+        (resp) =>
+          resp.request().method() === 'GET' &&
+          new URL(resp.url()).pathname === '/api/v1/costs',
+      ),
+      page.getByRole('button', { name: 'Refresh' }).click(),
+    ]);
     expect(refreshResponse.status()).toBe(200);
     await expect(seededRow).toBeVisible();
 

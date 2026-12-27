@@ -8,7 +8,11 @@ import { fileURLToPath } from 'node:url';
 import { expect, test, type Route } from '@playwright/test';
 import { assertFixtureProviderBackend } from './helpers/fixture-backend-guard';
 import { finishRuntime, observeRuntime } from './helpers/runtime-observer';
-import { recordSecret } from './real/helpers';
+import {
+  recordAuthResponseTokens,
+  recordSecret,
+  signInThroughUi,
+} from './real/helpers';
 
 const realBackendEnabled = process.env.PLAYWRIGHT_REAL_BACKEND === '1';
 const backendUrl =
@@ -131,19 +135,19 @@ test.describe('real-backend Golden Run', () => {
       // 2. Sign in through the real /login UI (verifying the route guard).
       await page.goto('/app/workflows');
       await expect(page).toHaveURL(/\/login$/);
-      await page.getByLabel('Email').fill(email);
-      await page.getByLabel('Password').fill(FIXTURE_PASSWORD);
-      await page.getByRole('button', { name: 'Sign in' }).click();
+      const loginResponse = await signInThroughUi(page, email, FIXTURE_PASSWORD);
+      const { accessToken: loginAccessToken } = await recordAuthResponseTokens(loginResponse);
       await expect(page).toHaveURL(/\/app\/workflows$/, { timeout: 15_000 });
 
       const accessToken = await page.evaluate(() =>
         window.localStorage.getItem('cerebro.access_token'),
       );
-      expect(accessToken, 'signed-in access token stored in localStorage').toBeTruthy();
+      expect(accessToken, 'signed-in access token stored in localStorage').toBe(
+        loginAccessToken,
+      );
       if (!accessToken) {
         throw new Error('signed-in access token missing from localStorage');
       }
-      recordSecret(accessToken);
       const authHeaders = { Authorization: `Bearer ${accessToken}` };
 
       // 3. Verify authenticated OpenAPI handoff exposes every required route & schema family.
@@ -416,13 +420,14 @@ test.describe('real-backend Golden Run: form to priced provider', () => {
       const costInput = page.getByLabel('Cost limit');
       await expect(costInput).toHaveValue(expectedCeiling, { timeout: 15_000 });
 
-      const createResponsePromise = page.waitForResponse(
-        (resp) =>
-          resp.request().method() === 'POST' &&
-          new URL(resp.url()).pathname === '/api/v1/runs',
-      );
-      await page.getByRole('button', { name: 'Start live run' }).click();
-      const createResponse = await createResponsePromise;
+      const [createResponse] = await Promise.all([
+        page.waitForResponse(
+          (resp) =>
+            resp.request().method() === 'POST' &&
+            new URL(resp.url()).pathname === '/api/v1/runs',
+        ),
+        page.getByRole('button', { name: 'Start live run' }).click(),
+      ]);
       expect(
         createResponse.status(),
         `Expected 201 from real POST /api/v1/runs, got ${createResponse.status()}: ${await createResponse.text()}`,

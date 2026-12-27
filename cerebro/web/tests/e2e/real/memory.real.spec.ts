@@ -10,7 +10,11 @@ import {
   skipUnlessRealBackend,
 } from './helpers';
 
-async function seedMemoryEntry(accessToken: string, content: string): Promise<void> {
+async function seedMemoryEntry(
+  accessToken: string,
+  content: string,
+  tier: 'working' | 'semantic',
+): Promise<void> {
   const response = await fetch(`${backendUrl}/api/v1/memory`, {
     method: 'POST',
     headers: {
@@ -18,7 +22,7 @@ async function seedMemoryEntry(accessToken: string, content: string): Promise<vo
       Authorization: `Bearer ${accessToken}`,
     },
     body: JSON.stringify({
-      tier: 'semantic',
+      tier,
       content,
       domain: 'e2e',
       tags: ['playwright'],
@@ -39,7 +43,8 @@ test.describe('real-backend memory', () => {
     const account = await sessionOutsideTrace(context, backendUrl, 'pw_mem');
     const marker = `pw-memory-${crypto.randomBytes(4).toString('hex')}`;
     const content = `Real-backend memory verification entry ${marker}`;
-    await seedMemoryEntry(account.accessToken, content);
+    // Working memory applies literal substring matching on q (semantic search uses min_similarity=0.0).
+    await seedMemoryEntry(account.accessToken, content, 'working');
 
     const runtime = observeRuntime(page);
 
@@ -65,7 +70,7 @@ test.describe('real-backend memory', () => {
     const owner = await registerAccount('pw_mem_owner');
     const marker = `pw-memory-iso-${crypto.randomBytes(4).toString('hex')}`;
     const content = `Tenant-private memory entry ${marker}`;
-    await seedMemoryEntry(owner.accessToken, content);
+    await seedMemoryEntry(owner.accessToken, content, 'semantic');
 
     await sessionOutsideTrace(context, backendUrl, 'pw_mem_other');
     const runtime = observeRuntime(page);

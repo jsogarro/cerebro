@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import { finishRuntime, observeRuntime } from '../helpers/runtime-observer';
 import {
   assertFixtureBackend,
@@ -10,6 +10,52 @@ import {
   SIGNED_OUT,
   skipUnlessRealBackend,
 } from './helpers';
+
+const FIXTURE_ARTIFACT_QUOTE = 'reduced quarterly revenue forecast error by 14 percent';
+const OWNER_ISOLATION_OBJECTIVE = 'Tenant isolation check for Playwright';
+
+async function expectRunDetailLedgers(page: Page, runId: string): Promise<void> {
+  const artifactSection = page.locator('section[aria-labelledby="run-artifact-heading"]');
+  await expect(
+    artifactSection.getByRole('heading', { name: 'Research artifact', exact: true }),
+  ).toBeVisible({ timeout: 90_000 });
+  const artifactSheet = artifactSection.locator('article.run-artifact-sheet');
+  await expect(artifactSheet).toBeVisible({ timeout: 90_000 });
+  await expect(artifactSheet).toContainText('research_report');
+  await expect(artifactSheet).toContainText(FIXTURE_ARTIFACT_QUOTE);
+  await expect(
+    artifactSection.getByRole('heading', { name: 'Artifacts are unavailable' }),
+  ).toHaveCount(0);
+
+  const evaluationSection = page.locator('section[aria-labelledby="run-evaluation-heading"]');
+  await expect(
+    evaluationSection.getByRole('heading', { name: 'Evaluation ledger', exact: true }),
+  ).toBeVisible({ timeout: 30_000 });
+  await expect(
+    evaluationSection.getByRole('heading', { name: /fixture\.claim_support/ }),
+  ).toBeVisible({ timeout: 60_000 });
+  await expect(evaluationSection).toContainText(/passed/i);
+  await expect(
+    evaluationSection.getByRole('heading', { name: 'Evaluations are unavailable' }),
+  ).toHaveCount(0);
+
+  const operationalSection = page.locator('section[aria-labelledby="run-operations-heading"]');
+  await expect(
+    operationalSection.getByRole('heading', {
+      name: 'Provider and cost ledger',
+      exact: true,
+    }),
+  ).toBeVisible({ timeout: 30_000 });
+  await expect(operationalSection.locator('dl.run-operational-ledger')).toBeVisible({
+    timeout: 30_000,
+  });
+  await expect(operationalSection).toContainText(`Run ID: ${runId}`);
+  await expect(
+    operationalSection.getByRole('heading', {
+      name: 'Operational provenance is unavailable',
+    }),
+  ).toHaveCount(0);
+}
 
 test.describe('real-backend workflows and runs', () => {
   test.use({ storageState: SIGNED_OUT });
@@ -37,18 +83,10 @@ test.describe('real-backend workflows and runs', () => {
     const runId = decodeURIComponent(new URL(page.url()).pathname.split('/').pop() ?? '');
     expect(runId).toBeTruthy();
 
-    await expect(
-      page.getByRole('heading', { name: 'Research artifact', exact: true }),
-    ).toBeVisible({ timeout: 90_000 });
     await expect(page.getByText('Completed', { exact: true }).first()).toBeVisible({
       timeout: 90_000,
     });
-    await expect(
-      page.getByRole('heading', { name: 'Evaluation ledger' }),
-    ).toBeVisible({ timeout: 30_000 });
-    await expect(
-      page.getByRole('heading', { name: 'Provider and cost ledger' }),
-    ).toBeVisible({ timeout: 30_000 });
+    await expectRunDetailLedgers(page, runId);
     await shot(page, testInfo, 'run-detail');
 
     await page.goto('/app/runs');
@@ -64,15 +102,7 @@ test.describe('real-backend workflows and runs', () => {
     await expect(page).toHaveURL(new RegExp(`/app/runs/${encodeURIComponent(runId)}$`), {
       timeout: 15_000,
     });
-    await expect(
-      page.getByRole('heading', { name: 'Research artifact', exact: true }),
-    ).toBeVisible({ timeout: 30_000 });
-    await expect(
-      page.getByRole('heading', { name: 'Evaluation ledger' }),
-    ).toBeVisible({ timeout: 30_000 });
-    await expect(
-      page.getByRole('heading', { name: 'Provider and cost ledger' }),
-    ).toBeVisible({ timeout: 30_000 });
+    await expectRunDetailLedgers(page, runId);
 
     await finishRuntime(runtime, testInfo);
   });
@@ -95,7 +125,7 @@ test.describe('real-backend workflows and runs', () => {
       },
       body: JSON.stringify({
         workflow_id: 'research.single-worker',
-        objective: 'Tenant isolation check for Playwright',
+        objective: OWNER_ISOLATION_OBJECTIVE,
         dry_run: false,
       }),
     });
@@ -107,9 +137,31 @@ test.describe('real-backend workflows and runs', () => {
     const runId = created.run_id ?? created.id ?? '';
     expect(runId).toBeTruthy();
 
+    const encodedRunId = encodeURIComponent(runId);
+
+    // Wait for the owner's fixture artifact to persist so the absence check below proves isolation.
+    await expect
+      .poll(
+        async () => {
+          const statusResp = await fetch(`${backendUrl}/api/v1/runs/${encodedRunId}`, {
+            headers: { Authorization: `Bearer ${owner.accessToken}` },
+          });
+          if (statusResp.status !== 200) return '';
+          const body = (await statusResp.json()) as { status?: string };
+          return body.status ?? '';
+        },
+        { timeout: 90_000, intervals: [500, 1_000] },
+      )
+      .toBe('succeeded');
+    const ownerArtifactsResp = await fetch(
+      `${backendUrl}/api/v1/runs/${encodedRunId}/artifacts`,
+      { headers: { Authorization: `Bearer ${owner.accessToken}` } },
+    );
+    expect(ownerArtifactsResp.status, 'owner artifacts status').toBe(200);
+    expect(await ownerArtifactsResp.text()).toContain(FIXTURE_ARTIFACT_QUOTE);
+
     await sessionOutsideTrace(context, backendUrl, 'pw_other');
 
-    const encodedRunId = encodeURIComponent(runId);
     const notFoundPaths = [
       `/api/v1/runs/${encodedRunId}`,
       `/api/v1/runs/${encodedRunId}/tasks`,
@@ -138,14 +190,15 @@ test.describe('real-backend workflows and runs', () => {
       'Evaluations are unavailable',
       'Tasks are unavailable',
       'Events are unavailable',
+      'Operational provenance is unavailable',
     ]) {
       await expect(
         page.getByRole('heading', { name: unavailableHeading }),
       ).toBeVisible({ timeout: 30_000 });
     }
-    await expect(
-      page.getByRole('heading', { name: 'Research artifact', exact: true }),
-    ).toHaveCount(0);
+    await expect(page.getByText(FIXTURE_ARTIFACT_QUOTE)).toHaveCount(0);
+    await expect(page.getByText(OWNER_ISOLATION_OBJECTIVE)).toHaveCount(0);
+    await expect(page.locator('article.run-artifact-sheet')).toHaveCount(0);
 
     // Every RunDetail query retries twice (3 attempts total) before settling in its error state.
     const expectedObserved = notFoundPaths.flatMap((p) => [
