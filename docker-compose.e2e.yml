@@ -32,6 +32,9 @@ services:
       - OTEL_EXPORTER_OTLP_ENDPOINT=http://otlp-sink:4318
       - OTEL_SERVICE_NAME=cerebro-api-e2e
       - HF_HUB_OFFLINE=1
+      # The breach lookup calls api.pwnedpasswords.com, which the isolated
+      # network blocks; each registration would stall until its timeout.
+      - CHECK_PASSWORD_BREACHES=false
       - DEEPSEEK_API_KEY=
       - OPENROUTER_API_KEY=
       - RESEARCH_WORKFLOW_PROVIDER=deepseek

@@ -341,6 +341,31 @@ def _sql_operation(statement: str) -> str:
     return match.group(1).upper() if match else "QUERY"
 
 
+_REQUEST_SCOPE_TYPES: Final[frozenset[str]] = frozenset({"http", "websocket"})
+
+
+class _CleanOtelContextMiddleware:
+    """Start each HTTP and WebSocket ASGI request with an empty OTel context.
+
+    Uvicorn 0.54 starts pipelined keep-alive requests from inside the prior
+    response's final send with ``reset_contextvars=False``, so the new task
+    can inherit the previous SERVER span and skip extracting ``traceparent``.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self._app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") not in _REQUEST_SCOPE_TYPES:
+            await self._app(scope, receive, send)
+            return
+        token = otel_context.attach(otel_context.Context())
+        try:
+            await self._app(scope, receive, send)
+        finally:
+            otel_context.detach(token)
+
+
 def _instrument_fastapi_app(app: Any, provider: TracerProvider) -> None:
     if app in _instrumented_apps:
         return
@@ -351,6 +376,12 @@ def _instrument_fastapi_app(app: Any, provider: TracerProvider) -> None:
         tracer_provider=provider,
         exclude_spans=["receive", "send"],
     )
+    otel_build_stack = app.build_middleware_stack
+
+    def _build_with_clean_context() -> Any:
+        return _CleanOtelContextMiddleware(otel_build_stack())
+
+    app.build_middleware_stack = _build_with_clean_context
     # Starlette builds middleware_stack before lifespan runs, so rebuild it here
     # so the instrumentation middleware wraps subsequent requests.
     app.middleware_stack = app.build_middleware_stack()
