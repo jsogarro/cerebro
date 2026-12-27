@@ -1617,8 +1617,14 @@ def load_needles(
     return sorted(expanded, key=len, reverse=True)
 
 
+_TOKEN_SHAPES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"Bearer [A-Za-z0-9._-]{20,}"),
+    re.compile(r"eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*)?"),
+)
+
+
 def redact_text(text: str, needles: Sequence[str]) -> tuple[str, int]:
-    """Replace every needle occurrence with [redacted] and return (new_text, count)."""
+    """Replace needles and session-token shapes with [redacted]; return (new_text, count)."""
     count = 0
     result = text
     for needle in needles:
@@ -1628,6 +1634,11 @@ def redact_text(text: str, needles: Sequence[str]) -> tuple[str, int]:
         if hits:
             result = result.replace(needle, "[redacted]")
             count += hits
+    # Per-test session JWTs reach response bodies and logs without being
+    # registered needles; the scan rejects their shape, so remove it here.
+    for shape in _TOKEN_SHAPES:
+        result, hits = shape.subn("[redacted]", result)
+        count += hits
     return result, count
 
 
