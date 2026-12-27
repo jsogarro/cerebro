@@ -4,9 +4,11 @@
 Offline dry-run (default, no network or external database):
     CEREBRO_DISABLE_DOTENV=1 .venv/bin/python scripts/eval_c1_crossref_citations.py
 
-Live owner check (lists up to 30 minted citations from real runs for publisher-page
-comparison, reports lookup/coverage counts across real runs, and prints before/after
-reference counts for completed projects with no run id):
+Live owner check (lists up to --max-citations minted citations and, independently,
+up to --max-citations confirmed citations from real runs for publisher-page
+comparison, reports lookup/coverage counts including coverage.confirmed_dois
+counting distinct confirmed DOIs across screened runs before the --max-citations
+cap, and prints before/after reference counts for completed projects with no run id):
     .venv/bin/python scripts/eval_c1_crossref_citations.py \\
         --live --database-url "$DATABASE_URL" \\
         --organization-id "$ORGANIZATION_ID" \\
@@ -71,11 +73,18 @@ from src.agents.integrations.mcp_integration import MCPIntegration  # noqa: E402
 from src.agents.integrations.mcp_tool_specs import (  # noqa: E402
     TOOL_RESOLVE_DOI,
     ResearchToolSet,
+    crossref_record_matches_doi,
 )
 from src.api.routes import reports as report_routes  # noqa: E402
 from src.api.routes.reports import CreateReportRequest, ReportResponse  # noqa: E402
-from src.core.acquisition.doi import normalize_doi  # noqa: E402
-from src.core.acquisition.snapshots import FilesystemSnapshotStore  # noqa: E402
+from src.core.acquisition.doi import encode_doi_path, normalize_doi  # noqa: E402
+from src.core.acquisition.service import SourceAcquisitionService  # noqa: E402
+from src.core.acquisition.snapshots import (  # noqa: E402
+    FilesystemSnapshotStore,
+    SnapshotIntegrityError,
+    SnapshotNotFoundError,
+    SourcePurgedError,
+)
 from src.core.acquisition.sources import SourceType  # noqa: E402
 from src.core.budget import TOOL_BUDGET_CLASSES  # noqa: E402
 from src.core.claims.crossref_metadata import (  # noqa: E402
@@ -83,11 +92,16 @@ from src.core.claims.crossref_metadata import (  # noqa: E402
     preload_run_crossref_metadata,
 )
 from src.core.claims.materiality import build_inventory  # noqa: E402
-from src.core.claims.run_citations import REPORT_KIND, bind_run_citations  # noqa: E402
+from src.core.claims.run_citations import (  # noqa: E402
+    REPORT_KIND,
+    bind_run_citations,
+    evidence_from_row,
+)
 from src.core.config import settings  # noqa: E402
 from src.core.contracts import (  # noqa: E402
     Artifact,
     ArtifactStatus,
+    AttemptStatus,
     CapabilityDecision,
     CapabilityDecisionEffect,
     ClaimSupport,
@@ -99,6 +113,8 @@ from src.core.contracts import (  # noqa: E402
     TrustClassification,
 )
 from src.core.contracts.citation import BindingGapReason, CitationStatus  # noqa: E402
+from src.core.secret_settings import configured_secret_map  # noqa: E402
+from src.core.tools.secrets import MappingSecretProvider  # noqa: E402
 from src.mcp.tools.citation_tool import CitationTool  # noqa: E402
 from src.middleware.tenant_context import TenantContext  # noqa: E402
 from src.models.db.artifact import AgentArtifact  # noqa: E402
@@ -111,7 +127,7 @@ from src.models.db.research_project import (  # noqa: E402
     ResearchProject,
 )
 from src.models.db.research_result import ResearchResult  # noqa: E402
-from src.models.db.run_lifecycle import AgentRun  # noqa: E402
+from src.models.db.run_lifecycle import AgentRun, AgentTaskAttempt  # noqa: E402
 from src.models.db.session import tenant_session  # noqa: E402
 from src.models.db.tool_invocation import AgentToolInvocation  # noqa: E402
 from src.repositories.artifact_repository import ArtifactRepository  # noqa: E402
@@ -204,6 +220,10 @@ def _dedupe_rows_by_doi(
     return deduped
 
 
+def _publisher_url(doi: str) -> str:
+    return f"https://doi.org/{encode_doi_path(doi)}" if doi else ""
+
+
 def _minted_rows_from_response(
     run_id: str,
     response: ReportResponse,
@@ -229,7 +249,7 @@ def _minted_rows_from_response(
                 "title": title,
                 "year": year,
                 "first_author": first_author,
-                "publisher_url": f"https://doi.org/{doi}" if doi else "",
+                "publisher_url": _publisher_url(doi),
             }
         )
     return rows
@@ -337,7 +357,7 @@ def _minted_rows_from_bound(
                 "title": title,
                 "year": year,
                 "first_author": first_author,
-                "publisher_url": f"https://doi.org/{doi}" if doi else "",
+                "publisher_url": _publisher_url(doi),
             }
         )
     return rows
@@ -684,11 +704,268 @@ async def _run_offline_dry_check(max_citations: int) -> dict[str, Any]:
     }
 
 
+_SNAPSHOT_READ_ERRORS = (
+    OSError,
+    LookupError,
+    ValueError,
+    TypeError,
+    SnapshotIntegrityError,
+    SnapshotNotFoundError,
+    SourcePurgedError,
+)
+
+
+@dataclass(frozen=True)
+class _LiveRunScreenResult:
+    minted_rows: list[dict[str, Any]]
+    confirmed_rows: list[dict[str, Any]]
+    total_minted: int
+    total_confirmed_dois: int
+    run_stats: list[dict[str, Any]]
+    coverage_gaps: Counter[str]
+
+
+def _extract_confirmation_year_and_author(
+    record: Mapping[str, Any] | None,
+) -> tuple[str, str]:
+    if record is None:
+        return "", ""
+    raw_year = record.get("year")
+    if isinstance(raw_year, int) and not isinstance(raw_year, bool):
+        year = str(raw_year)
+    elif isinstance(raw_year, str) and (cleaned_year := raw_year.strip()):
+        year = cleaned_year
+    else:
+        year = ""
+
+    first_author = ""
+    for key in ("author_families", "authors"):
+        raw_authors = record.get(key)
+        if not isinstance(raw_authors, list):
+            continue
+        for item in raw_authors:
+            if isinstance(item, str) and (cleaned_author := item.strip()):
+                first_author = cleaned_author
+                break
+        if first_author:
+            break
+    return year, first_author
+
+
+async def _load_crossref_records_by_evidence_id(
+    session: AsyncSession,
+    *,
+    run_id: str,
+    organization_id: UUID,
+    snapshot_root: Path,
+    valid_inv_ids: set[str],
+) -> dict[str, dict[str, Any]]:
+    if not valid_inv_ids:
+        return {}
+    evidence_repo = EvidenceRepository(session)
+    artifact_repo = ArtifactRepository(session)
+    evidence_rows = await evidence_repo.list_evidence_for_run(
+        run_id, organization_id=organization_id
+    )
+    if not evidence_rows:
+        return {}
+    artifacts = await artifact_repo.list_artifacts_for_run(
+        run_id, organization_id=organization_id
+    )
+    artifacts_by_id = {artifact.artifact_id: artifact for artifact in artifacts}
+    acquisition = SourceAcquisitionService(
+        boundary=None,
+        store=FilesystemSnapshotStore(root=snapshot_root),
+        artifacts=artifact_repo,
+        evidence=evidence_repo,
+        secret_provider=MappingSecretProvider(configured_secret_map()),
+        clock=lambda: datetime.now(UTC),
+    )
+
+    records: dict[str, dict[str, Any]] = {}
+    for row in evidence_rows:
+        if (
+            row.source_type != SourceType.API_RESPONSE.value
+            or row.producer_tool_invocation_id not in valid_inv_ids
+        ):
+            continue
+        artifact = artifacts_by_id.get(row.snapshot_artifact_id)
+        if (
+            artifact is None
+            or artifact.content_sha256 != row.content_sha256
+            or artifact.status == ArtifactStatus.INVALIDATED.value
+        ):
+            continue
+        try:
+            raw_text = await acquisition.read_excerpt(
+                evidence_from_row(row), organization_id=str(organization_id)
+            )
+            parsed = json.loads(raw_text)
+        except _SNAPSHOT_READ_ERRORS:
+            continue
+        if isinstance(parsed, dict):
+            records[row.evidence_id] = parsed
+    return records
+
+
+@dataclass(frozen=True)
+class _ConfirmedEntry:
+    attempt_id: str
+    entry: Mapping[str, Any]
+    ref_to_search_eid: Mapping[str, str]
+
+
+def _invocation_crossref_record_for_doi(
+    inv_rows: Sequence[AgentToolInvocation],
+    canon_doi: str,
+    *,
+    attempt_id: str,
+) -> Mapping[str, Any] | None:
+    for inv in inv_rows:
+        if (
+            inv.attempt_id != attempt_id
+            or inv.tool_name != TOOL_RESOLVE_DOI
+            or inv.status != ToolInvocationStatus.SUCCEEDED.value
+            or not isinstance(inv.output, Mapping)
+            or not inv.output.get("resolved")
+        ):
+            continue
+        record = inv.output.get("record")
+        if (
+            isinstance(record, Mapping)
+            and crossref_record_matches_doi(record, canon_doi)[0]
+        ):
+            return record
+    return None
+
+
+def _extract_worker_confirmations(
+    worker_out: Mapping[str, Any],
+) -> list[tuple[Mapping[str, Any], dict[str, str]]]:
+    confirmations = worker_out.get("doi_confirmation")
+    if not isinstance(confirmations, list):
+        return []
+    ref_to_search_eid: dict[str, str] = {}
+    for src in worker_out.get("sources_cited") or ():
+        if not isinstance(src, Mapping):
+            continue
+        ref_val = src.get("ref")
+        ev_val = src.get("evidence_id")
+        if isinstance(ref_val, str) and ref_val and isinstance(ev_val, str) and ev_val:
+            ref_to_search_eid.setdefault(ref_val, ev_val)
+    return [
+        (entry, ref_to_search_eid)
+        for entry in confirmations
+        if isinstance(entry, Mapping) and entry.get("status") == "confirmed"
+    ]
+
+
+async def _load_confirmed_entries_for_run(
+    session: AsyncSession, *, run_id: str, organization_id: UUID
+) -> list[_ConfirmedEntry]:
+    attempt_rows = list(
+        (
+            await session.execute(
+                select(AgentTaskAttempt)
+                .where(
+                    AgentTaskAttempt.run_id == run_id,
+                    AgentTaskAttempt.organization_id == organization_id,
+                    AgentTaskAttempt.status == AttemptStatus.SUCCEEDED.value,
+                )
+                .order_by(
+                    AgentTaskAttempt.ordinal.desc(),
+                    AgentTaskAttempt.created_at.desc(),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    confirmed_entries: list[_ConfirmedEntry] = []
+    for attempt in attempt_rows:
+        journaled = attempt.journaled_result
+        if not isinstance(journaled, Mapping):
+            continue
+        worker_map = journaled.get("agent_results") or journaled.get("final_output")
+        if not isinstance(worker_map, Mapping):
+            continue
+        for worker_out in worker_map.values():
+            if isinstance(worker_out, Mapping):
+                for entry, ref_to_search_eid in _extract_worker_confirmations(
+                    worker_out
+                ):
+                    confirmed_entries.append(
+                        _ConfirmedEntry(
+                            attempt_id=attempt.attempt_id,
+                            entry=entry,
+                            ref_to_search_eid=ref_to_search_eid,
+                        )
+                    )
+    return confirmed_entries
+
+
+def _build_confirmed_rows(
+    run_id: str,
+    confirmed_entries: Sequence[_ConfirmedEntry],
+    *,
+    crossref_by_eid: Mapping[str, Mapping[str, Any]],
+    inv_rows: Sequence[AgentToolInvocation],
+    evidence_titles: Mapping[str, str],
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for confirmed in confirmed_entries:
+        entry = confirmed.entry
+        ref_to_search_eid = confirmed.ref_to_search_eid
+        raw_doi = entry.get("doi")
+        canon_doi = normalize_doi(raw_doi) if isinstance(raw_doi, str) else None
+        if canon_doi is None:
+            continue
+        raw_cr_eid = entry.get("evidence_id")
+        crossref_eid = (
+            raw_cr_eid if isinstance(raw_cr_eid, str) and raw_cr_eid else None
+        )
+        record: Mapping[str, Any] | None = None
+        if crossref_eid is not None:
+            candidate = crossref_by_eid.get(crossref_eid)
+            if (
+                isinstance(candidate, Mapping)
+                and crossref_record_matches_doi(candidate, canon_doi)[0]
+            ):
+                record = candidate
+        else:
+            record = _invocation_crossref_record_for_doi(
+                inv_rows, canon_doi, attempt_id=confirmed.attempt_id
+            )
+        year, first_author = _extract_confirmation_year_and_author(record)
+        raw_ref = entry.get("ref")
+        search_eid = (
+            ref_to_search_eid.get(raw_ref) if isinstance(raw_ref, str) else None
+        )
+        if search_eid is None and isinstance(raw_ref, str) and raw_ref:
+            search_eid = raw_ref
+        title = evidence_titles.get(search_eid, "") if search_eid else ""
+        rows.append(
+            {
+                "run_id": run_id,
+                "evidence_id": search_eid,
+                "crossref_evidence_id": crossref_eid,
+                "doi": canon_doi,
+                "title": title,
+                "year": year,
+                "first_author": first_author,
+                "publisher_url": _publisher_url(canon_doi),
+            }
+        )
+    return rows
+
+
 async def _screen_live_runs(
     session: AsyncSession, cfg: _LiveCheckConfig
-) -> tuple[list[dict[str, Any]], int, list[dict[str, Any]], Counter[str]]:
+) -> _LiveRunScreenResult:
     minted_rows: list[dict[str, Any]] = []
     seen_dois: set[str] = set()
+    confirmed_rows: list[dict[str, Any]] = []
+    seen_confirmed_dois: set[str] = set()
     total_minted = 0
     run_stats: list[dict[str, Any]] = []
     coverage_gaps: Counter[str] = Counter()
@@ -707,6 +984,7 @@ async def _screen_live_runs(
     for run in runs:
         if run.organization_id is None:
             continue
+        evidence_titles: dict[str, str] | None = None
         preloaded = await preload_run_crossref_metadata(
             session,
             run_id=run.run_id,
@@ -745,6 +1023,41 @@ async def _screen_live_runs(
             .scalars()
             .all()
         )
+        confirmed_entries = await _load_confirmed_entries_for_run(
+            session, run_id=run.run_id, organization_id=run.organization_id
+        )
+        if confirmed_entries:
+            if evidence_titles is None:
+                evidence_titles = await _load_evidence_titles(
+                    session, run_id=run.run_id, organization_id=run.organization_id
+                )
+            valid_resolve_inv_ids = {
+                inv.tool_invocation_id
+                for inv in inv_rows
+                if inv.tool_name == TOOL_RESOLVE_DOI
+                and inv.status == ToolInvocationStatus.SUCCEEDED.value
+            }
+            crossref_by_eid = await _load_crossref_records_by_evidence_id(
+                session,
+                run_id=run.run_id,
+                organization_id=run.organization_id,
+                snapshot_root=cfg.snapshot_dir,
+                valid_inv_ids=valid_resolve_inv_ids,
+            )
+            run_confirmed = _build_confirmed_rows(
+                run.run_id,
+                confirmed_entries,
+                crossref_by_eid=crossref_by_eid,
+                inv_rows=inv_rows,
+                evidence_titles=evidence_titles,
+            )
+            deduped_confirmed = _dedupe_rows_by_doi(
+                run_confirmed, seen_dois=seen_confirmed_dois
+            )
+            remaining_confirmed = cfg.max_citations - len(confirmed_rows)
+            if remaining_confirmed > 0:
+                confirmed_rows.extend(deduped_confirmed[:remaining_confirmed])
+
         doi_lookups = sum(1 for i in inv_rows if i.tool_name == TOOL_RESOLVE_DOI)
         agent_tool_invocations = sum(
             1 for i in inv_rows if i.tool_name not in TOOL_BUDGET_CLASSES
@@ -756,7 +1069,14 @@ async def _screen_live_runs(
                 "agent_tool_invocations": agent_tool_invocations,
             }
         )
-    return minted_rows, total_minted, run_stats, coverage_gaps
+    return _LiveRunScreenResult(
+        minted_rows=minted_rows,
+        confirmed_rows=confirmed_rows,
+        total_minted=total_minted,
+        total_confirmed_dois=len(seen_confirmed_dois),
+        run_stats=run_stats,
+        coverage_gaps=coverage_gaps,
+    )
 
 
 async def _screen_live_projects(
@@ -816,28 +1136,45 @@ async def _run_live_owner_check(cfg: _LiveCheckConfig) -> dict[str, Any]:
     factory = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
     async with tenant_session(factory, cfg.organization_id) as session:
-        minted_rows, total_minted, run_stats, coverage_gaps = await _screen_live_runs(
-            session, cfg
-        )
+        screen = await _screen_live_runs(session, cfg)
         project_rows = await _screen_live_projects(session, cfg)
 
     await engine.dispose()
 
     return {
         "mode": "live",
-        "minted_citations": minted_rows,
+        "minted_citations": screen.minted_rows,
+        "confirmed_citations": screen.confirmed_rows,
         "coverage": {
-            "runs_screened": len(run_stats),
-            "minted": total_minted,
-            "gap_counts": dict(coverage_gaps),
-            "doi_lookups_total": sum(r["doi_lookups"] for r in run_stats),
+            "runs_screened": len(screen.run_stats),
+            "minted": screen.total_minted,
+            "confirmed_dois": screen.total_confirmed_dois,
+            "gap_counts": dict(screen.coverage_gaps),
+            "doi_lookups_total": sum(r["doi_lookups"] for r in screen.run_stats),
             "agent_tool_invocations_total": sum(
-                r["agent_tool_invocations"] for r in run_stats
+                r["agent_tool_invocations"] for r in screen.run_stats
             ),
-            "per_run": run_stats,
+            "per_run": screen.run_stats,
         },
         "no_run_projects": project_rows,
     }
+
+
+def _print_citation_table(
+    lines: list[str], heading: str, rows: Sequence[Mapping[str, Any]]
+) -> None:
+    lines.append(heading)
+    lines.append(
+        f"{'#':<4} {'Run':<22} {'DOI':<28} {'Year':<6} {'First Author':<18} {'Publisher URL'}"
+    )
+    for idx, item in enumerate(rows, 1):
+        lines.append(
+            f"{idx:<4} {item['run_id']!s:<22} {item['doi']!s:<28} "
+            f"{item['year']!s:<6} {item['first_author']!s:<18} {item['publisher_url']}"
+        )
+    if not rows:
+        lines.append("(none)")
+    lines.append("")
 
 
 def _print_report(payload: dict[str, Any]) -> None:
@@ -856,23 +1193,26 @@ def _print_report(payload: dict[str, Any]) -> None:
             )
         lines.append("")
 
-    lines.append("Minted Citations for Publisher Page Comparison")
-    lines.append(
-        f"{'#':<4} {'Run':<22} {'DOI':<28} {'Year':<6} {'First Author':<18} {'Publisher URL'}"
+    _print_citation_table(
+        lines,
+        "Minted Citations for Publisher Page Comparison",
+        payload["minted_citations"],
     )
-    for idx, item in enumerate(payload["minted_citations"], 1):
-        lines.append(
-            f"{idx:<4} {item['run_id']!s:<22} {item['doi']!s:<28} "
-            f"{item['year']!s:<6} {item['first_author']!s:<18} {item['publisher_url']}"
+    if "confirmed_citations" in payload:
+        _print_citation_table(
+            lines,
+            "Confirmed Citations for Publisher Page Comparison",
+            payload["confirmed_citations"],
         )
-    if not payload["minted_citations"]:
-        lines.append("(none)")
-    lines.append("")
 
     cov = payload["coverage"]
     lines.append("Coverage & Lookup Summary")
+    confirmed_part = (
+        f" confirmed_dois={cov['confirmed_dois']}" if "confirmed_dois" in cov else ""
+    )
     lines.append(
-        f"runs_screened={cov['runs_screened']} minted={cov['minted']} "
+        f"runs_screened={cov['runs_screened']} minted={cov['minted']}"
+        f"{confirmed_part} "
         f"doi_lookups_total={cov['doi_lookups_total']} "
         f"agent_tool_invocations_total={cov['agent_tool_invocations_total']}"
     )
@@ -915,7 +1255,16 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Organization UUID to scope PostgreSQL RLS and queries in --live mode (required with --live).",
     )
-    parser.add_argument("--max-citations", type=int, default=30)
+    parser.add_argument(
+        "--max-citations",
+        type=int,
+        default=30,
+        help=(
+            "Maximum deduplicated rows emitted per citation table "
+            "(caps minted_citations and confirmed_citations independently; "
+            "coverage.minted and coverage.confirmed_dois report pre-cap totals)."
+        ),
+    )
     parser.add_argument("--max-runs", type=int, default=10)
     parser.add_argument("--max-projects", type=int, default=20)
     parser.add_argument("--json-out", type=Path, default=None)
