@@ -315,7 +315,7 @@ cmd_up() {
                     write_lock_owner "starting" "$$" "${project}" "${WORKTREE}" "${nonce}" "${E2E_COMPOSE_RAW}" "${COMPOSE_FILES_STR}"
                     decision="acquired"
                 fi
-            elif [[ "${holder_state}" == "starting" ]]; then
+            elif [[ "${holder_state}" == "starting" || "${holder_state}" == "stopping" ]]; then
                 if [[ -n "${holder_pid}" && "${holder_pid}" =~ ^[0-9]+$ ]] && kill -0 "${holder_pid}" 2>/dev/null; then
                     decision="held"
                 elif project_has_containers "${holder_project}"; then
@@ -537,10 +537,14 @@ cmd_down() {
     local matches=0
     lock_mutex
     if [[ -f "${LOCK_DIR}/owner" ]]; then
-        local lock_nonce lock_project
+        local lock_nonce lock_project lock_worktree lock_compose lock_files
         lock_nonce="$(read_owner_field "${LOCK_DIR}/owner" nonce || true)"
         lock_project="$(read_owner_field "${LOCK_DIR}/owner" project || true)"
         if [[ "${lock_nonce}" == "${rec_nonce}" && "${lock_project}" == "${rec_project}" ]]; then
+            lock_worktree="$(read_owner_field "${LOCK_DIR}/owner" worktree || echo "${WORKTREE}")"
+            lock_compose="$(read_owner_field "${LOCK_DIR}/owner" compose || echo "${rec_compose}")"
+            lock_files="$(read_owner_field "${LOCK_DIR}/owner" compose_files || echo "${rec_files}")"
+            write_lock_owner "stopping" "$$" "${rec_project}" "${lock_worktree}" "${rec_nonce}" "${lock_compose}" "${lock_files}"
             matches=1
         fi
     fi
@@ -594,15 +598,17 @@ cmd_recover() {
     local lock_project="" lock_compose="" lock_files=""
     lock_mutex
     if [[ -f "${LOCK_DIR}/owner" ]]; then
-        local lock_nonce lock_state lock_pid
+        local lock_nonce lock_state lock_pid lock_worktree
         lock_nonce="$(read_owner_field "${LOCK_DIR}/owner" nonce || true)"
         lock_state="$(read_owner_field "${LOCK_DIR}/owner" state || true)"
         lock_pid="$(read_owner_field "${LOCK_DIR}/owner" pid || true)"
-        if [[ "${lock_nonce}" == "${target_nonce}" && "${lock_state}" == "starting" ]]; then
+        if [[ "${lock_nonce}" == "${target_nonce}" && ( "${lock_state}" == "starting" || "${lock_state}" == "stopping" ) ]]; then
             if [[ -z "${lock_pid}" || ! "${lock_pid}" =~ ^[0-9]+$ ]] || ! kill -0 "${lock_pid}" 2>/dev/null; then
                 lock_project="$(read_owner_field "${LOCK_DIR}/owner" project || true)"
+                lock_worktree="$(read_owner_field "${LOCK_DIR}/owner" worktree || echo "${WORKTREE}")"
                 lock_compose="$(read_owner_field "${LOCK_DIR}/owner" compose || true)"
                 lock_files="$(read_owner_field "${LOCK_DIR}/owner" compose_files || true)"
+                write_lock_owner "stopping" "$$" "${lock_project}" "${lock_worktree}" "${target_nonce}" "${lock_compose}" "${lock_files}"
                 can_recover=1
             fi
         fi
@@ -623,7 +629,7 @@ cmd_recover() {
         local cur_nonce cur_state
         cur_nonce="$(read_owner_field "${LOCK_DIR}/owner" nonce || true)"
         cur_state="$(read_owner_field "${LOCK_DIR}/owner" state || true)"
-        if [[ "${cur_nonce}" == "${target_nonce}" && "${cur_state}" == "starting" ]]; then
+        if [[ "${cur_nonce}" == "${target_nonce}" && ( "${cur_state}" == "starting" || "${cur_state}" == "stopping" ) ]]; then
             remove_lock_dir
         fi
     fi
