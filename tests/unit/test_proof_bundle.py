@@ -1622,3 +1622,25 @@ def test_live_receipts_require_matching_owner_kind_in_spend_rows() -> None:
         ).status
         == "pass"
     )
+
+
+def test_redact_text_removes_session_tokens_the_scan_would_reject() -> None:
+    # A login response body or app log carries the session JWT and bearer
+    # header, which are not registered needles.
+    segments = ({"alg": "HS256"}, {"sub": "user-1", "exp": 1})
+    jwt = (
+        ".".join(
+            base64.urlsafe_b64encode(json.dumps(s).encode()).decode().rstrip("=")
+            for s in segments
+        )
+        + ".c2lnbmF0dXJlLXZhbHVl"
+    )
+    text = json.dumps({"access_token": jwt, "note": f"Bearer {jwt}"})
+
+    redacted, count = pb.redact_text(text, needles=[])
+
+    hits: list[str] = []
+    pb._scan_text_blob("body", redacted, [], hits)
+    assert hits == []
+    assert jwt not in redacted
+    assert count >= 2
