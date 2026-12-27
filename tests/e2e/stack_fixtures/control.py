@@ -13,10 +13,7 @@ from typing import Any
 
 from fastapi import (
     APIRouter,
-    Depends,
     FastAPI,
-    Header,
-    HTTPException,
     Request,
     Response,
 )
@@ -83,40 +80,9 @@ def _resolve_server_token() -> str:
     return token
 
 
-def _make_token_verifier(expected_token: str) -> Callable[..., None]:
-    def _verify(
-        x_e2e_control_token: str | None = Header(
-            default=None, alias="X-E2E-Control-Token"
-        ),
-    ) -> None:
-        if not x_e2e_control_token or not hmac.compare_digest(
-            x_e2e_control_token, expected_token
-        ):
-            raise HTTPException(status_code=404, detail="Not Found")
-
-    return _verify
-
-
-_TOKEN_STATE: dict[str, str | None] = {"token": None}
-
-
 def control_router() -> APIRouter:
-    """Return an APIRouter under /__e2e__ guarded by the active control token."""
-
-    def _check_active_token(
-        x_e2e_control_token: str | None = Header(
-            default=None, alias="X-E2E-Control-Token"
-        ),
-    ) -> None:
-        active = _TOKEN_STATE["token"]
-        if (
-            active is None
-            or not x_e2e_control_token
-            or not hmac.compare_digest(x_e2e_control_token, active)
-        ):
-            raise HTTPException(status_code=404, detail="Not Found")
-
-    return APIRouter(prefix="/__e2e__", dependencies=[Depends(_check_active_token)])
+    """Return an APIRouter under /__e2e__; authentication is enforced app-wide on control."""
+    return APIRouter(prefix="/__e2e__")
 
 
 def _tcp_connect_sync(host: str, port: int, timeout: float) -> None:
@@ -164,11 +130,9 @@ async def _probe_target(name: str, host: str, port: int) -> dict[str, Any]:
 def maybe_build_control_app(product: FastAPI) -> FastAPI | None:
     """Build the isolated control FastAPI app when E2E_CONTROL=1, else None."""
     if os.environ.get("E2E_CONTROL") != "1":
-        _TOKEN_STATE["token"] = None
         return None
 
     token = _resolve_server_token()
-    _TOKEN_STATE["token"] = token
     control = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     control.state.product_app = product
     control.state.control_token = token
@@ -183,9 +147,7 @@ def maybe_build_control_app(product: FastAPI) -> FastAPI | None:
         response: Response = await call_next(request)
         return response
 
-    router = APIRouter(
-        prefix="/__e2e__", dependencies=[Depends(_make_token_verifier(token))]
-    )
+    router = control_router()
 
     @router.get("/stack-id")
     async def stack_id() -> dict[str, str]:

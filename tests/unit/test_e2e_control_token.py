@@ -212,3 +212,86 @@ def test_credential_and_staging_paths_are_excluded_from_both_build_contexts() ->
     }
     for entry in ("test-results", "playwright-report", "blob-report"):
         assert entry in web_lines, f"missing {entry!r} in cerebro/web/.dockerignore"
+
+
+async def test_isolation_assertions_require_all_five_egress_targets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.e2e import test_stack_isolation
+
+    partial = [
+        {
+            "name": "example",
+            "host": "example.com",
+            "port": 443,
+            "reachable": False,
+            "error": "unreachable",
+        },
+        {
+            "name": "otlp-sink",
+            "host": "otlp-sink",
+            "port": 4318,
+            "reachable": True,
+            "error": None,
+        },
+    ]
+
+    async def _fake_targets() -> list[dict[str, object]]:
+        return partial
+
+    monkeypatch.setattr(test_stack_isolation, "_egress_targets", _fake_targets)
+
+    with pytest.raises(AssertionError):
+        await test_stack_isolation.test_the_api_cannot_reach_an_external_host()
+    with pytest.raises(AssertionError):
+        await test_stack_isolation.test_the_probe_can_succeed()
+
+
+async def test_control_app_enforces_token_via_single_app_wide_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+    from fastapi import FastAPI
+
+    from tests.e2e.stack_fixtures.control import (
+        build_dispatcher,
+        control_router,
+        maybe_build_control_app,
+    )
+
+    token = "a" * 48
+    monkeypatch.setenv("E2E_CONTROL", "1")
+    monkeypatch.setenv("E2E_CONTROL_TOKEN", token)
+    monkeypatch.setenv("E2E_STACK_ID", "unit-stack")
+
+    product = FastAPI()
+    control = maybe_build_control_app(product)
+    assert control is not None
+    assert not control_router().dependencies
+    dispatcher = build_dispatcher(product, control)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=dispatcher), base_url="http://test"
+    ) as client:
+        assert (await client.get("/__e2e__/stack-id")).status_code == 404
+        assert (
+            await client.get(
+                "/__e2e__/stack-id", headers={"X-E2E-Control-Token": "0" * 48}
+            )
+        ).status_code == 404
+        ok = await client.get(
+            "/__e2e__/stack-id", headers={"X-E2E-Control-Token": token}
+        )
+        assert ok.status_code == 200
+        assert ok.json() == {"stack_id": "unit-stack"}
+
+        # Dropping the single app-wide middleware must immediately expose the route
+        # (proving no redundant route-level token dependency masks M5).
+        control.user_middleware.clear()
+        control.middleware_stack = None
+        assert (await client.get("/__e2e__/stack-id")).status_code == 200
+        assert (
+            await client.get(
+                "/__e2e__/stack-id", headers={"X-E2E-Control-Token": "0" * 48}
+            )
+        ).status_code == 200

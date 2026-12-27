@@ -18,7 +18,19 @@ from tests.e2e.journeys.harness import (
 pytestmark = pytest.mark.e2e
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_IN_STACK_HOSTS = frozenset({"languagetool-e2e", "otlp-sink"})
+_EXPECTED_EXTERNAL_TARGETS = frozenset(
+    {
+        ("1.1.1.1", 443),
+        ("example.com", 443),
+        ("generativelanguage.googleapis.com", 443),
+    }
+)
+_EXPECTED_IN_STACK_TARGETS = frozenset(
+    {
+        ("languagetool-e2e", 8010),
+        ("otlp-sink", 4318),
+    }
+)
 
 
 async def _egress_targets() -> list[dict[str, object]]:
@@ -30,20 +42,41 @@ async def _egress_targets() -> list[dict[str, object]]:
     return targets
 
 
+def _index_targets(
+    targets: list[dict[str, object]],
+) -> dict[tuple[str, int], dict[str, object]]:
+    indexed: dict[tuple[str, int], dict[str, object]] = {}
+    for target in targets:
+        host = target.get("host")
+        port = target.get("port")
+        if isinstance(host, str) and isinstance(port, int):
+            indexed[(host, port)] = target
+    return indexed
+
+
 async def test_the_api_cannot_reach_an_external_host() -> None:
     targets = await _egress_targets()
-    external = [t for t in targets if t["host"] not in _IN_STACK_HOSTS]
-    assert external, targets
-    for target in external:
-        assert target["reachable"] is False, target
+    by_pair = _index_targets(targets)
+    missing = _EXPECTED_EXTERNAL_TARGETS - set(by_pair)
+    assert not missing, (
+        f"missing external egress targets: {sorted(missing)} in {targets}"
+    )
+    for pair in sorted(_EXPECTED_EXTERNAL_TARGETS):
+        assert by_pair[pair]["reachable"] is False, by_pair[pair]
+    for pair, target in by_pair.items():
+        if pair not in _EXPECTED_IN_STACK_TARGETS:
+            assert target["reachable"] is False, target
 
 
 async def test_the_probe_can_succeed() -> None:
     targets = await _egress_targets()
-    by_host = {t["host"]: t for t in targets}
-    for host in _IN_STACK_HOSTS:
-        assert host in by_host, targets
-        assert by_host[host]["reachable"] is True, by_host[host]
+    by_pair = _index_targets(targets)
+    missing = _EXPECTED_IN_STACK_TARGETS - set(by_pair)
+    assert not missing, (
+        f"missing in-stack egress targets: {sorted(missing)} in {targets}"
+    )
+    for pair in sorted(_EXPECTED_IN_STACK_TARGETS):
+        assert by_pair[pair]["reachable"] is True, by_pair[pair]
 
 
 async def test_control_routes_follow_the_http_matrix() -> None:
