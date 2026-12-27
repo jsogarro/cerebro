@@ -8,12 +8,13 @@ Run with: pytest tests/integration/test_research_project_e2e.py --no-cov -v
 """
 
 import asyncio
+import os
 import uuid
 
 import httpx
 import pytest
 
-BASE_URL = "http://localhost:8000"
+BASE_URL = os.environ.get("BASE_URL", "http://localhost:8000")
 VALID_PASSWORD = "Xy9!zAbCdEfG"
 
 

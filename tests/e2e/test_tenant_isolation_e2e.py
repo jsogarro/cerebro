@@ -12,12 +12,13 @@ writes return 404 (the repository filters by user and organization, so another
 tenant's project is indistinguishable from a missing one).
 """
 
+import os
 import uuid
 
 import httpx
 import pytest
 
-BASE_URL = "http://localhost:8000"
+BASE_URL = os.environ.get("BASE_URL", "http://localhost:8000")
 VALID_PASSWORD = "Xy9!zAbCdEfG"
 
 

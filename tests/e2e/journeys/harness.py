@@ -4,21 +4,78 @@ Journeys talk to a running stack over HTTP and read its database directly, so
 an outcome is proved by a row or a response body, not by a status code alone.
 """
 
+import asyncio
 import base64
 import json
 import os
+import time
 import uuid
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import httpx
+
+from src.core.contracts.states import TERMINAL_RUN_STATUSES, RunStatus
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
 
 BASE_URL = os.environ.get("BASE_URL", "http://localhost:8000")
 # DATABASE_URL is deliberately not read: tests/conftest.py points it at SQLite.
 DATABASE_DSN = os.environ.get(
     "E2E_DATABASE_URL", "postgresql://research:research123@localhost:5432/research_db"
 )
+STACK_ID = os.environ.get("E2E_STACK_ID", "default")
+APP_DATABASE_DSN = os.environ.get(
+    "E2E_APP_DATABASE_URL",
+    "postgresql://cerebro_app:app-dev-only@localhost:5432/research_db",
+)
+REDIS_URL = os.environ.get("E2E_REDIS_URL", "redis://localhost:6379/0")
+QDRANT_URL = os.environ.get("E2E_QDRANT_URL", "http://localhost:6333")
+SINK_URL = os.environ.get("E2E_OTLP_SINK_URL", "http://localhost:4319")
 PASSWORD = "Xy9!zAbCdEfG"
+
+
+class ControlTokenUnavailableError(RuntimeError):
+    """Raised when neither E2E_CONTROL_TOKEN nor the token handoff file provides a token."""
+
+
+ControlTokenUnavailable = ControlTokenUnavailableError
+
+
+def control_token() -> str:
+    """Resolve the e2e control token lazily from env or handoff file."""
+    env_val = os.environ.get("E2E_CONTROL_TOKEN", "").strip()
+    if env_val:
+        return env_val
+
+    token_file = Path(
+        os.environ.get("E2E_CONTROL_TOKEN_FILE", str(_REPO_ROOT / ".e2e-run" / "token"))
+    )
+    if token_file.is_file():
+        file_val = token_file.read_text(encoding="utf-8").strip()
+        if file_val:
+            return file_val
+
+    raise ControlTokenUnavailable(
+        f"E2E control token unavailable: E2E_CONTROL_TOKEN is unset and "
+        f"{token_file} does not exist or is empty"
+    )
+
+
+def control_headers() -> dict[str, str]:
+    return {"X-E2E-Control-Token": control_token()}
+
+
+def record_secret(value: str) -> None:
+    """Append a credential value to the proof-bundle needles file when configured."""
+    needles_dir = os.environ.get("E2E_NEEDLES_DIR", "").strip()
+    if not needles_dir or not value:
+        return
+    target = Path(needles_dir) / "python.txt"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("a", encoding="utf-8") as fh:
+        fh.write(value + "\n")
 
 
 @dataclass(frozen=True)
@@ -50,7 +107,12 @@ async def register(client: httpx.AsyncClient, prefix: str) -> Account:
     )
     assert response.status_code == 201, response.text
     body = response.json()
-    token = body["tokens"]["access_token"]
+    tokens = body["tokens"]
+    token = tokens["access_token"]
+    record_secret(PASSWORD)
+    record_secret(token)
+    if tokens.get("refresh_token"):
+        record_secret(tokens["refresh_token"])
     org_id = _jwt_claims(token)["organization_id"]
     assert org_id, "registration issued a token without an organization claim"
     return Account(
@@ -59,6 +121,105 @@ async def register(client: httpx.AsyncClient, prefix: str) -> Account:
         org_id=org_id,
         headers={"Authorization": f"Bearer {token}"},
         token=token,
+    )
+
+
+async def launch_run(
+    client: httpx.AsyncClient,
+    account: Account,
+    *,
+    workflow_id: str = "research.single-worker",
+    objective: str = "Summarize recent literature on sleep and memory",
+) -> str:
+    """Launch a live run served by the stack's fixture providers."""
+    response = await client.post(
+        "/api/v1/runs",
+        headers={**account.headers, "Idempotency-Key": f"e2e-{uuid.uuid4().hex[:12]}"},
+        json={
+            "workflow_id": workflow_id,
+            "objective": objective,
+            "dry_run": False,
+        },
+    )
+    if response.status_code != 201:
+        raise AssertionError(response.text)
+    return str(response.json()["run_id"])
+
+
+async def wait_for_run(
+    client: httpx.AsyncClient,
+    account: Account,
+    run_id: str,
+    *,
+    until: frozenset[str] = frozenset({RunStatus.SUCCEEDED.value}),
+    timeout_s: float = 90.0,
+) -> dict[str, Any]:
+    """Poll a run until it enters ``until`` or fails on another terminal state."""
+    terminal = frozenset(status.value for status in TERMINAL_RUN_STATUSES)
+    deadline = time.monotonic() + timeout_s
+    last_status: str | None = None
+    last_body: dict[str, Any] = {}
+    while time.monotonic() < deadline:
+        response = await client.get(f"/api/v1/runs/{run_id}", headers=account.headers)
+        if response.status_code != 200:
+            raise AssertionError(response.text)
+        last_body = response.json()
+        last_status = str(last_body.get("status", ""))
+        if last_status in until:
+            return last_body
+        if last_status in terminal:
+            raise AssertionError(
+                f"run {run_id} reached terminal status {last_status!r}, expected {sorted(until)}: {last_body}"
+            )
+        await asyncio.sleep(0.5)
+    raise TimeoutError(
+        f"run {run_id} did not reach {sorted(until)} within {timeout_s}s; last status={last_status!r}"
+    )
+
+
+async def wait_for_supported_claims(
+    client: httpx.AsyncClient,
+    account: Account,
+    run_id: str,
+    *,
+    timeout_s: float = 30.0,
+) -> list[dict[str, Any]]:
+    """Poll /evaluations until a supported claim with non-empty evidence_ids appears."""
+    deadline = time.monotonic() + timeout_s
+    last_claims: list[dict[str, Any]] = []
+    while time.monotonic() < deadline:
+        response = await client.get(
+            f"/api/v1/runs/{run_id}/evaluations", headers=account.headers
+        )
+        if response.status_code != 200:
+            raise AssertionError(response.text)
+        last_claims = list(response.json().get("claim_supports", []))
+        if any(
+            item.get("status") == "supported" and item.get("evidence_ids")
+            for item in last_claims
+        ):
+            return last_claims
+        await asyncio.sleep(0.5)
+    raise TimeoutError(
+        f"run {run_id} had no supported claims with evidence within {timeout_s}s; last={last_claims}"
+    )
+
+
+async def wait_for_report(db: Any, report_id: str, *, timeout_s: float = 60.0) -> str:
+    """Poll generated_reports through pending and generating until completed or failed."""
+    deadline = time.monotonic() + timeout_s
+    last_status: str | None = None
+    while time.monotonic() < deadline:
+        status = await db.fetchval(
+            "SELECT generation_status FROM generated_reports WHERE id = $1::uuid",
+            report_id,
+        )
+        last_status = str(status) if status is not None else None
+        if last_status in {"completed", "failed"}:
+            return last_status
+        await asyncio.sleep(0.5)
+    raise TimeoutError(
+        f"report {report_id} did not complete within {timeout_s}s; last status={last_status!r}"
     )
 
 

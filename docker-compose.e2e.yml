@@ -25,3 +25,103 @@ services:
       # start_critique answers 503 provider_not_configured while this is blank,
       # before it asks for the model; the fixture model means it is never sent.
       - GEMINI_API_KEY=e2e-fixture-key-never-sent
+      - GRAMMAR_CHECK_URL=http://languagetool-e2e:8010
+      - DOCUMENT_REVISION_ENABLED=true
+      - ENABLE_MFA=true
+      - ENABLE_TRACING=true
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://otlp-sink:4318
+      - OTEL_SERVICE_NAME=cerebro-api-e2e
+      - HF_HUB_OFFLINE=1
+      - DEEPSEEK_API_KEY=
+      - OPENROUTER_API_KEY=
+      - RESEARCH_WORKFLOW_PROVIDER=deepseek
+      - E2E_CONTROL=1
+      - E2E_CONTROL_TOKEN=${E2E_CONTROL_TOKEN:-}
+      - E2E_CONTROL_TOKEN_FILE=/run/e2e-control/token
+      - E2E_STACK_ID=${E2E_STACK_ID:-default}
+    networks: !override
+      e2e-internal:
+        aliases: [api-internal]
+    ports: !override []
+    volumes:
+      - ./.e2e-run:/run/e2e-control
+    depends_on:
+      languagetool-e2e:
+        condition: service_healthy
+      otlp-sink:
+        condition: service_healthy
+
+  # The only path from the host (and from nginx/web) to the API.
+  api-edge:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: development
+    entrypoint:
+      [
+        "python",
+        "-m",
+        "tests.e2e.tcp_forward",
+        "--listen",
+        "8000",
+        "--target",
+        "api-internal:8000",
+      ]
+    volumes:
+      - ./tests:/app/tests
+    ports:
+      - "127.0.0.1:${API_HOST_PORT:-8000}:8000"
+    networks:
+      e2e-internal: {}
+      research-network:
+        aliases: [api]
+    depends_on:
+      api:
+        condition: service_healthy
+
+  languagetool-e2e:
+    image: erikvl87/languagetool:6.8@sha256:ef8fa12cbd485166c9ceeb7139d76d56d07707a624da6bb1fc1fbb5411750527
+    environment:
+      - Java_Xms=256m
+      - Java_Xmx=1g
+    networks:
+      - e2e-internal
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8010/v2/languages"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+  otlp-sink:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: development
+    entrypoint: ["python", "-m", "tests.e2e.otlp_sink"]
+    volumes:
+      - ./tests:/app/tests
+    ports:
+      - "127.0.0.1:${OTLP_SINK_HOST_PORT:-4319}:4318"
+    networks:
+      - e2e-internal
+      - research-network
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:4318/healthz"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  postgres:
+    networks:
+      - e2e-internal
+  redis:
+    networks:
+      - e2e-internal
+  qdrant:
+    networks:
+      - e2e-internal
+
+networks:
+  e2e-internal:
+    internal: true
