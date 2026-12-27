@@ -964,6 +964,8 @@ async def test_tampered_and_invalidated_reports_withhold_persisted_claims() -> N
         build_research_results_payload,
         compose_application_research_kernel,
     )
+    from src.api.services.run_read_service import public_report_text
+    from src.core.claims.materiality import build_inventory
     from src.models.db.artifact import AgentArtifact
     from src.models.db.claim_support import AgentClaimSupport
     from src.models.db.run_lifecycle import AgentRun
@@ -971,11 +973,23 @@ async def test_tampered_and_invalidated_reports_withhold_persisted_claims() -> N
     raw_payload = _historical_report_payload_with_post_verification_claim()
     raw_text = json.dumps(raw_payload, sort_keys=True, separators=(",", ":"))
     valid_digest = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
+    public_text = public_report_text(raw_text)
+    public_inv = build_inventory(
+        artifact_id="art-valid",
+        artifact_kind=RESEARCH_REPORT_ARTIFACT_KIND,
+        source=public_text,
+    )
+    genuine_claim = next(
+        c
+        for c in public_inv.claims
+        if "Sleep consolidation improves delayed recall" in c.text
+    )
 
     engine, factory = await _sqlite_claim_session_factory()
     try:
         async with factory() as session:
             for run_id, art_id, art_status, art_digest in (
+                ("run-valid", "art-valid", ArtifactStatus.FINAL.value, valid_digest),
                 ("run-tampered", "art-tampered", ArtifactStatus.FINAL.value, "f" * 64),
                 (
                     "run-invalidated",
@@ -1021,58 +1035,80 @@ async def test_tampered_and_invalidated_reports_withhold_persisted_claims() -> N
                         claim_support_id=f"cs-{run_id}",
                         run_id=run_id,
                         artifact_id=art_id,
-                        claim_id="char:0-50",
+                        claim_id=genuine_claim.claim_id,
                         organization_id=ORG_ID,
-                        claim_text=f"Leaked historical text: {PLANTED_ISSUE}",
+                        claim_text=genuine_claim.text,
                         status="supported",
-                        evidence_ids=["ev-1"],
+                        evidence_ids=["ev-genuine"],
                         evidence_count=1,
                         absent_evidence_reason=None,
                         evaluator_id="fixture.claim_support",
                         evaluator_version="1",
                         producer_kind="system",
-                        explanation="historical",
+                        explanation="genuine public claim",
                         evaluated_at=NOW,
                         recorded_at=NOW,
                     )
                 )
             await session.commit()
 
+        class _Backend:
+            def __init__(self, target_run: str) -> None:
+                self._target_run = target_run
+
+            async def get_execution_results(
+                self, execution_id: str, *, organization_id: str | None = None
+            ) -> dict[str, Any]:
+                del execution_id, organization_id
+                return raw_payload
+
+            async def get_execution_status(
+                self, execution_id: str, *, organization_id: str | None = None
+            ) -> Any:
+                del execution_id, organization_id
+                return SimpleNamespace(run_id=self._target_run)
+
+        # Positive control: genuine claim is visible when digest and status are valid.
+        async with factory() as session:
+            svc = RunReadService(session, str(ORG_ID))
+            valid_artifacts = await svc.artifacts("run-valid", limit=10)
+            valid_evals = await svc.evaluations("run-valid", limit=10)
+        assert [c.claim_text for c in valid_artifacts.items[0].claims] == [
+            genuine_claim.text
+        ]
+        assert valid_artifacts.items[0].evidence_ids == ["ev-genuine"]
+        assert [c.claim_text for c in valid_evals.claim_supports] == [
+            genuine_claim.text
+        ]
+        valid_mcp = await build_research_results_payload(
+            compose_application_research_kernel(_Backend("run-valid")),  # type: ignore[arg-type]
+            "exec-run-valid",
+            organization_id=str(ORG_ID),
+            session_factory=factory,
+        )
+        assert valid_mcp is not None
+        assert [c["claim_text"] for c in valid_mcp["claim_verdicts"]["claims"]] == [
+            genuine_claim.text
+        ]
+
+        # Independently breaking either digest or status must withhold the same claim.
         for run_id in ("run-tampered", "run-invalidated"):
             async with factory() as session:
                 svc = RunReadService(session, str(ORG_ID))
                 artifacts = await svc.artifacts(run_id, limit=10)
                 evals = await svc.evaluations(run_id, limit=10)
-            assert artifacts.items[0].claims == []
-            assert evals.claim_supports == []
-            assert PLANTED_ISSUE not in artifacts.model_dump_json()
-            assert PLANTED_ISSUE not in evals.model_dump_json()
+            assert artifacts.items[0].claims == [], run_id
+            assert artifacts.items[0].evidence_ids == [], run_id
+            assert evals.claim_supports == [], run_id
 
-            class _Backend:
-                def __init__(self, target_run: str) -> None:
-                    self._target_run = target_run
-
-                async def get_execution_results(
-                    self, execution_id: str, *, organization_id: str | None = None
-                ) -> dict[str, Any]:
-                    del execution_id, organization_id
-                    return raw_payload
-
-                async def get_execution_status(
-                    self, execution_id: str, *, organization_id: str | None = None
-                ) -> Any:
-                    del execution_id, organization_id
-                    return SimpleNamespace(run_id=self._target_run)
-
-            kernel = compose_application_research_kernel(_Backend(run_id))  # type: ignore[arg-type]
             mcp_payload = await build_research_results_payload(
-                kernel,  # type: ignore[arg-type]
+                compose_application_research_kernel(_Backend(run_id)),  # type: ignore[arg-type]
                 f"exec-{run_id}",
                 organization_id=str(ORG_ID),
                 session_factory=factory,
             )
             assert mcp_payload is not None
-            assert mcp_payload["claim_verdicts"]["claims"] == []
+            assert mcp_payload["claim_verdicts"]["claims"] == [], run_id
             assert PLANTED_ISSUE not in json.dumps(mcp_payload)
     finally:
         await engine.dispose()
@@ -1512,5 +1548,779 @@ async def test_historical_citation_binding_aligns_post_verification_claim_and_bl
         assert PLANTED_ISSUE not in bound.result.rendered_text
         assert [r.evidence_id for r in bound.minted] == ["ev-post"]
         assert [r.claim_id for r in bound.minted] == [pub_post_claim.claim_id]
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_research_report_without_source_bytes_withholds_persisted_claims_on_all_surfaces() -> (
+    None
+):
+    from src.api.services.research_kernel import (
+        build_research_results_payload,
+        compose_application_research_kernel,
+    )
+    from src.models.db.artifact import AgentArtifact
+    from src.models.db.claim_support import AgentClaimSupport
+    from src.models.db.run_lifecycle import AgentRun
+
+    engine, factory = await _sqlite_claim_session_factory()
+    try:
+        async with factory() as session:
+            for run_id, art_id, metadata in (
+                ("run-empty-meta", "art-empty-meta", {}),
+                ("run-none-meta", "art-none-meta", None),
+            ):
+                session.add(
+                    AgentRun(
+                        run_id=run_id,
+                        tenant_id=str(ORG_ID),
+                        organization_id=ORG_ID,
+                        workflow_definition_id="research.verified-synthesis",
+                        workflow_definition_version="2",
+                        routing_policy_id="rp-1",
+                        routing_policy_version="1",
+                        idempotency_key=f"idem-{run_id}",
+                        requested_by="user-1",
+                        status="succeeded",
+                    )
+                )
+                session.add(
+                    AgentArtifact(
+                        artifact_id=art_id,
+                        run_id=run_id,
+                        organization_id=ORG_ID,
+                        kind=RESEARCH_REPORT_ARTIFACT_KIND,
+                        media_type="application/json",
+                        storage_uri=f"inline://{art_id}",
+                        content_sha256="a" * 64,
+                        status=ArtifactStatus.FINAL.value,
+                        trust="derived_untrusted",
+                        producer="direct_execution_service",
+                        producer_kind="system",
+                        metadata_=metadata,
+                        created_at=NOW,
+                        updated_at=NOW,
+                    )
+                )
+                session.add(
+                    AgentClaimSupport(
+                        claim_support_id=f"cs-{run_id}",
+                        run_id=run_id,
+                        artifact_id=art_id,
+                        claim_id="char:0-50",
+                        organization_id=ORG_ID,
+                        claim_text=f"Persisted verifier claim: {PLANTED_ISSUE}",
+                        status="supported",
+                        evidence_ids=["ev-verifier"],
+                        evidence_count=1,
+                        absent_evidence_reason=None,
+                        evaluator_id="fixture.claim_support",
+                        evaluator_version="1",
+                        producer_kind="system",
+                        explanation="historical verifier row",
+                        evaluated_at=NOW,
+                        recorded_at=NOW,
+                    )
+                )
+            await session.commit()
+
+        class _Backend:
+            def __init__(self, target_run: str) -> None:
+                self._target_run = target_run
+
+            async def get_execution_results(
+                self, execution_id: str, *, organization_id: str | None = None
+            ) -> dict[str, Any]:
+                del execution_id, organization_id
+                return {"summary": "public output"}
+
+            async def get_execution_status(
+                self, execution_id: str, *, organization_id: str | None = None
+            ) -> Any:
+                del execution_id, organization_id
+                return SimpleNamespace(run_id=self._target_run)
+
+        for run_id in ("run-empty-meta", "run-none-meta"):
+            async with factory() as session:
+                svc = RunReadService(session, str(ORG_ID))
+                artifacts = await svc.artifacts(run_id, limit=10)
+                evals = await svc.evaluations(run_id, limit=10)
+            assert artifacts.items[0].claims == [], run_id
+            assert artifacts.items[0].evidence_ids == [], run_id
+            assert evals.claim_supports == [], run_id
+            assert PLANTED_ISSUE not in artifacts.model_dump_json(), run_id
+            assert PLANTED_ISSUE not in evals.model_dump_json(), run_id
+
+            mcp_payload = await build_research_results_payload(
+                compose_application_research_kernel(_Backend(run_id)),  # type: ignore[arg-type]
+                f"exec-{run_id}",
+                organization_id=str(ORG_ID),
+                session_factory=factory,
+            )
+            assert mcp_payload is not None
+            assert mcp_payload["claim_verdicts"]["claims"] == [], run_id
+            assert mcp_payload["claim_verdicts"]["counts"]["supported"] == 0, run_id
+            assert PLANTED_ISSUE not in json.dumps(mcp_payload), run_id
+    finally:
+        await engine.dispose()
+
+
+def test_duplicate_sentence_matches_by_surviving_occurrence_and_withholds_ambiguous() -> (
+    None
+):
+    from src.api.services.run_read_service import (
+        match_claim_rows_to_public_inventory,
+        public_claim_support_rows,
+        public_report_text,
+    )
+    from src.core.claims.materiality import build_inventory
+
+    duplicate = "Sleep consolidation improves delayed recall across cohorts."
+    payload = {
+        "draft": {"content": f"Draft lead sentence. {duplicate} Draft tail sentence."},
+        "verification": {
+            "draft": {
+                "verdict": "revise",
+                "rounds": 2,
+                "issues": [f"Verifier lead sentence. {duplicate} Verifier tail."],
+            }
+        },
+        "z_body": {"content": f"Body lead sentence. {duplicate} Body tail sentence."},
+    }
+    original_text = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    public_text = public_report_text(original_text)
+    orig_inv = build_inventory(
+        artifact_id="art-dup",
+        artifact_kind=RESEARCH_REPORT_ARTIFACT_KIND,
+        source=original_text,
+    )
+    pub_inv = build_inventory(
+        artifact_id="art-dup",
+        artifact_kind=RESEARCH_REPORT_ARTIFACT_KIND,
+        source=public_text,
+    )
+
+    orig_dups = [c for c in orig_inv.claims if c.text.strip() == duplicate]
+    pub_dups = [c for c in pub_inv.claims if c.text.strip() == duplicate]
+    assert len(orig_dups) == 3, orig_dups
+    assert len(pub_dups) == 2, pub_dups
+    orig_draft_claim, orig_verif_claim, orig_body_claim = orig_dups
+    pub_draft_claim, pub_body_claim = pub_dups
+    assert orig_draft_claim.claim_id == pub_draft_claim.claim_id
+    assert orig_body_claim.claim_id != pub_body_claim.claim_id
+
+    def _row(claim_id: str, text: str, evidence_id: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            artifact_id="art-dup",
+            claim_id=claim_id,
+            claim_text=text,
+            status="supported",
+            evidence_ids=[evidence_id],
+        )
+
+    verif_row = _row(orig_verif_claim.claim_id, orig_verif_claim.text, "ev-verifier")
+    draft_row = _row(orig_draft_claim.claim_id, orig_draft_claim.text, "ev-draft")
+    body_row = _row(orig_body_claim.claim_id, orig_body_claim.text, "ev-body")
+
+    # 1. Verifier-only row must NEVER attach its evidence to either public occurrence.
+    verif_only = match_claim_rows_to_public_inventory(
+        [verif_row],
+        public_inventory=pub_inv,
+        original_text=original_text,
+        public_text=public_text,
+    )
+    assert verif_only == {}
+    artifact_row = _make_artifact_row(
+        artifact_id="art-dup", metadata={"content": original_text}
+    )
+    assert public_claim_support_rows([verif_row], {"art-dup": artifact_row}) == []
+
+    # 2. Identical sentences with distinct evidence keep their own surviving evidence.
+    all_matched = match_claim_rows_to_public_inventory(
+        [verif_row, draft_row, body_row],
+        public_inventory=pub_inv,
+        original_text=original_text,
+        public_text=public_text,
+    )
+    assert set(all_matched) == {pub_draft_claim.claim_id, pub_body_claim.claim_id}
+    assert all_matched[pub_draft_claim.claim_id].evidence_ids == ["ev-draft"]
+    assert all_matched[pub_body_claim.claim_id].evidence_ids == ["ev-body"]
+
+    # 3. Body-only row maps only to the body occurrence, not the earlier draft one.
+    body_only = match_claim_rows_to_public_inventory(
+        [verif_row, body_row],
+        public_inventory=pub_inv,
+        original_text=original_text,
+        public_text=public_text,
+    )
+    assert set(body_only) == {pub_body_claim.claim_id}
+    assert body_only[pub_body_claim.claim_id].evidence_ids == ["ev-body"]
+
+    # 4. Exact span collision: craft a report where a stripped verifier claim occupies
+    #    the exact same char span as the shifted public body claim with identical text.
+    base_colliding = {
+        "verification": {
+            "draft": {
+                "verdict": "revise",
+                "rounds": 1,
+                "issues": [f"Lead. {duplicate} Tail."],
+            }
+        },
+        "z_body": f"Lead. {duplicate} Tail.",
+    }
+    # Measure shift and pad verifier prefix so orig_verif_span == pub_body_span.
+    probe_orig = json.dumps(base_colliding, sort_keys=True, separators=(",", ":"))
+    probe_pub = public_report_text(probe_orig)
+    probe_orig_inv = build_inventory(
+        artifact_id="art-col",
+        artifact_kind=RESEARCH_REPORT_ARTIFACT_KIND,
+        source=probe_orig,
+    )
+    probe_pub_inv = build_inventory(
+        artifact_id="art-col",
+        artifact_kind=RESEARCH_REPORT_ARTIFACT_KIND,
+        source=probe_pub,
+    )
+    probe_orig_verif = next(
+        c for c in probe_orig_inv.claims if c.text.strip() == duplicate
+    )
+    probe_pub_body = next(
+        c for c in probe_pub_inv.claims if c.text.strip() == duplicate
+    )
+    gap = probe_pub_body.span[0] - probe_orig_verif.span[0]
+    assert gap > 0
+    colliding_payload = {
+        "verification": {
+            "draft": {
+                "verdict": "revise",
+                "rounds": 1,
+                "issues": [f"{'a' * gap}Lead. {duplicate} Tail."],
+            }
+        },
+        "z_body": f"Lead. {duplicate} Tail.",
+    }
+    col_orig = json.dumps(colliding_payload, sort_keys=True, separators=(",", ":"))
+    col_pub = public_report_text(col_orig)
+    col_orig_inv = build_inventory(
+        artifact_id="art-col",
+        artifact_kind=RESEARCH_REPORT_ARTIFACT_KIND,
+        source=col_orig,
+    )
+    col_pub_inv = build_inventory(
+        artifact_id="art-col",
+        artifact_kind=RESEARCH_REPORT_ARTIFACT_KIND,
+        source=col_pub,
+    )
+    col_orig_dups = [c for c in col_orig_inv.claims if c.text.strip() == duplicate]
+    col_pub_body = next(c for c in col_pub_inv.claims if c.text.strip() == duplicate)
+    assert col_orig_dups[0].claim_id == col_pub_body.claim_id, (
+        "positive control: verifier span must collide with shifted public body span"
+    )
+    col_verif_row = _row(
+        col_orig_dups[0].claim_id, col_orig_dups[0].text, "ev-verifier-collide"
+    )
+    assert (
+        match_claim_rows_to_public_inventory(
+            [col_verif_row],
+            public_inventory=col_pub_inv,
+            original_text=col_orig,
+            public_text=col_pub,
+        )
+        == {}
+    )
+
+    # 5. Non-canonical (pretty-printed) report with duplicate identical sentences in
+    #    the same field cannot align spans unambiguously and must withhold.
+    pretty_payload = {
+        "verification": {
+            "draft": {"verdict": "revise", "rounds": 1, "issues": [PLANTED_ISSUE]}
+        },
+        "z_body": {"content": f"Lead. {duplicate} Middle. {duplicate} Tail."},
+    }
+    pretty_orig = json.dumps(pretty_payload, indent=2, sort_keys=False)
+    pretty_pub = public_report_text(pretty_orig)
+    pretty_orig_inv = build_inventory(
+        artifact_id="art-pretty",
+        artifact_kind=RESEARCH_REPORT_ARTIFACT_KIND,
+        source=pretty_orig,
+    )
+    pretty_pub_inv = build_inventory(
+        artifact_id="art-pretty",
+        artifact_kind=RESEARCH_REPORT_ARTIFACT_KIND,
+        source=pretty_pub,
+    )
+    pretty_dups = [c for c in pretty_orig_inv.claims if c.text.strip() == duplicate]
+    assert len(pretty_dups) == 2
+    pretty_row = _row(pretty_dups[0].claim_id, pretty_dups[0].text, "ev-ambiguous")
+    assert (
+        match_claim_rows_to_public_inventory(
+            [pretty_row],
+            public_inventory=pretty_pub_inv,
+            original_text=pretty_orig,
+            public_text=pretty_pub,
+        )
+        == {}
+    )
+
+
+@pytest.mark.asyncio
+async def test_oversized_digest_valid_report_omits_inline_content_but_preserves_claim_verdicts() -> (
+    None
+):
+    from src.api.services.research_kernel import (
+        build_research_results_payload,
+        compose_application_research_kernel,
+    )
+    from src.api.services.run_read_service import (
+        MAX_INLINE_ARTIFACT_CONTENT_BYTES,
+        public_report_text,
+    )
+    from src.core.claims.materiality import build_inventory
+    from src.models.db.artifact import AgentArtifact
+    from src.models.db.claim_support import AgentClaimSupport
+    from src.models.db.run_lifecycle import AgentRun
+
+    oversized_payload = {
+        "appendix": "x" * (MAX_INLINE_ARTIFACT_CONTENT_BYTES + 16 * 1024),
+        "verification": {
+            "draft": {
+                "verdict": "revise",
+                "rounds": 2,
+                "issues": [f"1. {PLANTED_ISSUE}. Extra verifier detail."],
+            }
+        },
+        "z_findings": {
+            "content": (
+                "Oversized lead sentence. "
+                "Sleep consolidation improves delayed recall across adult cohorts."
+            )
+        },
+    }
+    raw_text = json.dumps(oversized_payload, sort_keys=True, separators=(",", ":"))
+    assert len(raw_text.encode("utf-8")) > MAX_INLINE_ARTIFACT_CONTENT_BYTES
+    digest = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
+
+    public_text = public_report_text(raw_text)
+    public_inv = build_inventory(
+        artifact_id="art-large",
+        artifact_kind=RESEARCH_REPORT_ARTIFACT_KIND,
+        source=public_text,
+    )
+    original_inv = build_inventory(
+        artifact_id="art-large",
+        artifact_kind=RESEARCH_REPORT_ARTIFACT_KIND,
+        source=raw_text,
+    )
+    public_claim = next(
+        c
+        for c in public_inv.claims
+        if "Sleep consolidation improves delayed recall" in c.text
+    )
+    planted_claim = next(c for c in original_inv.claims if PLANTED_ISSUE in c.text)
+
+    engine, factory = await _sqlite_claim_session_factory()
+    try:
+        async with factory() as session:
+            session.add(
+                AgentRun(
+                    run_id="run-large",
+                    tenant_id=str(ORG_ID),
+                    organization_id=ORG_ID,
+                    workflow_definition_id="research.verified-synthesis",
+                    workflow_definition_version="2",
+                    routing_policy_id="rp-1",
+                    routing_policy_version="1",
+                    idempotency_key="idem-large",
+                    requested_by="user-1",
+                    status="succeeded",
+                )
+            )
+            session.add(
+                AgentArtifact(
+                    artifact_id="art-large",
+                    run_id="run-large",
+                    organization_id=ORG_ID,
+                    kind=RESEARCH_REPORT_ARTIFACT_KIND,
+                    media_type="application/json",
+                    storage_uri="inline://art-large",
+                    content_sha256=digest,
+                    status=ArtifactStatus.FINAL.value,
+                    trust="derived_untrusted",
+                    producer="direct_execution_service",
+                    producer_kind="system",
+                    metadata_={"content": raw_text},
+                    created_at=NOW,
+                    updated_at=NOW,
+                )
+            )
+            session.add_all(
+                [
+                    AgentClaimSupport(
+                        claim_support_id="cs-large-public",
+                        run_id="run-large",
+                        artifact_id="art-large",
+                        claim_id=public_claim.claim_id,
+                        organization_id=ORG_ID,
+                        claim_text=public_claim.text,
+                        status="supported",
+                        evidence_ids=["ev-large"],
+                        evidence_count=1,
+                        absent_evidence_reason=None,
+                        evaluator_id="fixture.claim_support",
+                        evaluator_version="1",
+                        producer_kind="system",
+                        explanation="oversized report claim",
+                        evaluated_at=NOW,
+                        recorded_at=NOW,
+                    ),
+                    AgentClaimSupport(
+                        claim_support_id="cs-large-planted",
+                        run_id="run-large",
+                        artifact_id="art-large",
+                        claim_id=planted_claim.claim_id,
+                        organization_id=ORG_ID,
+                        claim_text=planted_claim.text,
+                        status="supported",
+                        evidence_ids=["ev-verifier"],
+                        evidence_count=1,
+                        absent_evidence_reason=None,
+                        evaluator_id="fixture.claim_support",
+                        evaluator_version="1",
+                        producer_kind="system",
+                        explanation="verifier claim in oversized report",
+                        evaluated_at=NOW,
+                        recorded_at=NOW,
+                    ),
+                ]
+            )
+            await session.commit()
+
+        async with factory() as session:
+            svc = RunReadService(session, str(ORG_ID))
+            artifacts = await svc.artifacts("run-large", limit=10)
+            evals = await svc.evaluations("run-large", limit=10)
+
+        view = artifacts.items[0]
+        assert view.content is None
+        assert view.content_projection == "stored"
+        assert [c.claim_text for c in view.claims] == [public_claim.text]
+        assert view.evidence_ids == ["ev-large"]
+        assert [c.claim_text for c in evals.claim_supports] == [public_claim.text]
+        assert PLANTED_ISSUE not in artifacts.model_dump_json()
+        assert PLANTED_ISSUE not in evals.model_dump_json()
+
+        class _Backend:
+            async def get_execution_results(
+                self, execution_id: str, *, organization_id: str | None = None
+            ) -> dict[str, Any]:
+                del execution_id, organization_id
+                return {"summary": "oversized"}
+
+            async def get_execution_status(
+                self, execution_id: str, *, organization_id: str | None = None
+            ) -> Any:
+                del execution_id, organization_id
+                return SimpleNamespace(run_id="run-large")
+
+        mcp_payload = await build_research_results_payload(
+            compose_application_research_kernel(_Backend()),  # type: ignore[arg-type]
+            "exec-large",
+            organization_id=str(ORG_ID),
+            session_factory=factory,
+        )
+        assert mcp_payload is not None
+        assert [c["claim_text"] for c in mcp_payload["claim_verdicts"]["claims"]] == [
+            public_claim.text
+        ]
+        assert mcp_payload["claim_verdicts"]["counts"]["supported"] == 1
+        assert PLANTED_ISSUE not in json.dumps(mcp_payload)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_daily_spend_cap_failure_code_survives_status_and_results_reads() -> None:
+    from src.api.routes import query_api
+    from src.api.services.direct_execution_service import (
+        DirectExecutionService,
+        ExecutionStatus,
+    )
+    from src.api.services.research_kernel import (
+        build_research_results_payload,
+        compose_application_research_kernel,
+        execution_status_payload,
+    )
+    from src.core.budget import DailySpendCapExceededError
+    from src.middleware.tenant_context import TenantContext
+
+    planted_error = "PLANTED-CAP-ERR internal account ledger detail"
+    service = DirectExecutionService.__new__(DirectExecutionService)
+    service.active_executions = {
+        "exec-daily-cap": ExecutionStatus(
+            execution_id="exec-daily-cap",
+            project_id=str(uuid.uuid4()),
+            status="failed",
+            organization_id=str(ORG_ID),
+            run_id="run-daily-cap",
+            errors=[planted_error],
+            failure_code=DailySpendCapExceededError.code,
+        )
+    }
+    kernel = compose_application_research_kernel(service)
+    tenant = TenantContext(user_id=str(uuid.uuid4()), organization_id=str(ORG_ID))
+
+    rest_status = await query_api.get_execution_status("exec-daily-cap", kernel, tenant)
+    mcp_status = execution_status_payload(
+        "exec-daily-cap", service.active_executions["exec-daily-cap"]
+    )
+    rest_results = await query_api.get_execution_results(
+        "exec-daily-cap", kernel, tenant
+    )
+    mcp_results = await build_research_results_payload(
+        kernel, "exec-daily-cap", organization_id=str(ORG_ID), session_factory=None
+    )
+    assert mcp_results is not None
+    for payload in (rest_status, mcp_status, rest_results, mcp_results):
+        assert planted_error not in json.dumps(payload)
+    assert rest_status["errors"] == ["DAILY_SPEND_CAP_EXCEEDED"]
+    assert mcp_status["errors"] == ["DAILY_SPEND_CAP_EXCEEDED"]
+    assert rest_results["details"] == ["DAILY_SPEND_CAP_EXCEEDED"]
+    assert mcp_results["results"]["details"] == ["DAILY_SPEND_CAP_EXCEEDED"]
+
+
+@pytest.mark.asyncio
+async def test_allowlisted_failure_code_survives_execution_rehydration() -> None:
+    from sqlalchemy.ext.asyncio import (
+        AsyncSession,
+        async_sessionmaker,
+        create_async_engine,
+    )
+
+    from src.api.routes import query_api
+    from src.api.services.direct_execution_service import (
+        DirectExecutionService,
+        DurableWriteOutcome,
+        ExecutionStatus,
+    )
+    from src.api.services.research_kernel import (
+        build_research_results_payload,
+        compose_application_research_kernel,
+        execution_status_payload,
+    )
+    from src.core.contracts import (
+        Attempt,
+        AttemptStatus,
+        Run,
+        RunStatus,
+        Task,
+        TaskStatus,
+    )
+    from src.middleware.tenant_context import TenantContext
+    from src.models.db.capability import AgentCapabilityGrant
+    from src.models.db.run_config_snapshot import AgentRunConfigSnapshot
+    from src.models.db.run_event import AgentRunEvent, AgentRunEventOutbox
+    from src.models.db.run_lifecycle import AgentRun, AgentRunTask, AgentTaskAttempt
+    from src.repositories.run_lifecycle_repository import RunLifecycleRepository
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        for model in (
+            AgentRun,
+            AgentRunTask,
+            AgentTaskAttempt,
+            AgentRunEvent,
+            AgentRunEventOutbox,
+            AgentCapabilityGrant,
+            AgentRunConfigSnapshot,
+        ):
+            await conn.run_sync(model.__table__.create)
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    planted_error = "PLANTED-REHYDRATE-ERR postgres://secret@db/cerebro"
+    tenant = TenantContext(user_id=str(uuid.uuid4()), organization_id=str(ORG_ID))
+
+    try:
+        for idx, code in enumerate(("BUDGET_EXCEEDED", "DAILY_SPEND_CAP_EXCEEDED")):
+            run_id = f"run-rehydrate-{idx}"
+            task_id = f"task-rehydrate-{idx}"
+            attempt_id = f"attempt-rehydrate-{idx}"
+            exec_id = f"exec-rehydrate-{idx}"
+            project_id = str(uuid.uuid4())
+
+            run = Run(
+                run_id=run_id,
+                tenant_id=str(ORG_ID),
+                workflow_definition_id="research.verified-synthesis",
+                workflow_definition_version="2",
+                routing_policy_id="rp-1",
+                routing_policy_version="1",
+                idempotency_key=f"idem-{run_id}",
+                requested_by="user-1",
+                status=RunStatus.RUNNING,
+                created_at=NOW,
+                updated_at=NOW,
+                started_at=NOW,
+            )
+            task = Task(
+                task_id=task_id,
+                run_id=run_id,
+                task_key=exec_id,
+                task_type="research",
+                objective="test rehydration",
+                idempotency_key=f"task-idem-{run_id}",
+                input={"project_id": project_id},
+                status=TaskStatus.RUNNING,
+                created_at=NOW,
+                updated_at=NOW,
+                started_at=NOW,
+            )
+            attempt = Attempt(
+                attempt_id=attempt_id,
+                task_id=task_id,
+                ordinal=1,
+                idempotency_key=f"attempt-idem-{run_id}",
+                status=AttemptStatus.RUNNING,
+                created_at=NOW,
+                updated_at=NOW,
+                started_at=NOW,
+            )
+
+            async with factory() as session:
+                session.add(
+                    AgentRun(
+                        run_id=run_id,
+                        tenant_id=str(ORG_ID),
+                        organization_id=ORG_ID,
+                        workflow_definition_id="research.verified-synthesis",
+                        workflow_definition_version="2",
+                        routing_policy_id="rp-1",
+                        routing_policy_version="1",
+                        idempotency_key=f"idem-{run_id}",
+                        requested_by="user-1",
+                        status=RunStatus.RUNNING.value,
+                        created_at=NOW,
+                        updated_at=NOW,
+                        started_at=NOW,
+                    )
+                )
+                session.add(
+                    AgentRunTask(
+                        task_id=task_id,
+                        run_id=run_id,
+                        organization_id=ORG_ID,
+                        task_key=exec_id,
+                        task_type="research",
+                        objective="test rehydration",
+                        idempotency_key=f"task-idem-{run_id}",
+                        input={"project_id": project_id},
+                        status=TaskStatus.RUNNING.value,
+                        created_at=NOW,
+                        updated_at=NOW,
+                        started_at=NOW,
+                    )
+                )
+                session.add(
+                    AgentTaskAttempt(
+                        attempt_id=attempt_id,
+                        task_id=task_id,
+                        run_id=run_id,
+                        organization_id=ORG_ID,
+                        ordinal=1,
+                        idempotency_key=f"attempt-idem-{run_id}",
+                        status=AttemptStatus.RUNNING.value,
+                        created_at=NOW,
+                        updated_at=NOW,
+                        started_at=NOW,
+                    )
+                )
+                await session.commit()
+
+            live_service = DirectExecutionService(session_factory=factory)
+            live_status = ExecutionStatus(
+                execution_id=exec_id,
+                project_id=project_id,
+                status="failed",
+                current_phase="failed",
+                organization_id=str(ORG_ID),
+                run_id=run_id,
+                errors=[planted_error],
+                failure_code=code,
+            )
+            live_status._run = run
+            live_status._task = task
+            live_status._attempt = attempt
+            live_service.active_executions[exec_id] = live_status
+
+            outcome = await live_service._persist_transition(
+                live_status,
+                run_target=RunStatus.FAILED,
+                task_target=TaskStatus.FAILED,
+                attempt_target=AttemptStatus.FAILED,
+                event_type="run.budget_exceeded",
+                payload={"code": code},
+                reason=planted_error,
+                fenced=False,
+            )
+            assert outcome is DurableWriteOutcome.RECORDED
+
+            live_kernel = compose_application_research_kernel(live_service)
+            before_rest_status = await query_api.get_execution_status(
+                exec_id, live_kernel, tenant
+            )
+            before_mcp_status = execution_status_payload(exec_id, live_status)
+            before_rest_results = await query_api.get_execution_results(
+                exec_id, live_kernel, tenant
+            )
+            before_mcp_results = await build_research_results_payload(
+                live_kernel,
+                exec_id,
+                organization_id=str(ORG_ID),
+                session_factory=None,
+            )
+            assert before_mcp_results is not None
+
+            # Rehydrate into a brand-new service with empty active_executions.
+            fresh_service = DirectExecutionService(session_factory=factory)
+            async with factory() as session:
+                repo = RunLifecycleRepository(session)
+                run_row = await repo.get_run(run_id, organization_id=ORG_ID)
+                assert run_row is not None
+                rehydrated = await fresh_service._rehydrate_execution(repo, run_row)
+            assert rehydrated is not None
+            assert rehydrated.failure_code == code
+            fresh_service.active_executions[exec_id] = rehydrated
+
+            fresh_kernel = compose_application_research_kernel(fresh_service)
+            after_rest_status = await query_api.get_execution_status(
+                exec_id, fresh_kernel, tenant
+            )
+            after_mcp_status = execution_status_payload(exec_id, rehydrated)
+            after_rest_results = await query_api.get_execution_results(
+                exec_id, fresh_kernel, tenant
+            )
+            after_mcp_results = await build_research_results_payload(
+                fresh_kernel,
+                exec_id,
+                organization_id=str(ORG_ID),
+                session_factory=None,
+            )
+            assert after_mcp_results is not None
+
+            assert before_rest_status["errors"] == [code]
+            assert after_rest_status["errors"] == before_rest_status["errors"]
+            assert after_mcp_status["errors"] == before_mcp_status["errors"]
+            assert after_rest_results["details"] == before_rest_results["details"]
+            assert (
+                after_mcp_results["results"]["details"]
+                == before_mcp_results["results"]["details"]
+            )
+            for payload in (
+                after_rest_status,
+                after_mcp_status,
+                after_rest_results,
+                after_mcp_results,
+            ):
+                assert planted_error not in json.dumps(payload)
     finally:
         await engine.dispose()

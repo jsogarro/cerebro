@@ -1589,6 +1589,7 @@ class DirectExecutionService:
                 "final_output": _journalable_value(execution_status.final_output),
                 "agent_results": _journalable_value(execution_status.agent_results),
                 "errors": list(execution_status.errors),
+                "failure_code": execution_status.failure_code,
             }
         extra_destinations: tuple[str, ...] = (
             (EXPERIMENT_OUTCOME_DESTINATION,)
@@ -2911,6 +2912,9 @@ class DirectExecutionService:
             execution_status.final_output = journaled.get("final_output")
             execution_status.agent_results = journaled.get("agent_results") or {}
             execution_status.errors = list(journaled.get("errors") or [])
+            raw_failure_code = journaled.get("failure_code")
+            if isinstance(raw_failure_code, str) and raw_failure_code:
+                execution_status.failure_code = raw_failure_code
         return execution_status
 
     def _replayed_execution_id(self, run_id: str) -> str | None:
