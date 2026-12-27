@@ -488,3 +488,35 @@ def test_verify_restore_shell_script_is_executable_and_valid_bash() -> None:
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_verify_restore_waits_for_postgres_over_tcp(tmp_path: Path) -> None:
+    # The image's init phase runs a socket-only server that a socket probe
+    # reports ready before the final server starts, resetting the drill's TCP
+    # connections; only a TCP probe waits for the server the drill uses.
+    calls = tmp_path / "docker-calls.txt"
+    stub = tmp_path / "bin" / "docker"
+    stub.parent.mkdir()
+    stub.write_text(
+        "#!/usr/bin/env bash\n"
+        f'echo "$*" >> "{calls}"\n'
+        'case "$1" in run) echo stub-cid ;; port) echo 127.0.0.1:1 ;; esac\n'
+    )
+    stub.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": f"{stub.parent}:{os.environ['PATH']}",
+        "PYTHON_BIN": "/usr/bin/false",
+    }
+
+    subprocess.run(
+        ["bash", str(REPO_ROOT / "scripts" / "verify_restore.sh")],
+        env=env,
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+
+    probes = [c for c in calls.read_text().splitlines() if "pg_isready" in c]
+    assert probes
+    assert all("-h 127.0.0.1" in c for c in probes), probes

@@ -94,7 +94,8 @@ start_disposable_postgres() {
 
     local i
     for i in $(seq 1 30); do
-        if docker exec "$cid" pg_isready -U research -d research_db >/dev/null 2>&1; then
+        # TCP, not the socket: the image's init-phase server is socket-only.
+        if docker exec "$cid" pg_isready -h 127.0.0.1 -U research -d research_db >/dev/null 2>&1; then
             echo "$cid"
             return 0
         fi
