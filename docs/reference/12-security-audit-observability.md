@@ -167,7 +167,7 @@ All four probes are in the public-route allowlist.
 
 > **Off by default.** With `LANGFUSE_ENABLED=true`, Langfuse tracing records MASR routing decisions as `span` observations and governed model calls of durable research runs as `model_call` `generation` observations under one trace per run. It also needs `LANGFUSE_PUBLIC_KEY` and `LANGFUSE_SECRET_KEY`; `LANGFUSE_HOST` is optional and defaults to Langfuse cloud.
 
-`src/core/tracing.py` builds the client lazily. In its guarded routing context manager (`trace_masr_routing`) and lifecycle helpers (`flush_langfuse`, `shutdown_langfuse`), Langfuse `Exception` failures are caught and never reach the caller: with tracing disabled, keys missing or the SDK failing, `trace_masr_routing` yields `None` and the traced code runs unchanged (by contrast, the per-attempt hooks `start_model_attempt` and `end_model_attempt` below catch only `_ATTEMPT_TELEMETRY_ERRORS`). For the routing span, the trace input is the query after `redact_pii`, cut to 500 characters, and the trace id is derived from the query id. The `lifespan` in `src/api/main.py` pre-initialises the client in a worker thread when `LANGFUSE_ENABLED` is true and, on shutdown, calls `shutdown_langfuse` with a 5 second timeout to flush pending traces and stop the export threads.
+`src/core/tracing.py` builds the client lazily. `trace_masr_routing` yields `None` when the client is unavailable or observation creation fails. When creation succeeds, it yields the observation to the routing code, then calls `observation.end()` on exit. An exception from `end()` is logged as `langfuse_trace_end_failed`. The routing observation receives the query after `redact_pii`, limited to 500 characters. During ordinary and fixture routing in `DirectExecutionService`, its trace ID is the first 32 hex characters of the SHA-256 digest of the run ID. Outside that run scope, the Langfuse SDK derives the trace ID from the query ID. The `lifespan` in `src/api/main.py` pre-initialises the client in a worker thread when `LANGFUSE_ENABLED` is true and, on shutdown, calls `shutdown_langfuse` with a 5 second timeout to flush pending traces and stop the export threads.
 
 `invoke_model` (`src/services/model_invocation.py`) opens two per-attempt telemetry hooks on every real provider attempt: an OpenTelemetry `chat` span via `trace_provider_span` (`src/core/otel.py`) whenever `ENABLE_TRACING=true`, and a Langfuse `model_call` generation via `start_model_attempt` and `end_model_attempt` (`src/core/tracing.py`) when `LANGFUSE_ENABLED=true` and `ModelInvocationContext.trace_parent` is set. Both record metadata and usage (never prompt, response or error text). OpenTelemetry exporter failures are isolated, while `start_model_attempt` and `end_model_attempt` catch `_ATTEMPT_TELEMETRY_ERRORS` (`httpx.HTTPError`, `OSError`, `ValueError`, `AttributeError` and `RuntimeError`) so those backend or SDK errors change no result, usage or journal write; any other exception from the Langfuse attempt hooks propagates. `DirectExecutionService._invocation_context_entry` supplies the durable journal, lease guard, fencing token, attempt reference and `trace_parent=run_trace_id(run_id)` (the first 32 hex characters of the SHA-256 of the run id when `LANGFUSE_ENABLED=true`, else `None`) for durable research runs, so every governed model call of a durable run emits a `model_call` generation under one run-derived trace id when Langfuse is enabled; in-memory runs have no journal and stay untraced (see [model invocation and journal contract](16-model-invocation-contract.md)).
 
@@ -175,9 +175,32 @@ All four probes are in the public-route allowlist.
 
 > **Not wired.** `ENABLE_CONTEXT_COMPACTION_TELEMETRY=true` guards token-count measurement helpers on `WorkingMemoryManager`, `MultiTierMemorySystem` and `DirectExecutionService`, none of which has a production caller in `src/`. Counting needs `tiktoken`; without it the count is 0.
 
-> **Off by default.** With `ENABLE_TRACING=true` (and `OTEL_SDK_DISABLED` unset or false), `src/core/otel.py` initializes a single private OpenTelemetry `TracerProvider` in the API `lifespan` without modifying OpenTelemetry's global provider. Setting `OTEL_EXPORTER_OTLP_ENDPOINT` alone does not activate tracing while `ENABLE_TRACING` is false; when disabled, no provider is installed and no instrumentors attach. When enabled, FastAPI requests, SQLAlchemy cursor executions, outbound `httpx` requests, plan workflow runs (`invoke_workflow`), worker executions (`invoke_agent`), governed model calls (`chat`) and mediated tool invocations (`execute_tool`) emit linked spans on that provider. When `OTEL_EXPORTER_OTLP_ENDPOINT` is set, spans export over OTLP/HTTP (supporting standard collectors and Langfuse's OTLP endpoint); otherwise spans remain in-process with no network export. Every exported span passes through `SanitizingSpanProcessor`, which drops prompts, completions, source text, raw tool arguments, SQL statements, query strings, HTTP headers and user IDs, and redacts credential patterns, configured secrets and PII from remaining attributes, events and status descriptions. Exporter failures are isolated so telemetry errors never change request or workload outcomes, and lifespan teardown uninstruments all hooks and flushes with a bounded timeout. See [configuration](02-configuration.md).
+**OpenTelemetry is off by default.** With `ENABLE_TRACING=true`, the API lifespan initializes private trace and log providers. `OTEL_SDK_DISABLED=true` overrides this setting. `OTEL_EXPORTER_OTLP_ENDPOINT` configures OTLP/HTTP export for both signals. A base URL or an explicit traces URL resolves to sibling `/v1/traces` and `/v1/logs` paths under the same prefix. With the endpoint unset, neither signal leaves the process through OTLP. See [configuration](02-configuration.md).
+
+Ordinary and fixture routing each open a `plan` span with the run ID in `cerebro.run_id` and `gen_ai.conversation.id`. Each admitted topology execution opens an `invoke_workflow` span. Its `cerebro.workflow_attempt` is the one-based workflow attempt number. A fixture return or an attempt that fails before admission produces no workflow span, so the first exported attempt can be 2. Workers (`invoke_agent`), governed model calls (`chat`), mediated tools (`execute_tool`), FastAPI requests, SQLAlchemy cursor executions and outbound `httpx` requests use the same private tracer provider.
+
+`SanitizingSpanProcessor` filters span and event attributes by key. It drops known content, SQL, query-string and user-ID keys (including `gen_ai.input.messages`, `gen_ai.tool.call.arguments`, `source_text`, `db.statement`, `url.query` and `user.id`), credential keys and attributes with the prefixes `gen_ai.content.`, `gen_ai.prompt.`, `gen_ai.completion.`, `http.request.header.` and `http.response.header.`. It redacts credential patterns, configured secrets and recognized PII in span and event names, retained string attribute values on spans and events, and status descriptions. Ordinary prompt text under an unblocked key such as `cerebro.debug_note` can pass through. The processor preserves linked span contexts and drops link attributes. It forwards resource and instrumentation-scope attributes unchanged. Exporter failures are isolated from the workload. Lifespan teardown removes instrumentation and flushes the providers with a bounded timeout.
+
+After successful OpenTelemetry initialization, the API registers a post-commit hook for evaluation results. It emits a standalone `gen_ai.evaluation.result` log record with an empty body, even outside a span. The record contains the dimension (`gen_ai.evaluation.name`), status (`gen_ai.evaluation.score.label`), run ID (`cerebro.run_id` and `gen_ai.conversation.id`), evaluator ID and version (`cerebro.evaluator.id` and `cerebro.evaluator.version`), and `cerebro.evaluation.deterministic`. A supplied score, including zero, appears as `gen_ai.evaluation.score.value`. Error and abstained results with an error code include `error.type`. The emitter omits the rationale and details.
 
 If the private OpenTelemetry Logs provider or exporter fails to initialize, the API logs `otel_log_exporter_init_failed` with the exception type and continues startup with tracing enabled.
+
+### Local collector
+
+Start the API and collector with the `observability` Compose profile. The collector accepts OTLP/HTTP on `research-network`, the shared Compose bridge, and publishes no host port. Its detailed debug exporter writes both signals to the collector logs.
+
+```sh
+ENABLE_TRACING=true OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 \
+  ./scripts/compose.sh --profile observability up -d api otel-collector
+./scripts/compose.sh --profile observability logs -f otel-collector
+```
+
+For a synthetic delivery check, run the following test with Docker Compose and `docker-gate` available. It checks the collector output for a `plan` span and a `gen_ai.evaluation.result` log carrying the same run ID, then tears down its Compose project.
+
+```sh
+CEREBRO_TEST_OTEL_COLLECTOR=1 uv run --frozen --extra dev pytest -q --no-cov \
+  tests/docker/test_compose_observability_profile.py::test_collector_receives_both_api_signals
+```
 
 ## Security probe script
 
@@ -200,7 +223,7 @@ If the private OpenTelemetry Logs provider or exporter fails to initialize, the 
 - `src/core/observability.py`: LLM metrics and request cost tracking
 - `src/api/middleware/cost_drift.py`: `LLMCostDriftMiddleware`
 - `src/ai_brain/router/routing_observability.py`, `src/ai_brain/integration/execution_plan_observability.py`: routing and plan-admission metrics
-- `src/core/otel.py`: private OpenTelemetry `TracerProvider`, FastAPI/SQLAlchemy/httpx instrumentors, `SanitizingSpanProcessor` and GenAI span helpers
+- `src/core/otel.py`: private OpenTelemetry trace and log providers, FastAPI/SQLAlchemy/httpx instrumentors, span sanitization and the evaluation result emitter
 - `src/core/tracing.py`: Langfuse client and trace context managers
 - `src/core/telemetry.py`: compaction telemetry helpers
 - `src/api/routes/health.py`: `/health`, `/ready`, `/live`; `src/api/routes/websocket.py`: `/ws/health`

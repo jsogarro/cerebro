@@ -263,7 +263,7 @@ def _sanitize_span(
         resource=span.resource,
         attributes=clean_attrs,
         events=clean_events,
-        links=span.links,
+        links=tuple(trace.Link(link.context) for link in span.links),
         kind=span.kind,
         status=status,
         start_time=span.start_time,

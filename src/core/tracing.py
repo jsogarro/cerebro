@@ -180,10 +180,9 @@ def trace_masr_routing(
     Contract:
     - Yields exactly once. Body exceptions propagate UNCHANGED to the caller;
       tracing never replaces or swallows a real error.
-    - Every Langfuse interaction is individually guarded, so an SDK failure can
-      never escape. On any tracing failure the block yields None and runs
-      normally.
-    - The observation is always ended in ``finally``.
+    - An unavailable client or a failure to create the observation yields None.
+    - After yielding an observation, the context manager calls its ``end()``
+      method in ``finally`` and logs any exception from that call.
 
     Args:
         query_id: Unique query identifier (UUID string).
