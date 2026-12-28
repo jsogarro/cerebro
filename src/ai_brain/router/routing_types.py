@@ -11,6 +11,7 @@ from datetime import datetime
 from enum import StrEnum
 
 from src.core.contracts.execution_plan import CollaborationMode
+from src.core.contracts.generation import GenerationOverride
 
 
 class RoutingStrategy(StrEnum):
@@ -66,6 +67,7 @@ class RoutingExecutionPolicy:
     adaptive_routing_allowed: bool = True
     memory_routing_allowed: bool = True
     provider_execution_allowed: bool = True
+    generation: GenerationOverride | None = None
 
     @classmethod
     def fixture(cls) -> RoutingExecutionPolicy:

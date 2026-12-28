@@ -293,7 +293,16 @@ async def test_clean_launch_commits_snapshot_with_g26_prompt_pins_and_dispatches
                 verifier_pin,
                 get_tool_call_instructions_pin(),
             )
-            assert pinned.components == expected_pins
+            assert (
+                tuple(
+                    p for p in pinned.components if p.kind == PinnedComponentKind.PROMPT
+                )
+                == expected_pins
+            )
+            assert (
+                pinned.content_hash_of(PinnedComponentKind.POLICY, "model-catalog")
+                == exec_service.masr_router.catalog_hash
+            )
             assert snapshot.configuration["prompt_pins"] == [
                 pin.model_dump(mode="json") for pin in expected_pins
             ]

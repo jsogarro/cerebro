@@ -50,13 +50,16 @@ from src.core.budget import (
     get_daily_budget_alert_tracker,
 )
 from src.core.config import settings
+from src.core.contracts.generation import GENERATION_OVERRIDE_CONTEXT_KEY
 from src.core.evaluation.events import EXPERIMENT_OUTCOME_DESTINATION
 from src.core.observability import (
     run_cancellation_delay_seconds,
     run_ownership_expired_total,
+    run_pins_failed_total,
     run_reconciliation_failures_total,
     run_recovery_skipped_total,
 )
+from src.core.run_pins import collect_run_pins
 from src.core.telemetry import count_tokens, telemetry_enabled
 from src.core.tracing import run_trace_id
 from src.models.db.run_event import EVENT_ENVELOPE_VERSION
@@ -93,7 +96,6 @@ from src.services.model_invocation import (
     MODEL_INVOCATION_CONTEXT_KEY,
     ModelInvocationContext,
 )
-from src.services.prompts.agent_prompts import collect_worker_prompt_pins
 
 from ...agents.models import AgentTask
 from ...agents.supervisors.base_supervisor import BaseSupervisor
@@ -136,6 +138,8 @@ from ...core.contracts import (
     CollaborationMode,
     ExecutionPlan,
     InvalidTransitionError,
+    PinnedComponentKind,
+    PinnedComponentVersion,
     PinnedVersions,
     ProducerKind,
     Run,
@@ -1222,31 +1226,42 @@ class DirectExecutionService:
         *,
         extra_configuration: Mapping[str, Any] | None = None,
     ) -> PinnedVersions:
-        """Freeze the configuration and concrete prompt pins this run was admitted with.
-
-        Records concrete prompt template versions and SHA-256 digests for all
-        planned workers with tracked prompt templates into both
-        ``PinnedVersions.components`` and the hashed ``configuration`` blob so
-        runs are reproducibly pinned at admission.
-        """
-        prompt_pins = collect_worker_prompt_pins(
-            worker.worker_type for worker in binding.workers
-        )
+        """Persist core versions and component pins, retaining prompt pins in the hashed configuration."""
+        components: tuple[PinnedComponentVersion, ...] = ()
+        if settings.RUN_PINS_ENABLED:
+            try:
+                catalog_hash = getattr(self.masr_router, "catalog_hash", None)
+                components = collect_run_pins(
+                    binding,
+                    catalog_hash=catalog_hash
+                    if isinstance(catalog_hash, str)
+                    else None,
+                )
+            except Exception:  # slop-ok: swallowed-exception Pin collection is optional evidence and must not abort admission.
+                run_pins_failed_total.inc()
+                logger.error(
+                    "run_pins_collection_failed",
+                    run_id=binding.run.run_id,
+                    exc_info=True,
+                )
         pinned_versions = PinnedVersions(
             workflow_definition_id=binding.run.workflow_definition_id,
             workflow_definition_version=binding.run.workflow_definition_version,
             routing_policy_id=binding.run.routing_policy_id,
             routing_policy_version=binding.run.routing_policy_version,
             event_envelope_version=EVENT_ENVELOPE_VERSION,
-            components=prompt_pins,
+            components=components,
         )
         snapshot_extra: dict[str, Any] = (
             dict(extra_configuration) if extra_configuration else {}
         )
+        prompt_pins = [
+            pin.model_dump(mode="json")
+            for pin in components
+            if pin.kind == PinnedComponentKind.PROMPT
+        ]
         if prompt_pins:
-            snapshot_extra["prompt_pins"] = [
-                pin.model_dump(mode="json") for pin in prompt_pins
-            ]
+            snapshot_extra["prompt_pins"] = prompt_pins
         config_snapshot_id = f"{binding.run.run_id}:config"
         register = getattr(self.execution_authority_resolver, "register", None)
         if callable(register):
@@ -3819,11 +3834,16 @@ class DirectExecutionService:
                     initial_daily_spend=initial_daily_spend,
                     organization_id=authoritative_org_id,
                 )
+            task_context = self._durable_agent_task_context(execution_status)
+            if execution_policy.generation is not None:
+                task_context[GENERATION_OVERRIDE_CONTEXT_KEY] = (
+                    execution_policy.generation
+                )
             plan_task = AgentTask(
                 id=f"research_{project.id}_{execution_status.execution_id}",
                 agent_type="execution_plan",
                 context={
-                    **self._durable_agent_task_context(execution_status),
+                    **task_context,
                     BUDGET_LEDGER_CONTEXT_KEY: execution_status._budget_ledger,
                     **self._invocation_context_entry(execution_status),
                     "workflow_attempt": execution_status.retry_count + 1,

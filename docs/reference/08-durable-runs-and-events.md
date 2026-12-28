@@ -71,7 +71,16 @@ Each table's `status` column carries a CHECK constraint generated from the same 
 
 A failure raises `RunAdmissionError` and nothing is started. `agent_runs` is unique on `(tenant_id, idempotency_key)` (`uq_agent_run_tenant_idempotency`); a concurrent admission that loses the insert raises `RunAlreadyAdmittedError`, and the caller coalesces onto the existing execution. Within one process, `_admissions_in_flight` and `_execution_ids_by_run_id` coalesce replays the same way.
 
-**Configuration snapshot.** `_persist_config_snapshot` writes one `agent_run_config_snapshots` row per run in the admission transaction. `PinnedVersions` carries the workflow definition id and version, the routing policy id and version, the event envelope version, and `PinnedComponentKind.PROMPT` pins for planned LLM workers. A nonempty worker plan also pins the verification prompt and shared tool-call instructions. Each prompt version is the first 12 hex characters of its SHA-256 digest. `configuration` holds the serialized execution authority binding plus additive `prompt_pins` and (for catalog launches) `launch` metadata (`launch_digest`, `catalog_hash`, `dry_run`, `parent_run_id`, `workflow_id`, `workflow_version`), and `content_sha256` is the SHA-256 of its canonical JSON (`hash_configuration`: sorted keys, compact separators). When the execution authority resolver has a `register` method, the snapshot is written through it and non-minted operator bindings are cached only after the transaction commits. The row is append-only.
+**Configuration snapshot.** Admission writes one append-only `agent_run_config_snapshots` row per run. `PinnedVersions` records the workflow definition and routing policy IDs and versions, plus the event envelope version. With `RUN_PINS_ENABLED=true` (the default), the component list also records:
+
+- Prompt pins for tracked workers. A nonempty worker plan includes the verification prompt and shared tool-call instructions.
+- Each requested provider/model pair in route order, the worker generation policy, and the model catalog digest when the router supplies one.
+- Each worker’s output schema, identified by its canonical JSON digest.
+- The claim-support resolver version and the verification gate version and prompt digest. The resolver carries only a version.
+
+`PinnedVersions.pins_sha256()` identifies the pins across runs. The row’s `content_sha256` hashes the serialized execution authority binding, additive `prompt_pins`, and any launch metadata. Prompt versions use the first 12 hex characters of the source digest. If the authority resolver provides `register`, it writes the snapshot and caches non-minted operator bindings after commit.
+
+When collection fails, admission keeps the core versions, stores an empty component list, logs `run_pins_collection_failed` and increments `cerebro_run_pins_failed_total`. Setting `RUN_PINS_ENABLED=false` skips component collection. Plan tasks receive the admitted pins and any generation override supplied through the execution policy.
 
 **Transitions** (`_persist_transition`) plan the new `Run`, `Task` and `Attempt` with the contract's `transition_to`, then write all rows and the event in one transaction through `_commit_transition`. Writes performed by the workflow:
 
