@@ -191,6 +191,18 @@ def test_pin_tracks_helper_defaults(monkeypatch):
     assert agent_prompts.get_agent_prompt_pin("data_analysis") != original
 
 
+@pytest.mark.parametrize("name", ["data_analysis", "financial_analysis"])
+def test_default_render_verifies_against_worker_catalog(name):
+    task = AgentTask("probe", name, {})
+    text, template = agent_prompts.render_agent_prompt_with_source(name, "probe", task)
+    rendered = agent_prompts.bind_agent_prompt(
+        name, text, secret_provider=NullSecretProvider(), template=template
+    )
+    verified = agent_prompts.build_prompt_identity_verifier().verify(rendered)
+    worker = build_application_component_registry().resolve(AGENT_KEYS[name])()
+    assert verified.text == worker._build_prompt("probe", task)
+
+
 def test_registry_refuses_same_version_different_body():
     pin = agent_prompts.get_agent_prompt_pin("valuation")
     assert pin is not None

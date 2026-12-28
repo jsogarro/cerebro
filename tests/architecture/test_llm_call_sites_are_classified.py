@@ -1,8 +1,13 @@
-"""Ratchet worker, router, Gemini and invocation entry points, counting repeated calls."""
+"""Ratchet worker, router, Gemini and invocation entry points, counting repeated calls.
+
+The scanner does not follow a model callable returned by a higher-order helper
+through assignment to a later call.
+"""
 
 import ast
 import os
 import subprocess
+import symtable
 from collections import Counter
 from pathlib import Path
 
@@ -215,6 +220,8 @@ KNOWN_UNGOVERNED = [
 
 DIRECT_NAMES = {name: name for name in CALLEES - {"complete"}}
 DIRECT_NAMES["getattr"] = "getattr"
+FUNCTION_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef)
+SCOPES = (*FUNCTION_SCOPES, ast.ClassDef)
 
 
 def _target(node, aliases):
@@ -252,8 +259,11 @@ def _bind_alias(node, scope, aliases):
                 assert isinstance(name, ast.Name), (
                     f"Unresolved binding in {scope}: {ast.unparse(node)}"
                 )
-                prior = aliases.setdefault(name.id, target)
-                assert prior == target, f"Unresolved alias in {scope}: {name.id}"
+                prior = aliases.get(name.id)
+                assert prior in (None, target), (
+                    f"Unresolved alias in {scope}: {name.id}"
+                )
+                aliases[name.id] = target
             return True
     return False
 
@@ -263,36 +273,78 @@ def _called_name(call, scope, aliases):
     name = _target(callee, aliases)
     if isinstance(callee, ast.Subscript):
         name = aliases.get(ast.unparse(callee.value) + "[]")
-    if isinstance(callee, ast.Name) and callee.id in CALLEES and name is None:
-        name = callee.id
-    if isinstance(callee, ast.Call) and name is None:
-        # These factories return database sessions, SQL operators, middleware or types.
-        factory = ast.unparse(callee.func).rsplit(".", 1)[-1]
-        assert (
-            factory
-            in {
-                "get_session_factory",
-                "get_maintenance_session_factory",
-                "op",
-                "middleware",
-                "type",
-            }
-            or _target(callee.func, aliases) == "getattr"
-        ), f"Unresolved callable factory in {scope}: {ast.unparse(callee)}"
+    if isinstance(callee, ast.Name) and callee.id in CALLEES:
+        name = aliases.get(callee.id, callee.id)
+    if isinstance(callee, ast.Call) and isinstance(callee.func, ast.Name):
+        assert f"{callee.func.id}()" not in aliases, (
+            f"Unresolved callable factory in {scope}: {ast.unparse(callee)}"
+        )
     assert name != "<dynamic attribute>", (
         f"Unresolved call in {scope}: {ast.unparse(call)}"
     )
     return name
 
 
-def _calls(node: ast.AST, scope: str = "<module>", aliases=None):
+def _function_locals(table):
+    """Use Python's lexical bindings, including parameters and captured locals."""
+    for child in table.get_children():
+        if isinstance(child, symtable.Function):
+            yield (child.get_name(), child.get_lineno()), child.get_locals()
+        yield from _function_locals(child)
+
+
+def _returns_argument_attribute(function, aliases):
+    params = function.args
+    names = {arg.arg for arg in (*params.posonlyargs, *params.args, *params.kwonlyargs)}
+    return any(
+        isinstance(stmt, ast.Return)
+        and isinstance(stmt.value, ast.Call)
+        and _target(stmt.value, aliases) == "<dynamic attribute>"
+        and isinstance(stmt.value.args[0], ast.Name)
+        and stmt.value.args[0].id in names
+        for stmt in function.body
+    )
+
+
+def _calls(source, aliases=None):
     if aliases is None:
         aliases = DIRECT_NAMES.copy()
-    scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    if isinstance(source, ast.AST):
+        source = ast.unparse(source)
+    bindings = dict(_function_locals(symtable.symtable(source, "<scanner>", "exec")))
+    yield from _walk_calls(ast.parse(source), "<module>", aliases, bindings)
+
+
+def _scope_aliases(node, enclosing, bindings):
+    aliases = enclosing.copy()
+    if isinstance(node, FUNCTION_SCOPES):
+        for local in bindings[node.name, node.lineno]:
+            aliases.pop(f"{local}()", None)
+            if local in aliases or local in CALLEES:
+                aliases[local] = None
+    return aliases
+
+
+def _ordered_children(node, aliases):
+    # Calls can refer to functions and module aliases declared later in the source.
+    children = sorted(
+        ast.iter_child_nodes(node), key=lambda child: isinstance(child, SCOPES)
+    )
+    for child in children:
+        if (
+            not isinstance(node, ast.ClassDef)
+            and isinstance(child, ast.FunctionDef)
+            and _returns_argument_attribute(child, aliases)
+        ):
+            aliases[f"{child.name}()"] = "<dynamic attribute>"
+    return children
+
+
+def _walk_calls(node, scope, aliases, bindings):
     enclosing = aliases
-    if isinstance(node, scopes):
+    if isinstance(node, SCOPES):
         scope = node.name if scope == "<module>" else f"{scope}.{node.name}"
-        aliases = aliases.copy()
+        aliases = _scope_aliases(node, enclosing, bindings)
     if _bind_alias(node, scope, aliases):
         return
     if isinstance(node, ast.Call):
@@ -300,17 +352,20 @@ def _calls(node: ast.AST, scope: str = "<module>", aliases=None):
         if name in CALLEES:
             yield scope, name
             for arg in [*node.args, *node.keywords]:
-                yield from _calls(arg, scope, aliases)
+                yield from _walk_calls(arg, scope, aliases, bindings)
             return
     if not isinstance(node, ast.Name) or isinstance(node.ctx, ast.Load):
         assert _target(node, aliases) not in CALLEES, (
             f"Unresolved callable in {scope}: {ast.unparse(node)}"
         )
-    # A function can call a module or enclosing function's alias defined below it.
-    for child in sorted(
-        ast.iter_child_nodes(node), key=lambda child: isinstance(child, scopes)
-    ):
-        yield from _calls(child, scope, aliases)
+    for child in _ordered_children(node, aliases):
+        # Defaults, annotations and decorators are evaluated in the enclosing scope.
+        child_aliases = (
+            enclosing
+            if isinstance(node, FUNCTION_SCOPES) and not isinstance(child, ast.stmt)
+            else aliases
+        )
+        yield from _walk_calls(child, scope, child_aliases, bindings)
     if isinstance(node, ast.ClassDef):
         escaped = aliases.items() - enclosing.items()
         assert not escaped, f"Unresolved class aliases in {scope}: {escaped}"
@@ -346,7 +401,7 @@ def _inventory():
         aliases = DIRECT_NAMES.copy()
         actual.update(
             (path.relative_to(SRC).as_posix(), scope, name)
-            for scope, name in _calls(ast.parse(path.read_text()), aliases=aliases)
+            for scope, name in _calls(path.read_text(), aliases=aliases)
         )
         for name, target in aliases.items():
             if target in CALLEES and name != target:
@@ -414,6 +469,24 @@ def test_llm_call_sites_are_classified():
 )
 def test_scanner_finds_indirect_calls(source, callee):
     assert [name for _, name in _calls(ast.parse(source))] == [callee]
+
+
+@pytest.mark.parametrize(
+    "notify",
+    [
+        "def notify(send):\n    send(email)",
+        "async def notify():\n    send = mailer.deliver\n    await send(email)",
+        "def notify():\n    from mailer import deliver as send\n    send(email)",
+    ],
+)
+def test_shadowed_alias_only_counts_the_outer_model_call(notify):
+    source = f"from provider import invoke_model as send\n{notify}\nsend(prompt)"
+    assert list(_calls(ast.parse(source))) == [("<module>", "invoke_model")]
+
+
+def test_unrelated_callable_factory_is_allowed():
+    source = "factory()(value)\ngemini.generate_content(prompt)"
+    assert list(_calls(ast.parse(source))) == [("<module>", "generate_content")]
 
 
 @pytest.mark.parametrize(

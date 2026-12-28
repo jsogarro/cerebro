@@ -1,7 +1,7 @@
 """
 Agent-specific prompt templates.
 
-This module contains prompts for different research agents.
+The source digest does not follow attribute references on modules imported inside a builder.
 """
 
 import ast
@@ -146,12 +146,13 @@ def _source_closure(root: Callable[..., str], *, owner: type[Any]) -> str:
 def _resolve_agent_prompt_spec(
     agent_type: str,
     builder: Callable[..., str] | None = None,
+    *,
+    for_render: bool = False,
 ) -> tuple[str, str, Callable[..., str], str] | None:
     metadata = AGENT_PROMPT_TEMPLATE_METADATA.get(agent_type)
     if metadata is None:
         return None
     name = metadata["template"]
-    # Resolve the same implementation as the application without constructing a worker.
     from src.agents.llm_worker_base import LLMWorkerAgentBase
     from src.api.services.component_catalog import (
         AGENT_KEYS,
@@ -161,10 +162,11 @@ def _resolve_agent_prompt_spec(
     worker = build_application_component_registry().resolve(AGENT_KEYS[agent_type])
     if not issubclass(worker, LLMWorkerAgentBase):
         raise TypeError(f"Not a prompt-driven worker: {agent_type}")
-    template_fn = worker._build_prompt if builder is None else builder
-    source = _source_closure(template_fn, owner=worker)
+    if builder is None:
+        builder = worker()._build_prompt if for_render else worker._build_prompt
+    source = _source_closure(builder, owner=worker)
     version = hashlib.sha256(source.encode()).hexdigest()[:12]
-    return f"{agent_type}:{name}", version, template_fn, source
+    return f"{agent_type}:{name}", version, builder, source
 
 
 @lru_cache(maxsize=32)
@@ -236,9 +238,7 @@ def render_agent_prompt_with_source(
 ) -> tuple[str, PromptTemplate]:
     """Render ``agent_type``'s live template callable alongside its live source."""
     try:
-        if builder is None and agent_type in AGENT_PROMPT_TEMPLATE_METADATA:
-            builder = globals()[AGENT_PROMPT_TEMPLATE_METADATA[agent_type]["template"]]
-        spec = _resolve_agent_prompt_spec(agent_type, builder)
+        spec = _resolve_agent_prompt_spec(agent_type, builder, for_render=True)
     except (OSError, TypeError) as exc:
         raise PromptBindingRefusedError(
             f"cannot inspect live prompt template source for {agent_type!r}: {exc}"
