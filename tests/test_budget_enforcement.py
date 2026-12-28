@@ -8,11 +8,13 @@ the topology executor, and the terminal state the service records.
 from __future__ import annotations
 
 import contextlib
+import json
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 
 from src.agents.llm_worker_base import LLMWorkerAgentBase
@@ -1117,7 +1119,10 @@ class TestModelCallBoundary:
 
         assert content == "OpenRouter answer"
         assert len(tier_select_calls) == 1
-        dispatched_payload = mock_client.post.await_args.kwargs["json"]
+        post = mock_client.post.await_args
+        dispatched_payload = json.loads(
+            await httpx.Request("POST", *post.args, **post.kwargs).aread()
+        )
         assert dispatched_payload["model"] == expected_slug
 
         pricing = MODEL_PRICING[expected_slug]
@@ -1635,7 +1640,10 @@ class TestModelCallBoundary:
             assert response.provider == "openrouter"
             assert response.model_name == "anthropic/claude-sonnet-4.6"
             assert response.model_name in MODEL_PRICING
-            dispatched_payload = mock_client.post.await_args.kwargs["json"]
+            post = mock_client.post.await_args
+            dispatched_payload = json.loads(
+                await httpx.Request("POST", *post.args, **post.kwargs).aread()
+            )
             assert dispatched_payload["model"] == "anthropic/claude-sonnet-4.6"
 
         # Explicit model capabilities lacking multimodal must still be rejected.

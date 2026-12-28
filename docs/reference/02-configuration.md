@@ -65,6 +65,7 @@ A field is listed here when a production module outside `src/core/config.py` rea
 | `MAX_REQUESTS_PER_MINUTE` | `100` | `src/api/main.py` (`RateLimitMiddleware`) | `requests_per_minute` of the rate-limit middleware |
 | `RUN_MAX_CONCURRENT_PER_ORG` | `5` | `src/api/services/direct_execution_service.py` | maximum active runs admitted per organization (`>= 1`) |
 | `RUN_MAX_DAILY_PER_ORG` | `100` | `src/api/services/direct_execution_service.py` | maximum runs admitted per organization per UTC day (`>= 1`) |
+| `RUN_PINS_ENABLED` | `true` | `src/api/services/direct_execution_service.py` (`_persist_config_snapshot`) | pins model routes, generation policy, output schemas, evaluators and the routing catalog in each run's config snapshot; `false` stores no component pins, while workers still receive their prompt digests |
 | `OUTBOX_HANDLER_TIMEOUT_SECONDS` | `20.0` | `src/api/main.py` (`lifespan`) | per-call timeout bound on registered outbox handlers (kept under the 60 s claim lease); see [durable runs and events](08-durable-runs-and-events.md) |
 
 ### Authentication

@@ -20,7 +20,6 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import StrEnum
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from pydantic.errors import PydanticUserError
@@ -44,6 +43,7 @@ from src.core.capabilities import (
     PINNED_VERSIONS_CONTEXT_KEY,
 )
 from src.core.contracts.generation import (
+    GENERATION_OBSERVER_CONTEXT_KEY,
     GENERATION_OVERRIDE_CONTEXT_KEY,
     GENERATION_POLICY_UNSUPPORTED,
     WORKER_POLICY,
@@ -568,7 +568,7 @@ class LLMWorkerAgentBase(BaseAgent):
     def _invocation_context(
         self, task: AgentTask | None
     ) -> ModelInvocationContext | None:
-        """The owner's context for this call, or ``None`` when it is not governed.
+        """The owner's context for governing or observing this call.
 
         An owner that supplies a full context (deadline, guard, journal) wins;
         otherwise a run's ledger alone makes the call governed.
@@ -581,9 +581,14 @@ class LLMWorkerAgentBase(BaseAgent):
         if supplied is not None:
             return supplied
         ledger = task.context.get(BUDGET_LEDGER_CONTEXT_KEY)
+        observer = task.context.get(GENERATION_OBSERVER_CONTEXT_KEY)
         if ledger is None:
-            return None
-        return ModelInvocationContext.for_ledger(ledger)
+            return (
+                ModelInvocationContext(observer=observer)
+                if observer is not None
+                else None
+            )
+        return ModelInvocationContext.for_ledger(ledger, observer=observer)
 
     @staticmethod
     def _resolve_routing_decision(
@@ -637,16 +642,21 @@ class LLMWorkerAgentBase(BaseAgent):
             )
 
         ctx = self._invocation_context(task)
+        price = None
         if ctx is None:
             return normalize_response(await call(None))
         prompt_tokens = len(request.prompt.encode("utf-8"))
+        if ctx.observer is None or ctx.ledger is not None or ctx.journal is not None:
+            price = self._call_price(
+                route, effective_decision, prompt_tokens, request.max_tokens
+            )
         return await invoke_model(
             ctx,
             call,
             estimated_tokens=prompt_tokens + request.max_tokens,
-            price=self._call_price(
-                route, effective_decision, prompt_tokens, request.max_tokens
-            ),
+            price=price,
+            request=request,
+            model_requested=(effective_decision.get("primary_model") or {}).get("name"),
         )
 
     async def _metered_route_and_generate(
@@ -927,13 +937,14 @@ class LLMWorkerAgentBase(BaseAgent):
                 content = await gemini.generate_content(prompt)
                 confidence = 0.85 if content and content.strip() else 0.3
                 return content, confidence
-            result = await invoke_model(
-                ctx,
-                lambda _remaining: self._gemini_response(gemini, prompt),
-                estimated_tokens=len(prompt.encode("utf-8")) + 2000,
-                # GeminiService carries no pinned catalog price.
-                price=None,
-            )
+            from src.services.gemini_service import invoke_gemini
+
+            result = await invoke_gemini(ctx, gemini, prompt)
+            if not ctx.governed:
+                return (
+                    result.content,
+                    0.85 if result.content and result.content.strip() else 0.3,
+                )
             return (result.content, 0.85) if result.succeeded else (None, 0.0)
         except (BudgetExceededError, DeadlineExceededError):
             raise
@@ -945,22 +956,6 @@ class LLMWorkerAgentBase(BaseAgent):
                 f"{sanitize_provider_error('Gemini', exc)}"
             )
             return None, 0.0
-
-    @staticmethod
-    async def _gemini_response(gemini: Any, prompt: str) -> Any:
-        generated = await gemini.generate_content_result(prompt)
-        return SimpleNamespace(
-            success=True,
-            content=generated.content,
-            finish_reason=generated.finish_reason,
-            prompt_tokens=generated.prompt_tokens,
-            completion_tokens=generated.completion_tokens,
-            total_tokens=generated.total_tokens,
-            model_name=gemini.model_name,
-            provider="gemini",
-            # The service has no pinned price, so cost stays unknown.
-            cost_estimate=None,
-        )
 
     async def _generate_structured_with_routing(
         self,
@@ -1011,17 +1006,23 @@ class LLMWorkerAgentBase(BaseAgent):
         max_tokens = policy.max_tokens or max_tokens
         prompt = self._with_brief(prompt, task)
         route = self._select_generation_route(task)
-        if route is None:
+        ctx = self._invocation_context(task)
+
+        async def structured_gemini() -> Any:
             gemini = self._gemini_for_fallback(policy)
             if gemini is None:
                 raise ValueError("No language model configured")
+            kwargs = {"invocation_context": ctx} if ctx is not None else {}
             return await gemini.generate_structured_content(
-                prompt, schema, max_output_tokens=max_tokens
+                prompt, schema, max_output_tokens=max_tokens, **kwargs
             )
+
+        if route is None:
+            return await structured_gemini()
 
         # A governed call is one provider request: a parse failure or a
         # truncation fails typed instead of buying a second generation.
-        governed = route.fail_closed or self._invocation_context(task) is not None
+        governed = route.fail_closed or (ctx is not None and ctx.governed)
 
         # Route through the resolved provider (JSON mode)
         try:
@@ -1212,12 +1213,7 @@ class LLMWorkerAgentBase(BaseAgent):
             )
 
         # Fallback to GeminiService (legacy route only; plan routes raised above)
-        gemini = self._gemini_for_fallback(policy)
-        if gemini is None:
-            raise ValueError("No language model configured and OpenRouter failed")
-        return await gemini.generate_structured_content(
-            prompt, schema, max_output_tokens=max_tokens
-        )
+        return await structured_gemini()
 
     def _build_json_schema_instructions(self, schema: type[Any]) -> str:
         """Build JSON schema instructions for the prompt.

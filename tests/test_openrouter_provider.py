@@ -1,5 +1,6 @@
 """Tests for OpenRouterProvider multi-provider routing integration."""
 
+import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -246,7 +247,9 @@ class TestGeneration:
 
             # Verify the request payload used the explicit model
             call_args = mock_client.post.call_args
-            payload = call_args.kwargs["json"]
+            payload = json.loads(
+                await httpx.Request("POST", *call_args.args, **call_args.kwargs).aread()
+            )
             assert payload["model"] == "deepseek/deepseek-chat"
 
     async def test_generate_with_tier_in_metadata(
@@ -270,7 +273,9 @@ class TestGeneration:
 
             # Verify complex tier selected Sonnet model
             call_args = mock_client.post.call_args
-            payload = call_args.kwargs["json"]
+            payload = json.loads(
+                await httpx.Request("POST", *call_args.args, **call_args.kwargs).aread()
+            )
             assert payload["model"] == "anthropic/claude-sonnet-4.6"
 
     async def test_generate_api_error_handling(self, openrouter_provider):
