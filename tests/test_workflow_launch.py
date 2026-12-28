@@ -301,6 +301,10 @@ async def test_clean_launch_commits_snapshot_with_g26_prompt_pins_and_dispatches
             )
             assert (
                 pinned.content_hash_of(PinnedComponentKind.POLICY, "model-catalog")
+                == exec_service.masr_router.get_catalog_snapshot().routing_sha256
+            )
+            assert (
+                snapshot.configuration["model_catalog_hash"]
                 == exec_service.masr_router.catalog_hash
             )
             assert snapshot.configuration["prompt_pins"] == [

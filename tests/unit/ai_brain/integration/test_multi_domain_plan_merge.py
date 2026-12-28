@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
@@ -20,18 +21,22 @@ from src.ai_brain.integration.execution_plan_topology import (
     WorkerOutcomeStatus,
 )
 from src.ai_brain.integration.masr_supervisor_bridge import MASRSupervisorBridge
+from src.core.capabilities import PINNED_VERSIONS_CONTEXT_KEY
 from src.core.config import settings
 from src.core.contracts import (
     CollaborationMode,
     ExecutionBudget,
     ExecutionPlan,
     FallbackMode,
+    PinnedVersions,
     ProviderModelPolicy,
     ProviderModelRoute,
     RoutingDecision,
     RoutingEdge,
     WorkerAssignment,
 )
+from src.core.run_pins import collect_run_pins
+from tests.integration.crash_fixtures import make_binding
 
 
 def _worker(worker_id: str, worker_type: str, objective: str) -> WorkerAssignment:
@@ -192,8 +197,26 @@ async def test_two_domain_concat_merge_combines_both_sentinels_and_enforces_char
         },
     )
     plan = _two_domain_plan()
+    decision = plan.routing_decision
+    binding = replace(
+        make_binding("merge"),
+        domains=decision.domains,
+        workers=decision.workers,
+        edges=decision.edges,
+    )
+    pins = PinnedVersions(
+        workflow_definition_id=plan.workflow_definition_id,
+        workflow_definition_version=plan.workflow_definition_version,
+        routing_policy_id=plan.routing_policy_id,
+        routing_policy_version=plan.routing_policy_version,
+        event_envelope_version="1",
+        components=collect_run_pins(binding),
+    )
+    monkeypatch.setattr(settings, "MULTI_DOMAIN_MERGE_STRATEGY", "llm")
+    monkeypatch.setattr(settings, "MULTI_DOMAIN_MERGE_PER_DOMAIN_CHAR_LIMIT", 5)
     task = AgentTask(
         id="t-multi-concat",
+        context={PINNED_VERSIONS_CONTEXT_KEY: pins},
         agent_type="execution_plan",
         input_data={"query": "Assess launch impact across content and analytics"},
     )

@@ -19,12 +19,14 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import cached_property
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 import yaml  # type: ignore[import-untyped]
 from structlog import get_logger
 
+from src.core.contracts.base import canonical_sha256
 from src.core.contracts.generation import is_judge_model
 
 if TYPE_CHECKING:
@@ -90,6 +92,27 @@ class RouterCatalogSnapshot:
     catalog_hash: str
     models: Mapping[str, ModelSpec]
     source: str = "legacy"
+
+    @cached_property
+    def routing_sha256(self) -> str:
+        # Candidate order breaks ties in primary and fallback selection.
+        return canonical_sha256(
+            [
+                {
+                    "name": model.name,
+                    "provider": model.provider,
+                    "cost": model.cost_per_1k_tokens,
+                    "latency": model.avg_latency_ms,
+                    "context_window": model.context_window,
+                    "quality": model.quality_score,
+                    "availability": model.availability,
+                    "strengths": sorted(set(model.strengths)),
+                    "capabilities": sorted(set(model.capabilities)),
+                    "domains": sorted(set(model.optimal_domains)),
+                }
+                for model in self.models.values()
+            ]
+        )
 
 
 def _compute_models_hash(models: Mapping[str, ModelSpec], source: str) -> str:

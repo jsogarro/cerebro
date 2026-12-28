@@ -2,13 +2,15 @@
 
 import asyncio
 from dataclasses import replace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from prometheus_client import REGISTRY
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from structlog.testing import capture_logs
 
+from src.agents.literature_review_agent import LiteratureReviewAgent
+from src.agents.models import AgentTask
 from src.ai_brain.router.routing_types import RoutingExecutionPolicy
 from src.api.services.direct_execution_service import ExecutionStatus
 from src.api.services.execution_authority_resolver import (
@@ -31,6 +33,8 @@ from src.core.contracts.generation import (
     GenerationOverride,
 )
 from src.core.contracts.pinning import ComponentChange
+from src.core.evaluation.coverage import ClaimsCoverageEvaluator
+from src.core.evaluation.registry import EvaluatorRegistry
 from src.models.execution_authority import ExecutionAuthorityReference
 from src.repositories.run_config_snapshot_repository import RunConfigSnapshotRepository
 from src.services.prompts import agent_prompts
@@ -45,9 +49,9 @@ def session_factory(test_engine):
     return async_sessionmaker(test_engine, expire_on_commit=False)
 
 
-async def _snapshot(factory, binding, *, catalog_hash=None):
+async def _snapshot(factory, binding, *, registry=None):
     service = _service(factory, MappingExecutionAuthorityResolver({}))
-    service.masr_router.catalog_hash = catalog_hash
+    service.evaluation_registry = registry
     project = make_project()
     status = ExecutionStatus(
         execution_id=binding.run.run_id,
@@ -63,7 +67,6 @@ async def _snapshot(factory, binding, *, catalog_hash=None):
             )
             assert row is not None
             pins = PinnedVersions.model_validate(row.pinned_versions)
-            assert status.pinned_versions == pins
             return row, pins
     finally:
         await service.close()
@@ -77,6 +80,9 @@ async def test_snapshot_lists_prompt_model_policy_schema_and_evaluator_pins(
     fallback = ProviderModelRoute(provider="openrouter", model="deepseek/deepseek-chat")
     binding = replace(
         binding,
+        workers=(
+            binding.workers[0].model_copy(update={"worker_type": "literature_review"}),
+        ),
         provider_model_policy=ProviderModelPolicy(
             primary=primary,
             fallbacks=(fallback,),
@@ -102,6 +108,11 @@ async def test_snapshot_lists_prompt_model_policy_schema_and_evaluator_pins(
             {"provider": route.provider, "model": route.model}
         )
     prompts = [p for p in pins.components if p.kind == Kind.PROMPT]
+    assert {p.component_id for p in prompts} == {
+        "literature_review:generate_literature_agent_prompt",
+        "verification:generate_verification_agent_prompt",
+        "worker.tool_call_instructions",
+    }
     assert all(p.content_sha256 and len(p.content_sha256) == 64 for p in prompts)
     assert row.configuration["prompt_pins"] == [
         p.model_dump(mode="json") for p in prompts
@@ -115,12 +126,74 @@ async def test_snapshot_lists_prompt_model_policy_schema_and_evaluator_pins(
         == RESOLVER_EVALUATOR_VERSION
     )
     assert pins.content_hash_of(Kind.EVALUATOR, "claim-support-resolver") is None
-    assert pins.version_of(Kind.EVALUATOR, "verification-gate") == "1"
+    assert pins.version_of(Kind.EVALUATOR, "claims.coverage") == "1.0.0"
+    assert all(p.component_id != "model-catalog" for p in pins.components)
+
+
+async def test_gate_pin_tracks_verification_requirement(session_factory):
+    binding = make_binding("unverified")
+    _, off = await _snapshot(session_factory, binding)
+    _, on = await _snapshot(
+        session_factory,
+        replace(
+            binding,
+            run=make_binding("verified").run,
+            evaluator_requirements=("verification_loop",),
+        ),
+    )
+    assert off.version_of(Kind.EVALUATOR, "verification-gate") is None
+    assert on.version_of(Kind.EVALUATOR, "verification-gate") == "1/rounds=2"
     assert (
-        pins.content_hash_of(Kind.EVALUATOR, "verification-gate")
+        on.content_hash_of(Kind.EVALUATOR, "verification-gate")
         == agent_prompts.get_agent_prompt_pin("verification").content_sha256
     )
-    assert all(p.component_id != "model-catalog" for p in pins.components)
+
+
+async def test_active_registry_can_record_two_versions_of_an_evaluator(session_factory):
+    registry = EvaluatorRegistry()
+    for version in ("1", "2"):
+        evaluator = ClaimsCoverageEvaluator()
+        evaluator.evaluator_version = version
+        registry.register(evaluator)
+    _, pins = await _snapshot(
+        session_factory, make_binding("registry"), registry=registry
+    )
+    versions = {
+        p.version
+        for p in pins.components
+        if p.kind == Kind.EVALUATOR and p.component_id.startswith("claims.coverage")
+    }
+    assert versions == {"1", "2"}
+
+
+@pytest.mark.parametrize("long_field", ["model", "worker_id"])
+async def test_long_authority_ids_preserve_all_components(session_factory, long_field):
+    binding = make_binding("long")
+    if long_field == "model":
+        route = ProviderModelRoute(provider="gemini", model="m" * 96)
+        binding = replace(
+            binding,
+            provider_model_policy=ProviderModelPolicy(
+                primary=route,
+                fallback_mode=FallbackMode.FAIL_CLOSED,
+                fallbacks=(),
+                provider_allowlist=(route.provider,),
+                model_allowlist=(route.model,),
+            ),
+        )
+    else:
+        worker = type(binding.workers[0]).model_validate(
+            {**binding.workers[0].model_dump(mode="json"), "worker_id": "w" * 240}
+        )
+        binding = replace(binding, workers=(worker,))
+    _, pins = await _snapshot(session_factory, binding)
+    route = binding.provider_model_policy.primary
+    assert pins.content_hash_of(Kind.MODEL, "route:primary") == canonical_sha256(
+        {"provider": route.provider, "model": route.model}
+    )
+    schema_pins = [p for p in pins.components if p.kind == Kind.ARTIFACT_SCHEMA]
+    assert len(schema_pins) == 1
+    assert schema_pins[0].content_sha256 == canonical_sha256({})
 
 
 async def test_identical_pins_have_equal_pins_digest_but_different_snapshot_hash(
@@ -169,7 +242,9 @@ async def test_an_output_schema_edit_changes_exactly_that_pin(session_factory):
     assert after.version_of(Kind.ARTIFACT_SCHEMA, component_id) == digest[:12]
 
 
-@pytest.mark.parametrize("failure", ["prompt", "catalog"])
+@pytest.mark.parametrize(
+    "failure", ["prompt", "duplicate", "serialization", "component-json"]
+)
 async def test_pin_collection_failure_admits_with_empty_components(
     session_factory, monkeypatch, failure
 ):
@@ -179,15 +254,35 @@ async def test_pin_collection_failure_admits_with_empty_components(
             "get_tool_call_instructions_pin",
             Mock(side_effect=RuntimeError("unreadable prompt")),
         )
-    catalog_hash = "invalid-digest" if failure == "catalog" else None
+    elif failure == "duplicate":
+        pin = agent_prompts.get_tool_call_instructions_pin()
+        monkeypatch.setattr(
+            "src.api.services.direct_execution_service.collect_run_pins",
+            lambda *a, **kw: (pin, pin),
+        )
+    elif failure == "serialization":
+        monkeypatch.setattr(
+            type(agent_prompts.get_tool_call_instructions_pin()),
+            "model_dump",
+            Mock(side_effect=ValueError("unserializable prompt")),
+        )
+    else:
+        dump = PinnedVersions.model_dump
+
+        def dump_components(pins, **kwargs):
+            if pins.versions_for(Kind.MODEL):
+                raise ValueError("unserializable components")
+            return dump(pins, **kwargs)
+
+        monkeypatch.setattr(PinnedVersions, "model_dump", dump_components)
     counter = "cerebro_run_pins_failed_total"
     before = REGISTRY.get_sample_value(counter) or 0
     with capture_logs() as logs:
-        row, pins = await _snapshot(
-            session_factory, make_binding("failed-pins"), catalog_hash=catalog_hash
-        )
+        row, pins = await _snapshot(session_factory, make_binding("failed-pins"))
     assert pins.components == ()
-    assert "prompt_pins" not in row.configuration
+    assert ("prompt_pins" in row.configuration) == (
+        failure in {"duplicate", "component-json"}
+    )
     assert REGISTRY.get_sample_value(counter) == before + 1
     assert any(
         msg["event"] == "run_pins_collection_failed" and msg["log_level"] == "error"
@@ -195,20 +290,69 @@ async def test_pin_collection_failure_admits_with_empty_components(
     )
 
 
-async def test_run_pins_flag_off_pins_nothing(session_factory, monkeypatch):
-    monkeypatch.setattr(settings, "RUN_PINS_ENABLED", False)
-    collect_prompt = Mock(side_effect=AssertionError("disabled collection"))
-    monkeypatch.setattr(agent_prompts, "get_tool_call_instructions_pin", collect_prompt)
-    row, pins = await _snapshot(session_factory, make_binding("disabled"))
-    assert pins.components == ()
-    assert "prompt_pins" not in row.configuration
-    collect_prompt.assert_not_called()
+@pytest.mark.parametrize(
+    "enabled", [False, True], ids=["flag-off", "collector-failure"]
+)
+async def test_admitted_tracked_worker_reaches_first_send(
+    session_factory, monkeypatch, enabled
+):
+    monkeypatch.setattr(settings, "RUN_PINS_ENABLED", enabled)
+    collect = Mock(side_effect=ValueError("catalog unavailable"))
+    monkeypatch.setattr(
+        "src.api.services.direct_execution_service.collect_run_pins", collect
+    )
+    binding = make_binding("tracked")
+    binding = replace(
+        binding,
+        workers=(
+            binding.workers[0].model_copy(update={"worker_type": "literature_review"}),
+        ),
+    )
+    service = _service(session_factory, MappingExecutionAuthorityResolver({}))
+    project = make_project()
+    status = ExecutionStatus(
+        execution_id="tracked",
+        project_id=str(project.id),
+        status="pending",
+        current_phase="initialization",
+    )
+    try:
+        await service._admit_run(status, binding, project)
+        task = AgentTask(
+            id="tracked-task",
+            agent_type="literature_review",
+            input_data={"query": "test"},
+            context=service._durable_agent_task_context(status),
+        )
+        worker = LiteratureReviewAgent()
+        send = AsyncMock(return_value=("ok", 1.0))
+        monkeypatch.setattr(worker, "_send_with_routing", send)
+        await worker._generate_tracked_with_routing(task, task.input_data)
+        send.assert_awaited_once()
+        assert collect.call_count == int(enabled)
+        async with session_factory() as session:
+            row = await RunConfigSnapshotRepository(session).get_by_run(
+                "tracked", organization_id=ORG_ID
+            )
+            stored = PinnedVersions.model_validate(row.pinned_versions)
+            assert row.configuration["prompt_pins"] == [
+                p.model_dump(mode="json") for p in status.pinned_versions.components
+            ]
+            assert stored.components == (
+                () if enabled else status.pinned_versions.components
+            )
+            assert {p.kind for p in status.pinned_versions.components} == {Kind.PROMPT}
+    finally:
+        await service.close()
 
 
 async def test_task_context_carries_pins_override_and_observer(session_factory):
     binding = make_binding("context")
     resolver = MappingExecutionAuthorityResolver({(binding.authority_id, "1"): binding})
     service = _service(session_factory, resolver)
+    proposal = service.masr_router.route.return_value
+    proposal.catalog_hash = "a" * 64
+    service.masr_router.catalog_hash = "b" * 64
     service.supervisor_bridge.execute_execution_plan.return_value = Mock(
         output={}, workers_used=0
     )
@@ -229,6 +373,9 @@ async def test_task_context_carries_pins_override_and_observer(session_factory):
         task = service.supervisor_bridge.execute_execution_plan.await_args.args[1]
         pins = service.active_executions[execution_id].pinned_versions
         assert pins.version_of(Kind.MODEL, "route:primary") == "gemini/gemini-2.5-pro"
+        assert (
+            pins.content_hash_of(Kind.POLICY, "model-catalog") == proposal.catalog_hash
+        )
         assert task.context[PINNED_VERSIONS_CONTEXT_KEY] == pins
         assert task.context[GENERATION_OVERRIDE_CONTEXT_KEY] == override
     finally:

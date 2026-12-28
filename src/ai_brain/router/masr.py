@@ -145,6 +145,7 @@ class RoutingDecision:
     adaptive_metadata: AdaptiveDecisionMetadata | None = None
     # Pinned model catalog hash active when this routing decision was made.
     catalog_hash: str | None = None
+    routing_catalog_sha256: str | None = None
 
 
 class MASRouter:
@@ -711,6 +712,7 @@ class MASRouter:
                         memory_allocation=self._allocate_memory(complexity_analysis),
                         adaptive_metadata=adaptive_metadata,
                         catalog_hash=pinned_snapshot.catalog_hash,
+                        routing_catalog_sha256=pinned_snapshot.routing_sha256,
                     )
 
                     # Cache decision (never overwrite cache with a pre-reload snapshot)
@@ -2225,6 +2227,9 @@ class MASRouter:
             fallback_strategy="error_recovery",
             monitoring_level="detailed",
             catalog_hash=fallback_hash,
+            routing_catalog_sha256=fallback_snapshot.routing_sha256
+            if fallback_snapshot
+            else None,
         )
 
     async def get_metrics(self) -> RoutingMetrics:

@@ -50,6 +50,29 @@ def _copy_catalog(tmp_path: Path) -> Path:
     return dest
 
 
+@pytest.mark.usefixtures("forbid_network")
+async def test_catalog_comparison_tracks_routable_inputs_across_decisions():
+    manager = ModelConfigManager({"environment": "development"})
+    await manager.initialize()
+    router = MASRouter(model_config_manager=manager)
+    try:
+        config = manager.current_config.model_dump(mode="json")
+        first = await router.route(query="compare routing models")
+        config["metadata"]["maintainer"] = "another maintainer"
+        await router.reload_configuration(config)
+        edited = await router.route(query="compare routing models")
+        assert first.catalog_hash != edited.catalog_hash
+
+        assert first.routing_catalog_sha256 == edited.routing_catalog_sha256
+        config["models"]["deepseek-v3"]["quality_score"] = 0.11
+        await router.reload_configuration(config)
+        changed = await router.route(query="compare routing models")
+        assert changed.routing_catalog_sha256 != edited.routing_catalog_sha256
+    finally:
+        await router.close()
+        await manager.close()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("environment", ["development", "production", "staging"])
 async def test_real_yaml_catalog_loads_cleanly_with_deterministic_hash_and_no_network(
@@ -666,6 +689,7 @@ async def test_inflight_fallback_decision_uses_pinned_snapshot_hash(
     await manager.initialize()
     router = MASRouter(config={"enable_caching": False}, model_config_manager=manager)
     old_hash = router.catalog_hash
+    old_routing_digest = router.get_catalog_snapshot().routing_sha256
 
     entered = asyncio.Event()
     release = asyncio.Event()
@@ -694,6 +718,11 @@ async def test_inflight_fallback_decision_uses_pinned_snapshot_hash(
     fallback_decision = await task
     assert fallback_decision.fallback_strategy == "error_recovery"
     assert fallback_decision.catalog_hash == old_hash
+    assert fallback_decision.routing_catalog_sha256 == old_routing_digest
+    assert (
+        fallback_decision.routing_catalog_sha256
+        != router.get_catalog_snapshot().routing_sha256
+    )
     assert fallback_decision.optimization_result.catalog_hash == old_hash
 
     await router.close()

@@ -7,8 +7,11 @@ from pathlib import Path
 import pytest
 
 from src.core.config import Settings, settings
+from src.core.contracts.base import canonical_sha256
 from src.core.evaluation.fixture_support import FixtureManifestError
 from src.core.evaluation.registry import build_default_registry
+from src.core.run_pins import collect_run_pins
+from tests.integration.crash_fixtures import make_binding
 
 
 def _pinned(tmp_path: Path, name: str, payload: object) -> tuple[str, str]:
@@ -43,6 +46,15 @@ def test_a_configured_manifest_registers_the_support_pass_before_citations(
         "citation.retraction_status",
         "citation.version_of_record",
     }
+    pins = {p.component_id: p for p in collect_run_pins(make_binding("registry"))}
+    for evaluator in build_default_registry().evaluators():
+        assert pins[evaluator.evaluator_id].version == evaluator.evaluator_version
+    assert pins["fixture.claim_support"].content_sha256 == manifest_sha
+    for evaluator_id in ids:
+        if evaluator_id.startswith("citation."):
+            assert pins[evaluator_id].content_sha256 == canonical_sha256(
+                {"corpus": corpus_sha, "manifest": manifest_sha}
+            )
 
 
 def test_a_manifest_that_does_not_match_its_pinned_hash_stops_startup(

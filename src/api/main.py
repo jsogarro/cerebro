@@ -498,6 +498,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         from src.core.evaluation.registry import build_default_registry
 
         evaluation_registry = build_default_registry()
+        direct_execution_service.evaluation_registry = evaluation_registry
         evaluation_recorded_hooks: list[RecordedHook] = []
         app.state.evaluation_recorded_hooks = evaluation_recorded_hooks
 
