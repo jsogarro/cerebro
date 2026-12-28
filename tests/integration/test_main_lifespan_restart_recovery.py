@@ -441,3 +441,97 @@ async def test_main_lifespan_registers_the_evaluation_handler_only_when_enabled(
         if enabled
         else ["adaptive_outcome", "experiment_outcome", "library_ingestion"]
     )
+
+
+@pytest.fixture
+def durable_app(test_engine, monkeypatch):
+    from src.api import main
+    from src.models.db import session as db
+
+    url = test_engine.url.render_as_string(hide_password=False)
+    monkeypatch.setattr(db, "_engine", None)
+    monkeypatch.setattr(db, "_async_session_factory", None)
+    monkeypatch.setattr(main.settings, "DATABASE_URL", url)
+    monkeypatch.setattr(main.settings, "MAINTENANCE_DATABASE_URL", url)
+    monkeypatch.setattr(main.settings, "EVALUATION_DISPATCH_ENABLED", True)
+    monkeypatch.setattr(main.settings, "GEMINI_API_KEY", "")
+    monkeypatch.setattr(main.MASRRuntime, "create", AsyncMock(return_value=AsyncMock()))
+    monkeypatch.setattr(main.event_publisher, "initialize", AsyncMock())
+    monkeypatch.setattr(main.event_publisher, "shutdown", AsyncMock())
+    return FastAPI(lifespan=main.lifespan)
+
+
+async def test_main_lifespan_shares_one_hook_list_with_the_evaluation_handler(
+    durable_app, monkeypatch
+):
+    from unittest.mock import Mock
+
+    from src.api.services import outbox_relay
+
+    relay = Mock(return_value=SimpleNamespace(start=lambda: None, stop=AsyncMock()))
+    monkeypatch.setattr(outbox_relay, "OutboxRelay", relay)
+    async with durable_app.router.lifespan_context(durable_app):
+        handler = relay.call_args.kwargs["handlers"]["evaluation"]
+        hooks = durable_app.state.evaluation_recorded_hooks
+        assert handler.recorded_hooks is hooks
+        hook = Mock()
+        hooks.append(hook)
+        assert handler.recorded_hooks[-1] is hook
+
+
+async def test_main_lifespan_starts_and_stops_every_relay_from_the_factory(
+    durable_app, monkeypatch
+):
+    from unittest.mock import Mock
+
+    from src.api.services import outbox_relay
+
+    relays = [SimpleNamespace(start=Mock(), stop=AsyncMock()) for _ in range(2)]
+    factory = Mock(return_value=relays)
+    monkeypatch.setattr(outbox_relay, "build_outbox_relays", factory, raising=False)
+    async with durable_app.router.lifespan_context(durable_app):
+        factory.assert_called_once()
+        maps = factory.call_args.kwargs
+        assert maps["long_handlers"] == {}
+        assert "evaluation" in maps["handlers"]
+        assert durable_app.state.outbox_routable_destinations == frozenset(
+            maps["handlers"]
+        )
+        for relay in relays:
+            relay.start.assert_called_once_with()
+            relay.stop.assert_not_called()
+    for relay in relays:
+        relay.stop.assert_awaited_once_with()
+
+
+async def test_lifespan_sets_routable_destinations_on_the_active_service(
+    durable_app, monkeypatch
+):
+    from src.api.services import outbox_relay
+
+    compose = outbox_relay.build_outbox_relays
+    maps = {}
+
+    def with_long_handler(**kwargs):
+        kwargs["long_handlers"]["judge"] = AsyncMock(return_value=True)
+        maps.update(main=set(kwargs["handlers"]), long=set(kwargs["long_handlers"]))
+        return compose(**kwargs)
+
+    restored = []
+
+    async def restore(service):
+        restored.append(service)
+        assert {"evaluation", "judge"} <= service.routable_destinations
+        return 0
+
+    monkeypatch.setattr(outbox_relay, "build_outbox_relays", with_long_handler)
+    monkeypatch.setattr(DirectExecutionService, "restore_active_executions", restore)
+    async with durable_app.router.lifespan_context(durable_app):
+        service = durable_app.state.direct_execution_service
+        assert restored == [service]
+        assert "evaluation" in maps["main"] and "judge" in maps["long"] - maps["main"]
+        assert (
+            service.routable_destinations
+            == durable_app.state.outbox_routable_destinations
+            == maps["main"] | maps["long"]
+        )
