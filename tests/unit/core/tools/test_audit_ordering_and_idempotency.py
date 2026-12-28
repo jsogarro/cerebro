@@ -16,12 +16,15 @@ from typing import Any
 
 import pytest
 
+from src.agents.tools.mediation import InMemoryToolAuditStore
 from src.core.contracts.provenance import ToolInvocation, ToolInvocationStatus
+from src.core.contracts.redaction import boundary_digest
 from src.core.tools import (
     EVENT_COMPLETED,
     EVENT_REQUESTED,
     ToolBoundary,
     ToolOutcomeStatus,
+    ToolSpec,
 )
 
 from .conftest import (
@@ -32,6 +35,48 @@ from .conftest import (
     RecordingPublisher,
     invoke_kwargs,
 )
+
+
+async def test_requested_and_completed_events_carry_worker_scope(
+    boundary_dependencies: dict[str, Any], echo_spec: ToolSpec
+) -> None:
+    store = InMemoryToolAuditStore()
+    boundary = ToolBoundary(**{**boundary_dependencies, "audit_store": store})
+    boundary.register(echo_spec)
+    await boundary.invoke(**invoke_kwargs(worker_scope="p1:w1"))
+    assert [(e.event_type, e.payload.get("worker_scope")) for e in store.events] == [
+        (EVENT_REQUESTED, "p1:w1"),
+        (EVENT_COMPLETED, "p1:w1"),
+    ]
+
+
+async def test_denied_call_event_carries_worker_scope(
+    boundary: ToolBoundary, audit_store: RecordingAuditStore
+) -> None:
+    await boundary.invoke(**invoke_kwargs(worker_scope="p1:w1", grants=[]))
+    (event,) = audit_store.events
+    assert event.event_type == EVENT_COMPLETED
+    assert event.payload["outcome"] == "denied"
+    assert event.payload.get("worker_scope") == "p1:w1"
+
+
+async def test_absent_worker_scope_keeps_payload_shape(
+    boundary: ToolBoundary, audit_store: RecordingAuditStore
+) -> None:
+    await boundary.invoke(**invoke_kwargs())
+    requested, completed = audit_store.events
+    common = {
+        "tool_name": "echo",
+        "tool_version": "1.0.0",
+        "capability_scope": "scope-search",
+    }
+    assert requested.payload == {
+        **common,
+        "input_trust": "user_supplied",
+        "grant_id": "grant-1",
+        "input_sha256": boundary_digest({"query": "hello"}),
+    }
+    assert completed.payload == {**common, "outcome": "succeeded", "error_code": None}
 
 
 class TestNothingIsPublishedBeforeItIsDurable:

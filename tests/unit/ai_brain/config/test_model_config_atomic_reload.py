@@ -280,6 +280,39 @@ async def test_invalid_yaml_reload_rejected_atomically_preserving_old_catalog(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("forbid_network")
+@pytest.mark.parametrize("from_yaml", [True, False], ids=["yaml", "direct"])
+async def test_judge_only_reload_preserves_active_catalog(
+    tmp_path: Path, from_yaml: bool
+) -> None:
+    base = tmp_path / "base.yaml"
+    shutil.copyfile(DEFAULT_MODEL_CONFIG_DIR / "base.yaml", base)
+    manager = ModelConfigManager({"config_dir": str(tmp_path)})
+    previous = await manager.reload_configuration()
+    router = MASRouter(model_config_manager=manager)
+    active = router.get_catalog_snapshot()
+    worker = previous.config.models["deepseek-v3"]
+    judges = previous.config.model_copy(
+        update={
+            "providers": {"openrouter": previous.config.providers["deepseek"]},
+            "models": {
+                slug: worker.model_copy(update={"provider": "openrouter"})
+                for slug in ("openai/gpt-5.4-mini", "OpenRouter/X-AI/Grok-4.3:nitro")
+            },
+        }
+    )
+    base.write_text(judges.model_dump_json(), encoding="utf-8")
+    with pytest.raises(ValueError, match="routable"):
+        await router.reload_configuration(manager if from_yaml else judges)
+    assert manager.current_snapshot is previous
+    assert router.get_catalog_snapshot() is active
+    assert router.cost_optimizer.active_snapshot is active
+    assert router.catalog_hash == manager.catalog_hash == previous.catalog_hash
+    await router.close()
+    await manager.close()
+
+
+@pytest.mark.asyncio
 async def test_integration_service_wires_reload_and_shuts_down_cleanly(
     tmp_path: Path,
     forbid_network: None,

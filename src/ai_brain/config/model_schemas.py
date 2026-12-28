@@ -11,6 +11,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from src.core.contracts.generation import is_judge_model
+
 
 class ModelTier(StrEnum):
     """Model performance and cost tiers."""
@@ -289,6 +291,14 @@ class ModelConfiguration(BaseModel):
         """Get only enabled providers."""
         return {
             name: config for name, config in self.providers.items() if config.enabled
+        }
+
+    def get_routable_workers(self) -> dict[str, ModelSpecification]:
+        providers = self.get_enabled_providers()
+        return {
+            name: spec
+            for name, spec in self.get_enabled_models().items()
+            if spec.provider in providers and not is_judge_model(name)
         }
 
     def get_models_for_provider(
