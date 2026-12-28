@@ -6,16 +6,19 @@ Reuses the shared testcontainers fixtures from ``tests/integration/conftest.py``
 
 import uuid
 from datetime import UTC, datetime
+from unittest.mock import Mock
 
 import pytest
 import pytest_asyncio
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.contracts import Attempt, AttemptStatus, Run, RunStatus, Task, TaskStatus
+from src.models.db.run_lifecycle import AgentRun, AgentRunTask
 from src.repositories.run_lifecycle_repository import RunLifecycleRepository
 from src.repositories.tenant_scope import (
     MissingOrganizationContextError,
     TenantMismatchError,
+    scope_to_organization,
 )
 
 pytestmark = [pytest.mark.integration]
@@ -79,6 +82,62 @@ async def repo_fixture(db_session: AsyncSession) -> RunLifecycleRepository:
 
 
 # --- runs --------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_foreign_tenant_cannot_read_a_run_and_the_owner_can(
+    repo: RunLifecycleRepository,
+) -> None:
+    owned = await repo.create_run(_make_run(), organization_id=ORG_ID)
+    assert await repo.get_run(owned.run_id, organization_id=OTHER_ORG_ID) is None
+    assert await repo.get_run(owned.run_id, organization_id=ORG_ID) is owned
+
+
+@pytest.mark.asyncio
+async def test_a_foreign_tenant_lists_no_tasks_and_the_owner_lists_them(
+    repo: RunLifecycleRepository,
+) -> None:
+    run = await repo.create_run(_make_run(), organization_id=ORG_ID)
+    task = await repo.create_task(_make_task(), organization_id=ORG_ID)
+    assert await repo.get_tasks_for_run(run.run_id, organization_id=OTHER_ORG_ID) == []
+    assert await repo.get_tasks_for_run(run.run_id, organization_id=ORG_ID) == [task]
+
+
+@pytest.mark.asyncio
+async def test_get_run_without_organization_returns_the_run(
+    repo: RunLifecycleRepository,
+) -> None:
+    owned = await repo.create_run(_make_run(), organization_id=ORG_ID)
+    assert await repo.get_run(owned.run_id) is owned
+
+
+@pytest.fixture
+def scope_spy(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    spy = Mock(wraps=scope_to_organization)
+    monkeypatch.setattr(
+        "src.repositories.run_lifecycle_repository.scope_to_organization", spy
+    )
+    return spy
+
+
+@pytest.mark.asyncio
+async def test_run_read_scope_goes_through_the_shared_helper(
+    repo: RunLifecycleRepository, scope_spy: Mock
+) -> None:
+    await repo.get_run("run-1", organization_id=ORG_ID)
+    scope_spy.assert_called_once()
+    assert scope_spy.call_args.args[1] is AgentRun.organization_id
+    assert scope_spy.call_args.args[2] == ORG_ID
+
+
+@pytest.mark.asyncio
+async def test_task_read_scope_goes_through_the_shared_helper(
+    repo: RunLifecycleRepository, scope_spy: Mock
+) -> None:
+    await repo.get_tasks_for_run("run-1", organization_id=ORG_ID)
+    scope_spy.assert_called_once()
+    assert scope_spy.call_args.args[1] is AgentRunTask.organization_id
+    assert scope_spy.call_args.args[2] == ORG_ID
 
 
 @pytest.mark.asyncio

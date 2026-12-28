@@ -112,6 +112,25 @@ def _plan(
     )
 
 
+def test_dependencies_keep_only_known_worker_edges() -> None:
+    workers = tuple(
+        worker.model_copy(update={"worker_id": name})
+        for worker, name in zip(
+            _plan().routing_decision.workers, ("A", "B"), strict=True
+        )
+    )
+    plan = _plan(
+        mode=CollaborationMode.HIERARCHICAL,
+        supervisor_id="root",
+        workers=workers,
+        edges=tuple(
+            RoutingEdge(source_node_id=a, target_node_id=b, relation="delegates")
+            for a, b in [("root", "A"), ("A", "B"), ("B", "root")]
+        ),
+    )
+    assert ExecutionPlanTopologyExecutor._dependencies(plan) == {"A": set(), "B": {"A"}}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("attempt", [None, 2])
 async def test_workflow_span_uses_task_attempt(monkeypatch, attempt):

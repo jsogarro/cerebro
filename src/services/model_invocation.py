@@ -51,6 +51,7 @@ class CallStatus(StrEnum):
 
 
 class UsageCertainty(StrEnum):
+    UNSENT = "unsent"
     REPORTED = "reported"
     UNKNOWN = "unknown"
 
@@ -92,6 +93,21 @@ class ModelPricing:
 # Source: https://ai.google.dev/gemini-api/docs/pricing and
 # https://ai.google.dev/gemini-api/docs/models (checked 2026-12-24).
 MODEL_PRICING: dict[str, ModelPricing] = {
+    # Judge rates are the highest OpenRouter lists across each model's providers,
+    # so a reservation covers whichever provider serves. Output is capped by
+    # OpenRouterProvider.
+    # https://openrouter.ai/openai/gpt-5.4-mini (checked 2026-12-27)
+    "openai/gpt-5.4-mini": ModelPricing(
+        input_usd_per_token=Decimal("1.50") / Decimal(1_000_000),
+        output_usd_per_token=Decimal("9") / Decimal(1_000_000),
+        max_output_tokens=8_000,
+    ),
+    # https://openrouter.ai/x-ai/grok-4.3 (checked 2026-12-27)
+    "x-ai/grok-4.3": ModelPricing(
+        input_usd_per_token=Decimal("2.50") / Decimal(1_000_000),
+        output_usd_per_token=Decimal("5") / Decimal(1_000_000),
+        max_output_tokens=8_000,
+    ),
     "gemini-2.5-flash": ModelPricing(
         input_usd_per_token=Decimal("0.30") / Decimal(1_000_000),
         output_usd_per_token=Decimal("2.50") / Decimal(1_000_000),
@@ -275,6 +291,12 @@ def normalize_response(response: Any, *, attempts: int = 1) -> ModelCallResult:
     else:
         status = CallStatus.COMPLETE
     cost = getattr(response, "cost_estimate", None)
+    certainty = UsageCertainty.REPORTED if reported else UsageCertainty.UNKNOWN
+    if (
+        status is CallStatus.FAILED
+        and getattr(response, "request_unsent", False) is True
+    ):
+        certainty = UsageCertainty.UNSENT
     return ModelCallResult(
         status=status,
         content=content if isinstance(content, str) else None,
@@ -288,7 +310,7 @@ def normalize_response(response: Any, *, attempts: int = 1) -> ModelCallResult:
         ),
         total_tokens=total if reported else None,
         cost_usd=Decimal(str(cost)) if reported and cost is not None else None,
-        usage_certainty=UsageCertainty.REPORTED if reported else UsageCertainty.UNKNOWN,
+        usage_certainty=certainty,
         attempts=attempts,
         error=error,
         response=response,
@@ -296,6 +318,8 @@ def normalize_response(response: Any, *, attempts: int = 1) -> ModelCallResult:
 
 
 def _usage(result: ModelCallResult) -> ReportedUsage | None:
+    if result.usage_certainty is UsageCertainty.UNSENT:
+        return ReportedUsage(0, Decimal(0))
     if result.usage_certainty is UsageCertainty.UNKNOWN:
         return None
     assert result.total_tokens is not None

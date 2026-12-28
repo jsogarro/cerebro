@@ -258,8 +258,7 @@ class DeepSeekProvider(BaseProvider):
             "model": "deepseek-v4-pro" if model_name == "deepseek-v3" else model_name,
             "messages": messages,
             "max_tokens": max_tokens,
-            "temperature": request.temperature,
-            "top_p": request.top_p,
+            **request.sampling_params(),
             "stream": request.stream,
         }
 

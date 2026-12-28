@@ -233,6 +233,7 @@ class GeminiProvider(BaseProvider):
                 temperature=request.temperature,
                 top_p=request.top_p,
                 top_k=request.top_k,
+                use_model_sampling_defaults=False,
             )
 
         try:
