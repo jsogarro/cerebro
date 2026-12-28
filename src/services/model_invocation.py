@@ -500,6 +500,15 @@ async def _attempt(
     return result
 
 
+def _generation_id_sha256(value: object) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return hashlib.sha256(value.encode("utf-8")).hexdigest()
+    except UnicodeEncodeError:
+        return None
+
+
 def _observe(
     observer: GenerationObserver,
     attempt: int,
@@ -513,9 +522,7 @@ def _observe(
         metadata = {}
 
     def identifier(value: object) -> str | None:
-        if not isinstance(value, str) or (request.prompt and request.prompt in value):
-            return None
-        return value
+        return value if isinstance(value, str) and value != request.prompt else None
 
     observer.record(
         GenerationRecord(
@@ -530,7 +537,7 @@ def _observe(
             model_requested=identifier(model_requested),
             model_observed=identifier(metadata.get("model_observed")),
             upstream_provider=identifier(metadata.get("upstream_provider")),
-            generation_id=identifier(metadata.get("generation_id")),
+            generation_id_sha256=_generation_id_sha256(metadata.get("generation_id")),
             upstream_cache_hit=metadata.get("upstream_cache_hit"),
             prompt_sha256=hashlib.sha256(request.prompt.encode("utf-8")).hexdigest(),
             finish_reason=result.finish_reason,

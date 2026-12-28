@@ -52,8 +52,10 @@ parameters, reasoning effort and requested model. The seed comes from the provid
 payload and is null when omitted. OpenRouter rejects seeds outside the integer
 range from 0 through 2³¹ − 1 before dispatch. Recording shares the cancellation
 shield with settlement and uses the journal’s `call_id`. Missing or malformed optional
-metadata stays null. Generation IDs must match the accepted OpenRouter ID format.
-An identifier containing the assembled prompt is recorded as null.
+metadata stays null. The terminal record stores the lowercase SHA-256 hex digest
+of the provider generation ID’s UTF-8 bytes in `generation_id_sha256`. A missing,
+empty or invalid ID yields null. Model and upstream provider identifiers that
+exactly match the assembled prompt are recorded as null.
 An unrecognized finish-reason token is recorded as `unknown`.
 Calls that raise or are refused before dispatch produce no generation record.
 Governed structured Gemini calls require a complete result before schema parsing.

@@ -42,7 +42,7 @@ async def test_record_uses_the_built_request_and_response(metered):
     )
     task = _task(**{MODEL_INVOCATION_CONTEXT_KEY: ctx})
     request = ModelRequest(
-        prompt="private query µ",
+        prompt="served",
         seed=41,
         generation_strict=True,
         cache_bypass=True,
@@ -51,7 +51,7 @@ async def test_record_uses_the_built_request_and_response(metered):
         reasoning_effort="low",
     )
     metadata = {
-        "model_observed": "served",
+        "model_observed": "provider/served",
         "generation_id": "gen-1700000000-a1b2c3d4e5f6g7h8",
         "upstream_provider": "upstream",
         "upstream_cache_hit": False,
@@ -66,7 +66,12 @@ async def test_record_uses_the_built_request_and_response(metered):
     if journal is not None:
         assert journal.events[-1] == ("settle_known", call_id)
     assert record == {
-        **metadata,
+        "model_observed": metadata["model_observed"],
+        "upstream_provider": metadata["upstream_provider"],
+        "upstream_cache_hit": metadata["upstream_cache_hit"],
+        "generation_id_sha256": hashlib.sha256(
+            metadata["generation_id"].encode()
+        ).hexdigest(),
         "call_id": call_id,
         "attempt": 1,
         "seed": sent.seed,
@@ -226,8 +231,10 @@ async def test_optional_metadata_cannot_drop_or_leak_a_record(metadata):
         is record["upstream_cache_hit"]
         is None
     )
-    assert record["generation_id"] == (
-        "gen-42" if metadata and metadata.get("generation_id") == "gen-42" else None
+    assert record["generation_id_sha256"] == (
+        hashlib.sha256(metadata["generation_id"].encode()).hexdigest()
+        if metadata
+        else None
     )
     assert "private prompt sentinel" not in json.dumps(record)
     assert "PRIVATE_PROMPT_SENTINEL" not in json.dumps(record)
@@ -236,12 +243,14 @@ async def test_optional_metadata_cannot_drop_or_leak_a_record(metadata):
 @pytest.mark.parametrize(
     ("prompt", "generation_id"),
     [
+        ("Look up case PRIVATECASE731", "gen-1730000000-PRIVATECASE731"),
         ("PRIVATE_CASE_731", "gen-PRIVATE_CASE_731"),
         ("private", "unrecognized-id"),
         ("1234567890", "gen-1234567890"),
+        ("café", "réponse-731"),
     ],
 )
-async def test_untrusted_generation_id_is_null(prompt, generation_id):
+async def test_generation_record_hashes_provider_id(prompt, generation_id):
     observer = GenerationObserver()
     route = _structured_route(_response(metadata={"generation_id": generation_id}))
     await _Worker()._route_call(
@@ -251,7 +260,26 @@ async def test_untrusted_generation_id_is_null(prompt, generation_id):
         route.routing_decision,
     )
     [record] = observer.payload()["records"]
-    assert record["generation_id"] is None
+    assert generation_id not in json.dumps(record, ensure_ascii=False)
+    assert "generation_id" not in record
+    assert (
+        record["generation_id_sha256"]
+        == hashlib.sha256(generation_id.encode("utf-8")).hexdigest()
+    )
+
+
+@pytest.mark.parametrize("generation_id", [None, "", 42, "\ud800"])
+async def test_invalid_provider_id_keeps_record_with_null_digest(generation_id):
+    observer = GenerationObserver()
+    route = _structured_route(_response(metadata={"generation_id": generation_id}))
+    await _Worker()._route_call(
+        route,
+        ModelRequest(prompt="p"),
+        _task(**{GENERATION_OBSERVER_CONTEXT_KEY: observer}),
+        route.routing_decision,
+    )
+    [record] = observer.payload()["records"]
+    assert record["generation_id_sha256"] is None
 
 
 @pytest.mark.parametrize(
