@@ -132,6 +132,27 @@ def test_dependencies_keep_only_known_worker_edges() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("attempt", [None, 2])
+async def test_workflow_span_uses_task_attempt(monkeypatch, attempt):
+    from src.ai_brain.integration import execution_plan_topology as topology
+
+    span = MagicMock()
+    monkeypatch.setattr(topology, "trace_run_span", span)
+    executor = ExecutionPlanTopologyExecutor(
+        worker_executor=AsyncMock(), capability_checker=lambda _: True
+    )
+    monkeypatch.setattr(executor, "_execute_admitted", AsyncMock())
+    task = AgentTask(
+        id="root",
+        agent_type="execution_plan",
+        input_data={},
+        context={} if attempt is None else {"workflow_attempt": attempt},
+    )
+    await executor.execute(_plan(), task)
+    assert span.call_args.kwargs.get("workflow_attempt", 1) == (attempt or 1)
+
+
+@pytest.mark.asyncio
 async def test_parallel_plan_executes_each_plan_local_worker_instance() -> None:
     calls: list[tuple[str, str]] = []
 

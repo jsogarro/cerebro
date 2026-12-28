@@ -77,6 +77,10 @@ services:
       - SECRET_KEY=${SECRET_KEY:-development-only-secret-key-32-chars}
       - ENVIRONMENT=development
       - LOG_LEVEL=DEBUG
+      # With --profile observability, opt in with ENABLE_TRACING=true and
+      # OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318.
+      - ENABLE_TRACING=${ENABLE_TRACING:-false}
+      - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-}
       - MAX_REQUESTS_PER_MINUTE=${MAX_REQUESTS_PER_MINUTE:-100}
       # In-process MASR configuration. The old heuristic alias does not enable
       # the Thompson bandit.
@@ -104,6 +108,14 @@ services:
       timeout: 5s
       retries: 12
       start_period: 30s
+
+  otel-collector:
+    image: otel/opentelemetry-collector:0.145.0@sha256:8cad95dd3fe0304fbc5652373cc392be4ac915c4c210d2c425d3f1a1f7c3c3ca
+    profiles: [observability]
+    command: ["--config=/etc/otelcol/config.yaml"]
+    volumes:
+      - ./docker/otel-collector.yaml:/etc/otelcol/config.yaml:ro
+    networks: [research-network]
 
   # PostgreSQL Database
   postgres:

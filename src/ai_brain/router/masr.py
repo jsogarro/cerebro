@@ -547,10 +547,8 @@ class MASRouter:
             # Do NOT mutate the caller's context dict — the trace handle is a
             # per-request, non-serializable object, and writing it into the
             # shared context leaks it back into the caller and into the cached
-            # decision's stored context (a confirmed cross-request hazard). The
-            # trace handle is already available as the local ``trace`` below and
-            # is threaded to the provider via request.metadata at the call site,
-            # so no context mutation is needed here.
+            # decision's stored context. Governed calls derive their parent
+            # independently from the same run ID at the service boundary.
 
             try:
 
