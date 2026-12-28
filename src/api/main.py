@@ -385,14 +385,15 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
         from src.core.otel import init_otel, shutdown_otel
 
-        if init_otel(
+        otel_initialized = init_otel(
             app=app,
             engines=tuple(
                 engine
                 for engine in (db_session._engine, db_session._maintenance_engine)
                 if engine is not None
             ),
-        ):
+        )
+        if otel_initialized:
             resources.push_async_callback(
                 _close_lifespan_resource,
                 "otel_tracing",
@@ -500,6 +501,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         evaluation_registry = build_default_registry()
         direct_execution_service.evaluation_registry = evaluation_registry
         evaluation_recorded_hooks: list[RecordedHook] = []
+        if otel_initialized:
+            from src.api.services.evaluation_telemetry import evaluation_result_hook
+
+            evaluation_recorded_hooks.append(evaluation_result_hook)
         app.state.evaluation_recorded_hooks = evaluation_recorded_hooks
 
         if (
