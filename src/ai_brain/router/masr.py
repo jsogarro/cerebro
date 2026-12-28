@@ -558,15 +558,18 @@ class MASRouter:
                     # Check cache first if enabled. The strategy and constraints are
                     # part of the cache identity — the same query routes differently
                     # under a different strategy or cost/quality constraints.
+                    use_cache = (
+                        shape is None
+                        and not effective_policy.restricts_routing
+                        and not self.adaptive_routing_enabled
+                        and not self.memory_informed_routing_enabled
+                    )
                     cached_decision = (
-                        None
-                        if self.adaptive_routing_enabled
-                        or self.memory_informed_routing_enabled
-                        or effective_policy.fixture_mode
-                        or shape is not None
-                        else self.cache_manager.check_cache(
+                        self.cache_manager.check_cache(
                             query, context, strategy, constraints
                         )
+                        if use_cache
+                        else None
                     )
                     if (
                         cached_decision
@@ -609,7 +612,7 @@ class MASRouter:
                         routing_strategy = RoutingStrategy(strategy)
                     else:
                         routing_strategy = self._select_routing_strategy(
-                            complexity_analysis, context
+                            complexity_analysis, context, effective_policy
                         )
                     optimization_strategy = self._map_to_optimization_strategy(
                         routing_strategy
@@ -719,10 +722,7 @@ class MASRouter:
 
                     # Cache decision (never overwrite cache with a pre-reload snapshot)
                     if (
-                        shape is None
-                        and not self.adaptive_routing_enabled
-                        and not self.memory_informed_routing_enabled
-                        and not effective_policy.fixture_mode
+                        use_cache
                         and pinned_snapshot.catalog_hash
                         == self._catalog_snapshot.catalog_hash
                     ):
@@ -813,7 +813,10 @@ class MASRouter:
                 )
 
     def _select_routing_strategy(
-        self, complexity_analysis: ComplexityAnalysis, context: dict[str, Any] | None
+        self,
+        complexity_analysis: ComplexityAnalysis,
+        context: dict[str, Any] | None,
+        policy: RoutingExecutionPolicy,
     ) -> RoutingStrategy:
         """Select the optimal routing strategy based on analysis and context."""
 
@@ -822,7 +825,8 @@ class MASRouter:
 
         # Use adaptive strategy if enabled and we have enough history
         if (
-            self.adaptive_strategy_enabled
+            policy.adaptive_routing_allowed
+            and self.adaptive_strategy_enabled
             and self.metrics_collector.get_history_size() > 100
         ):
             return self.metrics_collector.get_adaptive_strategy(complexity_analysis)

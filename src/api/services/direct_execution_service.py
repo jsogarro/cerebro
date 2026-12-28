@@ -3953,7 +3953,7 @@ class DirectExecutionService:
                     workers_used=execution_status.workers_used,
                     grammar=grammar_summary,
                     workflow_attempt=attempt,
-                    attempt_call_count=counts[attempt] if None not in counts else None,
+                    attempt_call_count=counts[attempt] if counts[None] == 0 else None,
                     stateful_routing_disabled=getattr(
                         routing_decision, "stateful_routing_disabled", False
                     ),

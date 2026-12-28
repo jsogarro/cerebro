@@ -80,6 +80,7 @@ async def run_trial(service, resolver, policy, index, monkeypatch):
     )
     router = ModelRouter({})
     router.registry.providers["openrouter"] = provider
+    monkeypatch.setattr("src.agents.llm_worker_base._PLAN_ROUTERS", {})
     monkeypatch.setattr(
         "src.ai_brain.providers.ModelRouter", lambda *args, **kw: router
     )
@@ -120,7 +121,26 @@ async def run_trial(service, resolver, policy, index, monkeypatch):
         worker.worker_id: {"answer": f"answer {expected}"}
         for worker in authority.workers
     }
-    return authority
+    return authority, status
+
+
+async def test_two_trials_each_reach_their_mock_transport(monkeypatch):
+    monkeypatch.setattr(settings, "MCP_TOOL_PATH_ENABLED", False)
+    resolver = PersistedExecutionAuthorityResolver()
+    service = DirectExecutionService(
+        masr_router=PinnedPlanRouter(ROUTE), execution_authority_resolver=resolver
+    )
+    try:
+        for index in range(2):
+            await run_trial(
+                service,
+                resolver,
+                independent_trial_policy("run", index),
+                index,
+                monkeypatch,
+            )
+    finally:
+        await service.close()
 
 
 @pytest.mark.parametrize(
@@ -147,14 +167,18 @@ async def test_child_worker_uses_seed_and_verifier_checks_routing(
         await run_trial(service, resolver, policy, 1, monkeypatch)
         terminal = persist.await_args.kwargs
         assert terminal["event_type"] == "run.succeeded"
+        evidence = {
+            "run_key": "run",
+            "trial_index": 1,
+            "pins_sha256": "a" * 64,
+            "output_sha256": "b" * 64,
+        }
         if permissive:
             with pytest.raises(TrialsNotIndependentError, match="routing"):
-                trial_record_from_payload(
-                    terminal["payload"], run_key="run", trial_index=1
-                )
+                trial_record_from_payload(terminal["payload"], **evidence)
         else:
             assert trial_record_from_payload(
-                terminal["payload"], run_key="run", trial_index=1
+                terminal["payload"], **evidence
             ).cache_bypassed
     finally:
         await service.close()

@@ -106,7 +106,13 @@ async def test_observer_fault_preserves_success_but_refuses_trial(monkeypatch, f
         TrialsNotIndependentError,
         match="attempt" if fault == "stale-attempt" else "count",
     ):
-        trial_record_from_payload(terminal["payload"], run_key="run", trial_index=1)
+        trial_record_from_payload(
+            terminal["payload"],
+            run_key="run",
+            trial_index=1,
+            pins_sha256="a" * 64,
+            output_sha256="b" * 64,
+        )
 
 
 def test_leased_model_calls_share_the_execution_observer():

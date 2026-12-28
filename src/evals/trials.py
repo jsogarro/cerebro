@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from src.core.contracts.base import canonical_sha256
+from src.core.contracts.base import ContentSha256, canonical_sha256
 from src.core.contracts.generation import GenerationOverride
 from src.core.generation_record import GenerationRecord
 
@@ -22,6 +22,10 @@ class TrialsNotIndependentError(ValueError):
 class TrialRecord(BaseModel):
     model_config = ConfigDict(frozen=True)
 
+    trial_index: int
+    temperature: float
+    pins_sha256: ContentSha256
+    output_sha256: ContentSha256
     seed_sent: int
     cache_bypassed: bool
     attempt: int
@@ -106,6 +110,8 @@ def trial_record_from_payload(
     *,
     run_key: str,
     trial_index: int,
+    pins_sha256: ContentSha256,
+    output_sha256: ContentSha256,
 ) -> TrialRecord:
     """Read the generation evidence from a run.succeeded event."""
     calls = _final_attempt_calls(payload)
@@ -123,6 +129,10 @@ def trial_record_from_payload(
     if temperature is None or any(call.temperature != temperature for call in calls):
         raise TrialsNotIndependentError("no single observed temperature")
     return TrialRecord(
+        trial_index=trial_index,
+        temperature=temperature,
+        pins_sha256=pins_sha256,
+        output_sha256=output_sha256,
         attempt=calls[0].attempt,
         call_count=len(calls),
         seed_sent=seed,

@@ -56,6 +56,8 @@ def _read(payload):
         payload,
         run_key="run",
         trial_index=1,
+        pins_sha256="a" * 64,
+        output_sha256="b" * 64,
     )
 
 
@@ -124,6 +126,10 @@ def test_trial_record_has_only_verification_fields():
     marker = "CASE-PRIVATE-731"
     record = _record(_call(model_observed=marker, upstream_provider=marker))
     assert record.model_dump() == {
+        "trial_index": 1,
+        "temperature": 0.7,
+        "pins_sha256": "a" * 64,
+        "output_sha256": "b" * 64,
         "seed_sent": trials.derive_trial_seed("run", 1),
         "cache_bypassed": True,
         "attempt": 1,
@@ -160,6 +166,7 @@ def test_record_uses_only_the_succeeding_attempt():
         attempt=2,
     )
     assert record.attempt == 2
+    assert record.temperature == 0.6
     assert record.call_count == 1
     assert record.cache_bypassed
 

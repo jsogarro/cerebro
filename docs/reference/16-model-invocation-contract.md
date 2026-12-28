@@ -54,9 +54,11 @@ range from 0 through 2³¹ − 1 before dispatch. Recording shares the cancellat
 shield with settlement and uses the journal’s `call_id`. Missing or malformed optional
 metadata stays null. The terminal record stores the lowercase SHA-256 hex digest
 of the provider generation ID’s UTF-8 bytes in `generation_id_sha256`. A missing,
-empty or invalid ID yields null. The observed model is exported only when it
-matches the requested route. The upstream provider must match a registered
-provider identifier. Unknown identifiers are recorded as null.
+empty or invalid ID yields null. `model_requested` identifies the requested route.
+`model_observed` keeps the model name when it matches that route, and
+`upstream_provider` keeps a registered provider identifier. For any other valid
+reported identifier, the field contains `sha256:` followed by the lowercase
+SHA-256 hex digest of its UTF-8 bytes. Absent or malformed identifiers yield null.
 An unrecognized finish-reason token is recorded as `unknown`.
 Calls that raise or are refused before dispatch produce no generation record.
 Governed structured Gemini calls require a complete result before schema parsing.
@@ -86,12 +88,15 @@ fixture policy together with an explicit fixture result.
 `trial_record_from_payload` reads the final attempt in the `run.succeeded`
 event. The workflow and observer must agree on the succeeding attempt. The
 router decision must confirm that both adaptive and memory routing were disabled.
-The ledger counts dispatches before the provider call. The succeeding attempt
-must have one distinct record per dispatch and explicit confirmation that the
-observer retained its full evidence. Each call must be strict and report the
+The ledger counts each dispatch before the provider call and discounts it on
+`UnbilledTransportError` or `UsageCertainty.UNSENT`. Ambiguous dispatches stay
+counted. The succeeding attempt must have one distinct record per counted
+dispatch and explicit confirmation that the observer retained its full evidence.
+Each call must be strict and report the
 derived seed, a known upstream cache state and a consistent sampling temperature.
-The trial record contains the attempt number, call count, seed sent and
-`cache_bypassed`. This last flag is true only when every call requested bypass
+The trial record contains the trial index, attempt number, call count, observed
+temperature, seed sent, and the pin and output SHA-256 digests supplied by the
+caller. Its `cache_bypassed` flag is true only when every call requested bypass
 and reported a cache miss. Older events missing verification evidence are refused.
 
 ## Source map
