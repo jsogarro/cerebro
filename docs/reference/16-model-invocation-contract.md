@@ -54,8 +54,9 @@ range from 0 through 2³¹ − 1 before dispatch. Recording shares the cancellat
 shield with settlement and uses the journal’s `call_id`. Missing or malformed optional
 metadata stays null. The terminal record stores the lowercase SHA-256 hex digest
 of the provider generation ID’s UTF-8 bytes in `generation_id_sha256`. A missing,
-empty or invalid ID yields null. Model and upstream provider identifiers that
-contain the assembled prompt are recorded as null.
+empty or invalid ID yields null. The observed model is exported only when it
+matches the requested route. The upstream provider must match a registered
+provider identifier. Unknown identifiers are recorded as null.
 An unrecognized finish-reason token is recorded as `unknown`.
 Calls that raise or are refused before dispatch produce no generation record.
 Governed structured Gemini calls require a complete result before schema parsing.
@@ -78,13 +79,20 @@ OpenRouter model route. Pass the authority reference and
 `execution_policy=independent_trial_policy(run_key, trial_index)` to the
 in-process research kernel. The policy requires a strict, seeded worker call,
 disables adaptive and memory routing, and refuses a run when memory-informed
-routing is enabled. Durable plan workers have no agent result cache.
+routing is enabled. Durable plan workers have no agent result cache. The
+kernel rejects fixture mode before admission. The direct service accepts a
+fixture policy together with an explicit fixture result.
 
 `trial_record_from_payload` reads the final attempt in the `run.succeeded`
-event. Every call must report the derived seed and a known upstream cache state.
-The record reports `cache_bypassed=True` only when every call requested bypass
-and the upstream reported a miss. Missing calls, truncated evidence or an
-ambiguous sampling temperature prevent the reader from producing a trial record.
+event. The workflow and observer must agree on the succeeding attempt. The
+router decision must confirm that both adaptive and memory routing were disabled.
+The ledger counts dispatches before the provider call. The succeeding attempt
+must have one distinct record per dispatch and explicit confirmation that the
+observer retained its full evidence. Each call must be strict and report the
+derived seed, a known upstream cache state and a consistent sampling temperature.
+The trial record contains the attempt number, call count, seed sent and
+`cache_bypassed`. This last flag is true only when every call requested bypass
+and reported a cache miss. Older events missing verification evidence are refused.
 
 ## Source map
 

@@ -42,6 +42,7 @@ from src.core.generation_record import (
     ObserverFailureBoundary,
     exported_finish_reason,
 )
+from src.core.kernel.component_keys import PROVIDER_KEYS
 from src.core.otel import record_provider_span_outcome, trace_provider_span
 from src.core.tracing import end_model_attempt, start_model_attempt
 
@@ -464,6 +465,8 @@ async def _attempt(
         with trace_provider_span(call_id=call_id, attempt=n) as otel_span:
             usage = None
             try:
+                if ledger is not None:
+                    ledger.model_calls_by_attempt[ctx.workflow_attempt] += 1
                 response = await call(remaining)
             except UnbilledTransportError as exc:
                 usage = ReportedUsage(0, Decimal(0))
@@ -526,6 +529,9 @@ def _observe(
             return None
         return value
 
+    requested = identifier(model_requested)
+    upstream = identifier(metadata.get("upstream_provider"))
+
     observer.record(
         GenerationRecord(
             call_id=call_id,
@@ -536,9 +542,13 @@ def _observe(
             temperature=request.temperature,
             top_p=request.top_p,
             reasoning_effort=request.reasoning_effort,
-            model_requested=identifier(model_requested),
-            model_observed=identifier(metadata.get("model_observed")),
-            upstream_provider=identifier(metadata.get("upstream_provider")),
+            model_requested=requested,
+            model_observed=requested
+            if metadata.get("model_observed") == requested
+            else None,
+            upstream_provider=upstream
+            if upstream is not None and upstream in PROVIDER_KEYS
+            else None,
             generation_id_sha256=_generation_id_sha256(metadata.get("generation_id")),
             upstream_cache_hit=metadata.get("upstream_cache_hit"),
             prompt_sha256=hashlib.sha256(request.prompt.encode("utf-8")).hexdigest(),

@@ -12,6 +12,11 @@ from src.ai_brain.providers.base_provider import ModelRequest
 from src.api.services.direct_execution_service import DirectExecutionService
 from src.core.budget import BudgetDimension, BudgetExceededError
 from src.core.generation_record import GenerationObserver
+from src.evals.trials import (
+    TrialsNotIndependentError,
+    derive_trial_seed,
+    trial_record_from_payload,
+)
 from src.services.model_invocation import MODEL_INVOCATION_CONTEXT_KEY
 from tests.test_budget_enforcement import _Worker
 from tests.test_direct_execution_no_retry_loop import (
@@ -31,6 +36,77 @@ from tests.unit.core.test_run_trace import (
     _ledger,
     _service,
 )
+
+
+@pytest.mark.parametrize("fault", ["dropped-hit", "stale-attempt"])
+async def test_observer_fault_preserves_success_but_refuses_trial(monkeypatch, fault):
+    service = _make_service()
+    project = _make_project()
+    plan = _minimal_execution_plan()
+    decision = service.masr_router.route.return_value
+    decision.stateful_routing_disabled = True
+    monkeypatch.setattr(service.execution_plan_compiler, "compile", lambda *_: plan)
+    admitted = await service.admit_trusted_execution(
+        project, _lifespan_binding(), decision, dispatch=False
+    )
+    status = admitted._execution_status
+    observer = status._generation_observer
+    record = observer.record
+
+    def observe(call):
+        if fault == "dropped-hit" and call.upstream_cache_hit:
+            raise ValueError("observer unavailable")
+        record(call)
+
+    def start(attempt):
+        if attempt == 2:
+            raise ValueError("observer unavailable")
+
+    monkeypatch.setattr(observer, "record", observe)
+    monkeypatch.setattr(observer, "start_attempt", start)
+    seed = derive_trial_seed("run", 1)
+    route = _structured_route(
+        _response(
+            seed_sent=seed, metadata={"upstream_cache_hit": fault == "dropped-hit"}
+        ),
+        _response(
+            seed_sent=None if fault == "stale-attempt" else seed,
+            metadata={"upstream_cache_hit": False},
+        ),
+    )
+    bridge = service.supervisor_bridge.execute_execution_plan
+    request = ModelRequest(
+        prompt="query", max_tokens=1, cache_bypass=True, generation_strict=True
+    )
+
+    async def execute(_plan, task):
+        await _Worker()._route_call(route, request, task, route.routing_decision)
+        if bridge.await_count == 1:
+            if fault == "stale-attempt":
+                raise RuntimeError("retry")
+            await _Worker()._route_call(route, request, task, route.routing_decision)
+        return bridge.return_value
+
+    monkeypatch.setattr(bridge, "side_effect", execute)
+    persist = AsyncMock(wraps=service._persist_transition)
+    monkeypatch.setattr(service, "_persist_transition", persist)
+    run = DirectExecutionService._execute_research_workflow.retry_with(wait=wait_none())
+    await run(service, project, status, routing_decision=decision, execution_plan=plan)
+    assert status.status == "completed"
+    assert route.router.route_and_generate.await_count == 2
+    terminal = persist.await_args.kwargs
+    assert terminal["event_type"] == "run.succeeded"
+    assert terminal["payload"]["workflow_attempt"] == (
+        2 if fault == "stale-attempt" else 1
+    )
+    assert terminal["payload"]["attempt_call_count"] == (
+        1 if fault == "stale-attempt" else 2
+    )
+    with pytest.raises(
+        TrialsNotIndependentError,
+        match="attempt" if fault == "stale-attempt" else "count",
+    ):
+        trial_record_from_payload(terminal["payload"], run_key="run", trial_index=1)
 
 
 def test_leased_model_calls_share_the_execution_observer():

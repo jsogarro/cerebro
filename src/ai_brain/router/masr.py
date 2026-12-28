@@ -146,6 +146,7 @@ class RoutingDecision:
     # Pinned model catalog hash active when this routing decision was made.
     catalog_hash: str | None = None
     routing_catalog_sha256: str | None = None
+    stateful_routing_disabled: bool = False
 
 
 class MASRouter:
@@ -713,6 +714,7 @@ class MASRouter:
                         adaptive_metadata=adaptive_metadata,
                         catalog_hash=pinned_snapshot.catalog_hash,
                         routing_catalog_sha256=pinned_snapshot.routing_sha256,
+                        stateful_routing_disabled=effective_policy.stateful_routing_disabled,
                     )
 
                     # Cache decision (never overwrite cache with a pre-reload snapshot)

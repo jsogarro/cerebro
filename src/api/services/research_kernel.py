@@ -189,6 +189,10 @@ class _ApplicationKernelAdapter:
         organization_id: str | None = None,
         execution_policy: RoutingExecutionPolicy | None = None,
     ) -> str:
+        if execution_policy is not None and execution_policy.fixture_mode:
+            raise ValueError(
+                "fixture execution requires the direct service with a fixture_result"
+            )
         try:
             workflow = cast(
                 RoutedResearchWorkflow,

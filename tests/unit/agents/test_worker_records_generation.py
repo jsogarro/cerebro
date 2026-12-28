@@ -51,9 +51,9 @@ async def test_record_uses_the_built_request_and_response(metered):
         reasoning_effort="low",
     )
     metadata = {
-        "model_observed": "provider/served",
+        "model_observed": "m",
         "generation_id": "gen-1700000000-a1b2c3d4e5f6g7h8",
-        "upstream_provider": "upstream",
+        "upstream_provider": "deepseek",
         "upstream_cache_hit": False,
     }
     route = _structured_route(_response(metadata=metadata, seed_sent=41))
@@ -271,6 +271,22 @@ async def test_generation_record_hashes_provider_id(prompt, generation_id):
         record["generation_id_sha256"]
         == hashlib.sha256(generation_id.encode("utf-8")).hexdigest()
     )
+
+
+async def test_partial_prompt_echo_is_omitted_from_observation():
+    observer = GenerationObserver()
+    marker = "CASE-PRIVATE-731"
+    route = _structured_route(
+        _response(metadata={"model_observed": marker, "upstream_provider": marker})
+    )
+    await _Worker()._route_call(
+        route,
+        ModelRequest(prompt=f"Summarize case {marker}"),
+        _task(**{GENERATION_OBSERVER_CONTEXT_KEY: observer}),
+        route.routing_decision,
+    )
+    [record] = observer.payload()["records"]
+    assert marker not in json.dumps(record)
 
 
 @pytest.mark.parametrize("generation_id", [None, "", 42, "\ud800"])

@@ -3940,6 +3940,8 @@ class DirectExecutionService:
             grammar_summary = await summarize_plan_grammar(
                 plan_result.output, timeout_s=PATH_A_GRAMMAR_TIMEOUT_S
             )
+            attempt = execution_status.retry_count + 1
+            counts = execution_status._budget_ledger.model_calls_by_attempt
             outcome = await self._persist_transition(
                 execution_status,
                 run_target=RunStatus.SUCCEEDED,
@@ -3950,6 +3952,11 @@ class DirectExecutionService:
                     execution_status,
                     workers_used=execution_status.workers_used,
                     grammar=grammar_summary,
+                    workflow_attempt=attempt,
+                    attempt_call_count=counts[attempt] if None not in counts else None,
+                    stateful_routing_disabled=getattr(
+                        routing_decision, "stateful_routing_disabled", False
+                    ),
                 ),
             )
             if outcome is DurableWriteOutcome.RECORDED:

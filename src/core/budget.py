@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import threading
 import uuid
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -329,6 +329,7 @@ class BudgetLedger:
         self.cost_used = Decimal(0)
         self.tool_invocations = 0
         self.unknown_usage_calls = 0
+        self.model_calls_by_attempt: Counter[int | None] = Counter()
         self.exceeded: BudgetExceededError | None = None
         self._reserved_tokens = 0
         self._reserved_cost = Decimal(0)

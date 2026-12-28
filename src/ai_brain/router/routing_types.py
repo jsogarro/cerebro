@@ -70,6 +70,10 @@ class RoutingExecutionPolicy:
     generation: GenerationOverride | None = None
 
     @property
+    def stateful_routing_disabled(self) -> bool:
+        return not self.adaptive_routing_allowed and not self.memory_routing_allowed
+
+    @property
     def restricts_routing(self) -> bool:
         return (
             self.fixture_mode
