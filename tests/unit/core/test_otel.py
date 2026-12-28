@@ -25,6 +25,7 @@ from fastapi.testclient import TestClient
 from opentelemetry import context as otel_context
 from opentelemetry import trace
 from opentelemetry.context import _SUPPRESS_INSTRUMENTATION_KEY
+from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -54,6 +55,7 @@ from src.core.contracts import (
 from src.core.otel import (
     GENAI_SEMCONV_SCHEMA_URL,
     SEMCONV_SCHEMA_URL,
+    emit_evaluation_result,
     get_otel_tracer_provider,
     init_otel,
     is_otel_enabled,
@@ -317,6 +319,97 @@ class TestPrivateProviderAndInstrumentation:
 
 
 class TestRedactionAndSanitization:
+    async def test_delta_spans_and_records_carry_no_user_text(
+        self, execute_traced_topology
+    ) -> None:
+        from src.ai_brain.router.masr import MASRouter
+        from src.ai_brain.router.routing_types import RoutingExecutionPolicy
+        from src.core.contracts.outcomes import EvaluationResult
+        from tests.test_direct_execution_no_retry_loop import (
+            _make_project,
+            _make_service,
+        )
+        from tests.test_execution_authority_adapters import _lifespan_binding
+
+        prompt = "Compare the handwritten notes from the two visits."
+        argument = "The blue notebook is on the second shelf."
+        rationale = "Both notes describe the same afternoon."
+        details = "The second note mentions a missing page."
+        email = "reader@example.com"
+        project = _make_project()
+        project.query.text = f"{prompt} {email} {SECRET_API_KEY}"
+        binding = _lifespan_binding()
+        run_id = binding.run.run_id
+
+        spans = InMemorySpanExporter()
+        logs = InMemoryLogRecordExporter()
+        assert init_otel(force_enable=True, span_exporter=spans, log_exporter=logs)
+        service = _make_service()
+        service.masr_router = MASRouter()
+        await service._propose_routing(
+            project,
+            binding=binding,
+            context=None,
+            execution_policy=RoutingExecutionPolicy.fixture(),
+        )
+        await execute_traced_topology(
+            run_id, project.query.text, f"{argument} {SECRET_BEARER}"
+        )
+        emit_evaluation_result(
+            EvaluationResult(
+                evaluation_result_id="result-1",
+                run_id=run_id,
+                evaluator_id="grader",
+                evaluator_version="1",
+                dimension="coverage",
+                status="failed",
+                deterministic=True,
+                score=0.0,
+                completed_at=datetime.now(UTC),
+                rationale=f"{rationale} {email}",
+                details={"note": f"{details} {SECRET_API_KEY}"},
+            )
+        )
+
+        finished = spans.get_finished_spans()
+        names = {
+            span.name
+            for span in finished
+            if (span.attributes or {}).get("cerebro.run_id") == run_id
+        }
+        assert {
+            "plan",
+            "invoke_workflow research_workflow",
+            "execute_tool echo_tool",
+        } <= names
+        (entry,) = logs.get_finished_logs()
+        record = entry.log_record
+        assert record.event_name == "gen_ai.evaluation.result"
+        exported = (
+            f"{_serialized_spans(finished)}\n{record.attributes!r}\n{record.body!r}"
+        )
+        for sentinel in (
+            prompt,
+            argument,
+            rationale,
+            details,
+            email,
+            SECRET_API_KEY,
+            SECRET_BEARER,
+        ):
+            assert sentinel not in exported
+        assert record.body is None
+        assert record.attributes == {
+            "gen_ai.evaluation.name": "coverage",
+            "gen_ai.evaluation.score.label": "failed",
+            "gen_ai.evaluation.score.value": 0.0,
+            "cerebro.run_id": run_id,
+            "gen_ai.conversation.id": run_id,
+            "cerebro.evaluator.id": "grader",
+            "cerebro.evaluator.version": "1",
+            "cerebro.evaluation.deterministic": True,
+        }
+
     def test_sanitizing_processor_strips_secrets_content_and_high_cardinality_labels(
         self,
     ) -> None:
@@ -509,16 +602,9 @@ async def test_plan_span_opens_in_run_seed_scope(monkeypatch, fixture):
     }
 
 
-class TestG03RunWorkerProviderToolHierarchy:
-    @pytest.mark.asyncio
-    async def test_plan_worker_provider_and_tool_share_single_trace(self) -> None:
-        exporter = InMemorySpanExporter()
-        init_otel(
-            span_exporter=exporter,
-            secret_values_provider=lambda: frozenset({SECRET_HELD}),
-            force_enable=True,
-        )
-
+@pytest.fixture
+def execute_traced_topology():
+    async def execute(run_id: str, prompt: str, tool_text: str) -> None:
         budget = ExecutionBudget(
             max_cost_usd=Decimal("1"),
             max_total_tokens=10_000,
@@ -559,7 +645,7 @@ class TestG03RunWorkerProviderToolHierarchy:
         plan = ExecutionPlan(
             execution_plan_id="plan-1",
             plan_version=1,
-            run_id="run-g03-1",
+            run_id=run_id,
             workflow_definition_id="wf-1",
             workflow_definition_version="2.0.0",
             routing_policy_id="policy-1",
@@ -614,7 +700,7 @@ class TestG03RunWorkerProviderToolHierarchy:
 
             tool_res = await registry.execute(
                 "echo_tool",
-                {"text": f"{SECRET_TOOL_ARG} {SECRET_HELD}"},
+                {"text": tool_text},
                 identity=ToolCallIdentity.from_agent_task(worker_task),
             )
             assert tool_res.success is True
@@ -633,12 +719,29 @@ class TestG03RunWorkerProviderToolHierarchy:
         root_task = AgentTask(
             id="task-1",
             agent_type="research",
-            input_data={"query": SECRET_PROMPT},
-            context={"run_id": "run-g03-1"},
+            input_data={"query": prompt},
+            context={"run_id": run_id},
         )
         plan_res = await executor.execute(plan, root_task)
         assert plan_res.succeeded
 
+    return execute
+
+
+class TestG03RunWorkerProviderToolHierarchy:
+    @pytest.mark.asyncio
+    async def test_plan_worker_provider_and_tool_share_single_trace(
+        self, execute_traced_topology
+    ) -> None:
+        exporter = InMemorySpanExporter()
+        init_otel(
+            span_exporter=exporter,
+            secret_values_provider=lambda: frozenset({SECRET_HELD}),
+            force_enable=True,
+        )
+        await execute_traced_topology(
+            "run-g03-1", SECRET_PROMPT, f"{SECRET_TOOL_ARG} {SECRET_HELD}"
+        )
         spans = exporter.get_finished_spans()
         names = {s.name for s in spans}
         assert "invoke_workflow research_workflow" in names

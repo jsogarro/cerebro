@@ -131,7 +131,9 @@ Each lifecycle write returns a `DurableWriteOutcome`:
 | `run.failed` | `error` and `usage` |
 | `run.budget_exceeded` | `error`, `code`, `dimension`, `limit`, `used`, `requested`, `usage` |
 | `run.cancellation_requested` | `reason` |
-| `tool.invocation.requested`, `tool.invocation.completed` | tool name and version, capability scope, input digest and trust (requested) or outcome and error code (completed), plus `task_id` and `attempt_id`; written only when tool calls use the durable audit store (see [tool boundary and evidence](09-tool-boundary-and-evidence.md)) |
+| `tool.invocation.requested`, `tool.invocation.completed` | The durable audit store adds `task_id` and `attempt_id` to both payloads. Boundary requests include the tool name and version, capability scope, grant ID, input digest and trust. Boundary completions include the tool name and version, capability scope, outcome and error code. See [tool boundary and evidence](09-tool-boundary-and-evidence.md). |
+
+For a scoped worker, the boundary includes `worker_scope` (`<execution_plan_id>:<worker_id>`) on both events, including a denial that writes only a completion. Unscoped calls omit the key. Lease-expiry recovery writes a completion from the durable invocation row and omits `worker_scope` even when the original request carries it. Historical events can also lack the key.
 
 `usage` is the run's budget ledger at the terminal event: `tokens_used`, `cost_usd` (a decimal string), `tool_invocations` and `unknown_usage_calls`. It is present on `run.succeeded` and `run.failed` only when the run has a ledger, and always on `run.budget_exceeded`.
 
