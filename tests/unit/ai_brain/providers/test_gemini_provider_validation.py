@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
+from functools import partial
 from typing import Any
 
+import httpx
 import pytest
 
 from src.ai_brain.config.model_config_manager import ModelConfigManager
@@ -13,31 +16,43 @@ from src.services import gemini_service as gemini_service_module
 from src.services.gemini_service import GeminiResult
 
 
-@pytest.mark.parametrize(("temperature", "top_p"), [(None, None), (0.0, 0.8)])
-async def test_gemini_sampling_on_sdk_request(monkeypatch, temperature, top_p):
-    from langchain_core.messages import AIMessage
-
+@pytest.mark.parametrize("model", ["gemini-2.5-flash", "gemini-pro"])
+@pytest.mark.parametrize(("temperature", "top_p"), [(None, None), (0.1, 0.4)])
+async def test_gemini_sampling_on_the_wire(monkeypatch, model, temperature, top_p):
     configs = []
 
-    async def capture(model, prompt, **kwargs):
-        configs.append(
-            model._prepare_params(None, **kwargs).model_dump(exclude_none=True)
+    def capture(request):
+        configs.append(json.loads(request.content)["generationConfig"])
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {"role": "model", "parts": [{"text": "ok"}]},
+                        "finishReason": "STOP",
+                    }
+                ]
+            },
         )
-        return AIMessage(content="ok")
 
     monkeypatch.setattr(
-        gemini_service_module.ChatGoogleGenerativeAI, "ainvoke", capture
+        gemini_service_module,
+        "ChatGoogleGenerativeAI",
+        partial(
+            gemini_service_module.ChatGoogleGenerativeAI,
+            client_args={"transport": httpx.MockTransport(capture)},
+        ),
     )
     provider = GeminiProvider({"api_key": "test-key"})
     response = await provider.generate(
-        ModelRequest(prompt="p", temperature=temperature, top_p=top_p)
+        ModelRequest(prompt="p", temperature=temperature, top_p=top_p), model
     )
     assert response.success, response.error_message
     (config,) = configs
-    if temperature is None:
-        assert "temperature" not in config and "top_p" not in config
+    if model == "gemini-2.5-flash" or temperature is None:
+        assert "temperature" not in config and "topP" not in config
     else:
-        assert config["temperature"] == temperature and config["top_p"] == top_p
+        assert (config["temperature"], config["topP"]) == (temperature, top_p)
 
 
 def _make_provider(

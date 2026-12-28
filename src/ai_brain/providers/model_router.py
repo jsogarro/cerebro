@@ -16,6 +16,11 @@ import httpx
 from structlog import get_logger
 
 from src.core.config import settings
+from src.core.contracts.generation import (
+    GENERATION_POLICY_UNSUPPORTED,
+    JUDGE_MODEL_SLUGS,
+    GenerationPolicyUnsupportedError,
+)
 from src.core.kernel import TypedRegistry
 from src.core.kernel.component_keys import PROVIDER_KEYS
 from src.services.model_invocation import MODEL_PRICING
@@ -33,7 +38,6 @@ from .base_provider import (
 logger = get_logger(__name__)
 
 _REQUEST_FAULTS = frozenset({"validation_error", "model_error", "empty_response"})
-_GENERATION_POLICY_UNSUPPORTED = "generation_policy_unsupported"
 
 
 @dataclass(frozen=True)
@@ -188,10 +192,10 @@ class ModelRouter:
             billed_failure = response if self._has_reported_usage(response) else None
             refusal = (
                 response
-                if response.error_type == _GENERATION_POLICY_UNSUPPORTED
+                if response.error_type == GENERATION_POLICY_UNSUPPORTED
                 else None
             )
-            dispatch_count = int(refusal is None)
+            dispatch_count = int(not response.request_unsent)
 
             # Try fallback providers if enabled
             if self.fallback_enabled and fallback_models:
@@ -213,15 +217,15 @@ class ModelRouter:
                             self.fallback_count += 1
                             self.success_count += 1
                             return response
-                        if response.error_type == _GENERATION_POLICY_UNSUPPORTED:
+                        dispatch_count += int(not response.request_unsent)
+                        if response.error_type == GENERATION_POLICY_UNSUPPORTED:
                             refusal = response
-                        else:
-                            dispatch_count += 1
-                            if self._has_reported_usage(response):
-                                billed_failure = response
+                        if self._has_reported_usage(response):
+                            billed_failure = response
 
                     except (ValueError, RuntimeError) as e:
-                        dispatch_count += 1
+                        if not isinstance(e, _RouterStateError):
+                            dispatch_count += 1
                         safe_error = sanitize_provider_error(fallback_provider, e)
                         logger.warning(
                             "Fallback provider failed",
@@ -244,14 +248,17 @@ class ModelRouter:
                     )
                 return billed_failure
             if refusal is not None:
+                refusal.request_unsent = dispatch_count == 0
                 return refusal
             return self._create_failure_response(request, "All providers failed")
 
         except _RouterStateError as e:
             logger.warning("routing_unavailable", error=str(e))
-            return self._create_failure_response(
+            response = self._create_failure_response(
                 request, str(e), error_type=e.error_type
             )
+            response.request_unsent = True
+            return response
         except (ValueError, RuntimeError) as e:
             safe_error = log_sanitized_provider_error(
                 logger, "Routing failed", "router", e
@@ -265,14 +272,16 @@ class ModelRouter:
 
         provider = self.registry.providers.get(provider_name)
         if not provider:
-            raise ValueError(f"Provider not available: {provider_name}")
+            raise _RouterStateError("Provider not available")
 
-        if request.generation_strict and not provider.strict_generation_supported:
-            return provider._create_error_response(
-                request,
-                ValueError(f"{provider_name} cannot enforce strict generation"),
-                _GENERATION_POLICY_UNSUPPORTED,
+        try:
+            self._check_generation_policy(request, provider)
+        except GenerationPolicyUnsupportedError as exc:
+            refusal = provider._create_error_response(
+                request, exc, GENERATION_POLICY_UNSUPPORTED
             )
+            refusal.request_unsent = True
+            return refusal
 
         if self._is_observed_unhealthy(provider_name):
             raise _RouterStateError(f"Provider {provider_name} is unhealthy")
@@ -282,6 +291,13 @@ class ModelRouter:
         self._record_outcome(provider_name, response)
 
         return response
+
+    @staticmethod
+    def _check_generation_policy(request: ModelRequest, provider: BaseProvider) -> None:
+        if request.generation_strict and not provider.strict_generation_supported:
+            raise GenerationPolicyUnsupportedError(
+                f"{provider.provider_name} cannot enforce strict generation"
+            )
 
     @staticmethod
     def _is_usable_text_response(response: ModelResponse) -> bool:
@@ -417,7 +433,11 @@ class ModelRouter:
                         provider_name, provider, capability, request=request
                     )
                 )
-        return candidates
+        return [
+            (name, model)
+            for name, model in candidates
+            if model not in JUDGE_MODEL_SLUGS
+        ]
 
     async def _make_routing_decision(self, request: ModelRequest) -> dict[str, Any]:
         """Make routing decision when not provided by MASR."""
@@ -655,11 +675,11 @@ class ModelRouter:
             yield f"Error: Provider {primary_provider} not available"
             return
 
+        self._check_generation_policy(request, provider)
         if self._is_observed_unhealthy(primary_provider):
             yield f"Error: Provider {primary_provider} is unhealthy"
             return
 
-        # Stream response
         async for chunk in provider.stream(request, primary_model):
             yield chunk
 

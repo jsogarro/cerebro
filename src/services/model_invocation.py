@@ -51,6 +51,7 @@ class CallStatus(StrEnum):
 
 
 class UsageCertainty(StrEnum):
+    UNSENT = "unsent"
     REPORTED = "reported"
     UNKNOWN = "unknown"
 
@@ -290,6 +291,12 @@ def normalize_response(response: Any, *, attempts: int = 1) -> ModelCallResult:
     else:
         status = CallStatus.COMPLETE
     cost = getattr(response, "cost_estimate", None)
+    certainty = UsageCertainty.REPORTED if reported else UsageCertainty.UNKNOWN
+    if (
+        status is CallStatus.FAILED
+        and getattr(response, "request_unsent", False) is True
+    ):
+        certainty = UsageCertainty.UNSENT
     return ModelCallResult(
         status=status,
         content=content if isinstance(content, str) else None,
@@ -303,7 +310,7 @@ def normalize_response(response: Any, *, attempts: int = 1) -> ModelCallResult:
         ),
         total_tokens=total if reported else None,
         cost_usd=Decimal(str(cost)) if reported and cost is not None else None,
-        usage_certainty=UsageCertainty.REPORTED if reported else UsageCertainty.UNKNOWN,
+        usage_certainty=certainty,
         attempts=attempts,
         error=error,
         response=response,
@@ -311,6 +318,8 @@ def normalize_response(response: Any, *, attempts: int = 1) -> ModelCallResult:
 
 
 def _usage(result: ModelCallResult) -> ReportedUsage | None:
+    if result.usage_certainty is UsageCertainty.UNSENT:
+        return ReportedUsage(0, Decimal(0))
     if result.usage_certainty is UsageCertainty.UNKNOWN:
         return None
     assert result.total_tokens is not None

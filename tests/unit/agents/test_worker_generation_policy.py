@@ -5,6 +5,7 @@ import pytest
 from pydantic import BaseModel
 
 from src.agents import llm_worker_base
+from src.agents.citation_agent import CitationAgent
 from src.agents.llm_worker_base import LLMWorkerAgentBase
 from src.agents.models import AgentTask
 from src.ai_brain.providers.base_provider import ModelResponse
@@ -13,6 +14,64 @@ from src.core.contracts import generation
 
 class Answer(BaseModel):
     answer: str
+
+
+@pytest.mark.parametrize("plan_route", [False, True], ids=["no-router", "plan-refusal"])
+async def test_refused_citation_task_fails(monkeypatch, plan_route):
+    worker = CitationAgent()
+    route = SimpleNamespace(
+        fail_closed=True,
+        routing_decision={
+            "primary_model": {"provider": "deepseek", "name": "deepseek-v3"}
+        },
+        router=SimpleNamespace(
+            route_and_generate=AsyncMock(
+                return_value=ModelResponse(
+                    request_id="test",
+                    success=False,
+                    error_type="generation_policy_unsupported",
+                    error_message="deepseek cannot enforce strict generation",
+                )
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        worker, "_select_generation_route", lambda _: route if plan_route else None
+    )
+    task = AgentTask(
+        id="strict-cite",
+        agent_type="citation",
+        input_data={"sources": [{"title": "Paper", "year": 2025}]},
+        context={
+            generation.GENERATION_OVERRIDE_CONTEXT_KEY: generation.GenerationOverride(
+                strict=True
+            )
+        },
+    )
+    result = await worker.execute(task)
+    assert result.status == "failed"
+    assert result.output["error_type"] == (
+        "PlanProviderUnavailableError"
+        if plan_route
+        else "GenerationPolicyUnsupportedError"
+    )
+
+
+async def test_strict_structured_retry_refusal_fails(worker_route):
+    worker, task, send = worker_route
+    worker.generation_policy = generation.JUDGE_POLICY
+    send.side_effect = [
+        ModelResponse(
+            request_id="first", content='{"answer":"partial"}', finish_reason="length"
+        ),
+        ModelResponse(
+            request_id="retry",
+            success=False,
+            error_type="generation_policy_unsupported",
+        ),
+    ]
+    with pytest.raises(llm_worker_base.GenerationPolicyUnsupportedError):
+        await worker._generate_structured_with_routing("p", Answer, task)
 
 
 @pytest.fixture

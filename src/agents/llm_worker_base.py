@@ -45,9 +45,11 @@ from src.core.capabilities import (
 )
 from src.core.contracts.generation import (
     GENERATION_OVERRIDE_CONTEXT_KEY,
+    GENERATION_POLICY_UNSUPPORTED,
     WORKER_POLICY,
     GenerationOverride,
     GenerationPolicy,
+    GenerationPolicyUnsupportedError,
     resolve_policy,
 )
 from src.core.contracts.pinning import PinnedComponentKind, PinnedVersions
@@ -229,10 +231,6 @@ def _tool_result_payload(result: ToolResult) -> dict[str, Any]:
         "success": False,
         "error": result.error or "Tool execution failed",
     }
-
-
-class GenerationPolicyUnsupportedError(RuntimeError):
-    """The fallback service cannot enforce the requested generation policy."""
 
 
 class PlanProviderUnavailableError(RuntimeError):
@@ -675,6 +673,14 @@ class LLMWorkerAgentBase(BaseAgent):
         ``BudgetExceededError`` before the provider is contacted.
         """
         result = await self._route_call(route, request, task, routing_decision)
+        if (
+            getattr(result.response, "error_type", None)
+            == GENERATION_POLICY_UNSUPPORTED
+            and not route.fail_closed
+        ):
+            raise GenerationPolicyUnsupportedError(
+                result.error or GENERATION_POLICY_UNSUPPORTED
+            )
         return result.response
 
     def _call_price(
@@ -1185,6 +1191,7 @@ class LLMWorkerAgentBase(BaseAgent):
                 )
 
         except (
+            GenerationPolicyUnsupportedError,
             PlanProviderUnavailableError,
             BudgetExceededError,
             DeadlineExceededError,

@@ -25,6 +25,8 @@ from typing import TYPE_CHECKING, Any
 import yaml  # type: ignore[import-untyped]
 from structlog import get_logger
 
+from src.core.contracts.generation import JUDGE_MODEL_SLUGS
+
 if TYPE_CHECKING:
     from ..config.model_config_manager import ModelConfigManager
     from ..config.model_schemas import ModelConfiguration, ModelSpecification
@@ -513,6 +515,8 @@ class CostOptimizer:
         source_models = models if models is not None else self.models
 
         for model in source_models.values():
+            if model.name in JUDGE_MODEL_SLUGS:
+                continue
             if allowed_providers and model.provider not in allowed_providers:
                 continue
             estimated_cost = (

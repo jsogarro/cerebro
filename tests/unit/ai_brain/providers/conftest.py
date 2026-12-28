@@ -1,10 +1,27 @@
 import json
+from decimal import Decimal
 from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from src.ai_brain.providers.openrouter_provider import OpenRouterProvider
+from src.core.budget import BudgetLedger
+from src.core.contracts import ExecutionBudget
+
+
+@pytest.fixture
+def ledger():
+    return BudgetLedger(
+        ExecutionBudget(
+            max_cost_usd=Decimal("1"),
+            max_total_tokens=1000,
+            max_tool_invocations=0,
+            max_parallel_tasks=1,
+            max_attempts_per_task=1,
+            task_timeout_seconds=10,
+        )
+    )
 
 
 @pytest.fixture

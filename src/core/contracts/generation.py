@@ -14,8 +14,14 @@ from .base import ContractModel
 
 GENERATION_OVERRIDE_CONTEXT_KEY: Final[str] = "generation_override"
 
+JUDGE_MODEL_SLUGS: Final = frozenset({"openai/gpt-5.4-mini", "x-ai/grok-4.3"})
 # Model-family prefixes (``slug.split("/")[0]``) of every judge-side slug.
 JUDGE_SIDE_FAMILIES: Final[frozenset[str]] = frozenset({"openai", "x-ai"})
+GENERATION_POLICY_UNSUPPORTED: Final = "generation_policy_unsupported"
+
+
+class GenerationPolicyUnsupportedError(RuntimeError):
+    """The selected provider cannot enforce the requested generation policy."""
 
 
 class GenerationPolicy(ContractModel):

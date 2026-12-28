@@ -288,6 +288,8 @@ class ModelResponse:
     # Additional metadata
     finish_reason: str = "completed"  # completed, length, stop, error
     metadata: dict[str, Any] = field(default_factory=dict)
+    # The router refused every candidate before dispatch.
+    request_unsent: bool = False
 
 
 @dataclass

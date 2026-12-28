@@ -8,6 +8,7 @@ from src.ai_brain.providers.deepseek_provider import DeepSeekProvider
 from src.ai_brain.providers.llama_provider import LlamaProvider
 from src.core.contracts.generation import JUDGE_POLICY, WORKER_POLICY
 from src.services.model_invocation import (
+    MODEL_PRICING,
     CallPrice,
     ModelInvocationContext,
     invoke_model,
@@ -125,22 +126,38 @@ async def test_response_usage_details_reach_metadata(openrouter_wire):
     }
 
 
-async def test_provider_cost_never_settles(openrouter_wire):
+@pytest.mark.parametrize("reported", [True, False])
+async def test_provider_cost_never_settles(openrouter_wire, ledger, reported):
     model = "deepseek/deepseek-chat"
     provider = openrouter_wire.provider
-    openrouter_wire.chat["usage"]["cost"] = 0.99
+    usage = openrouter_wire.chat["usage"] if reported else {}
+    usage.update(
+        cost=0.99,
+        completion_tokens_details={"reasoning_tokens": 7},
+        prompt_tokens_details={"cached_tokens": 3},
+    )
+    openrouter_wire.chat["usage"] = usage
     journal = AsyncMock()
     result = await invoke_model(
-        ModelInvocationContext(journal=journal),
+        ModelInvocationContext(journal=journal, ledger=ledger),
         lambda _: provider.generate(ModelRequest(prompt="p"), model),
         estimated_tokens=1000,
         price=CallPrice(Decimal("0.01"), "test-price"),
     )
     assert result.response.metadata["provider_cost_usd"] == 0.99
-    assert journal.settle_known.await_count == 1
-    assert journal.settle_known.await_args.kwargs["cost_usd"] == provider.estimate_cost(
-        10, 20, model
-    )
+    if reported:
+        pricing = MODEL_PRICING[model]
+        cost = 10 * pricing.input_usd_per_token + 20 * pricing.output_usd_per_token
+        journal.settle_known.assert_awaited_once()
+        settled = journal.settle_known.await_args.kwargs
+        assert (settled["tokens"], settled["cost_usd"]) == (30, cost)
+        assert (ledger.tokens_used, ledger.cost_used) == (30, cost)
+        journal.settle_unknown.assert_not_awaited()
+    else:
+        journal.settle_known.assert_not_awaited()
+        journal.settle_unknown.assert_awaited_once()
+        assert ledger.unknown_cost_usd == Decimal("0.01")
+        assert ledger.cost_used == 0
 
 
 @pytest.mark.parametrize(

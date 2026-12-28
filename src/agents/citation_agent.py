@@ -34,12 +34,14 @@ from src.agents.integrations.mcp_tool_specs import (
 from src.agents.llm_worker_base import (
     REVISION_FEEDBACK_CONTEXT_KEY,
     LLMWorkerAgentBase,
+    PlanProviderUnavailableError,
 )
 from src.agents.models import AgentResult, AgentTask
 from src.agents.tools.mediation import ToolCallIdentity
 from src.core.acquisition.doi import is_valid_doi, titles_match
 from src.core.budget import BudgetExceededError
 from src.core.constants import LONG_TERM_CACHE_TTL
+from src.core.contracts.generation import GenerationPolicyUnsupportedError
 
 logger = get_logger()
 
@@ -565,7 +567,12 @@ Return formatted citations as structured JSON."""
                 "citation_style": result.style,
             }
 
-        except (BudgetExceededError, asyncio.CancelledError):
+        except (
+            GenerationPolicyUnsupportedError,
+            PlanProviderUnavailableError,
+            BudgetExceededError,
+            asyncio.CancelledError,
+        ):
             raise
         except Exception as e:
             self.log_error(f"Citation formatting failed: {e}")

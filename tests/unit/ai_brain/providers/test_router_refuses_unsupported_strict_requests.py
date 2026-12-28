@@ -1,6 +1,9 @@
+from dataclasses import asdict
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from src.ai_brain.config.model_config_manager import ModelConfigManager
@@ -11,7 +14,9 @@ from src.ai_brain.providers.base_provider import (
 )
 from src.ai_brain.providers.deepseek_provider import DeepSeekProvider
 from src.ai_brain.providers.model_router import ModelRouter
+from src.ai_brain.router.cost_optimizer import CostOptimizer
 from src.core.config import settings
+from src.core.contracts.generation import GenerationPolicyUnsupportedError
 from src.services.model_invocation import (
     MODEL_PRICING,
     CallPrice,
@@ -20,6 +25,147 @@ from src.services.model_invocation import (
 )
 
 JUDGES = ("openai/gpt-5.4-mini", "x-ai/grok-4.3")
+
+
+async def test_strict_stream_refuses_before_transport(monkeypatch):
+    router = ModelRouter({})
+    provider = DeepSeekProvider({"api_key": "test"})
+    posts = []
+
+    def handle(request):
+        posts.append(request)
+        return httpx.Response(
+            200, text='data: {"choices":[{"delta":{"content":"ok"}}]}\n\n'
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        provider.client = client
+        await provider.ensure_configuration_loaded()
+        router.registry.providers["deepseek"] = provider
+        route = {"primary_model": {"provider": "deepseek", "name": "deepseek-v3"}}
+        request = ModelRequest(prompt="p", seed=7, generation_strict=True)
+        with pytest.raises(
+            GenerationPolicyUnsupportedError, match="cannot enforce strict generation"
+        ):
+            async for _ in router.stream_response(request, route):
+                pass
+        assert posts == []
+        with monkeypatch.context() as patch:
+            patch.setattr(router, "_is_observed_unhealthy", lambda _: True)
+            with pytest.raises(
+                GenerationPolicyUnsupportedError,
+                match="cannot enforce strict generation",
+            ):
+                async for _ in router.stream_response(request, route):
+                    pass
+        request.generation_strict = False
+        assert [chunk async for chunk in router.stream_response(request, route)] == [
+            "ok"
+        ]
+        assert len(posts) == 1
+
+
+@pytest.mark.parametrize(
+    "contact", ["none", "missing-primary", "missing-fallback", "before", "after"]
+)
+async def test_strict_refusal_settlement(openrouter_wire, ledger, contact):
+    router = ModelRouter({})
+    deepseek = DeepSeekProvider({})
+    deepseek.generate = AsyncMock(side_effect=AssertionError("unsupported dispatch"))
+    router.registry.providers.update(
+        deepseek=deepseek, openrouter=openrouter_wire.provider
+    )
+    openrouter_wire.chat.pop("id")
+    openrouter_wire.chat.pop("usage")
+    openrouter_wire.chat["choices"][0]["message"]["content"] = None
+    refused = SimpleNamespace(provider="deepseek", name="deepseek-v3")
+    contacted = SimpleNamespace(provider="openrouter", name="deepseek/deepseek-chat")
+    missing = SimpleNamespace(provider="absent", name=None)
+    routes = {
+        "none": [refused, refused],
+        "missing-primary": [missing],
+        "missing-fallback": [refused, missing],
+        "before": [contacted, refused],
+        "after": [refused, contacted],
+    }[contact]
+    route = {"primary_model": vars(routes[0]), "fallback_models": routes[1:]}
+    journal = AsyncMock()
+    result = await invoke_model(
+        ModelInvocationContext(ledger=ledger, journal=journal),
+        lambda _: router.route_and_generate(
+            ModelRequest(prompt="p", generation_strict=True), route
+        ),
+        estimated_tokens=1000,
+        price=CallPrice(Decimal("1"), "test"),
+    )
+    assert not result.succeeded
+    deepseek.generate.assert_not_awaited()
+    was_contacted = contact in {"before", "after"}
+    assert len(openrouter_wire.payloads) == int(was_contacted)
+    if not was_contacted:
+        journal.settle_unknown.assert_not_awaited()
+        settled = journal.settle_known.await_args.kwargs
+        assert (settled["tokens"], settled["cost_usd"]) == (0, 0)
+        assert (ledger.tokens_used, ledger.daily_counted_cost_usd) == (0, 0)
+        ledger.release(ledger.reserve_call(1000, Decimal("1")))
+    else:
+        journal.settle_known.assert_not_awaited()
+        journal.settle_unknown.assert_awaited_once()
+        assert ledger.unknown_cost_usd == Decimal("1")
+
+
+@pytest.mark.parametrize("slug", JUDGES)
+@pytest.mark.parametrize("tier", [None, "simple"])
+async def test_general_tier_cannot_select_judge(openrouter_wire, slug, tier):
+    router = ModelRouter({})
+    provider = openrouter_wire.provider
+    provider.tier_mapping[tier or "balanced"] = slug
+    router.registry.providers["openrouter"] = provider
+    response = await router.route_and_generate(
+        ModelRequest(prompt="p", metadata={"tier": tier})
+    )
+    assert response.success, response.error_message
+    (body,) = openrouter_wire.payloads
+    assert body["model"] not in JUDGES
+
+
+@pytest.mark.parametrize("configured", [False, True])
+async def test_capable_catalog_excludes_judges(openrouter_wire, configured):
+    router = ModelRouter({})
+    provider = openrouter_wire.provider
+    await provider.ensure_configuration_loaded()
+    worker = "deepseek/deepseek-chat"
+    provider.supported_models = [*JUDGES, worker]
+    if configured:
+        provider.model_config_manager = AsyncMock()
+        provider._model_specs = dict.fromkeys(
+            provider.supported_models,
+            SimpleNamespace(
+                enabled=True, capabilities=[ModelCapability.TEXT_GENERATION]
+            ),
+        )
+    router.registry.providers["openrouter"] = provider
+    candidates = await router._select_capable_models(
+        ["openrouter"], ModelCapability.TEXT_GENERATION
+    )
+    assert candidates == [("openrouter", worker)]
+
+
+async def test_cost_optimizer_excludes_judges_from_custom_catalog():
+    spec = asdict(CostOptimizer().models["deepseek-v3"])
+    optimizer = CostOptimizer(
+        {
+            "custom_models": {
+                slug: {**spec, "name": slug, "provider": "openrouter"}
+                for slug in JUDGES
+            }
+        }
+    )
+    candidates = await optimizer._filter_candidates(
+        SimpleNamespace(estimated_tokens=100, domains=[]), {}
+    )
+    assert candidates
+    assert set(JUDGES).isdisjoint(model.name for model in candidates)
 
 
 @pytest.mark.parametrize("unsupported_first", [False, True])
