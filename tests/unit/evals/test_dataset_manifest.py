@@ -69,7 +69,7 @@ def _file_record(path):
 
 
 @pytest.fixture
-def sample(tmp_path, monkeypatch):
+def sample(tmp_path, monkeypatch, _isolated_git_env):
     monkeypatch.delenv("CI", raising=False)
     monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
     custody = tmp_path / "custody"
@@ -254,6 +254,19 @@ def _commit_fixture(checkout, path):
         subprocess.run(["git", *args], cwd=checkout, check=True)
 
 
+@pytest.mark.parametrize("variable", ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"])
+def test_fixture_commit_ignores_caller_git_paths(
+    request, tmp_path, monkeypatch, variable
+):
+    caller = tmp_path / "caller"
+    monkeypatch.setenv(variable, str(caller))
+    sample = request.getfixturevalue("sample")
+    checkout = sample.parents[2]
+    _commit_fixture(checkout, sample.parent)
+    assert (checkout / ".git/index").is_file()
+    assert not caller.exists()
+
+
 @pytest.fixture
 def synthetic_read(sample):
     # Only this fixture enables reads, and sample points custody into tmp_path.
@@ -325,6 +338,47 @@ def test_outside_repo_honors_the_filesystems_case_rules(tmp_path):
         assert alias.samefile(repo)
         with pytest.raises(HoldoutAccessError, match="holdout_in_repo"):
             ensure_outside_repo(alias / "data", repo)
+
+
+@pytest.mark.parametrize("staged", ["removal", "symlink"])
+def test_sealed_read_requires_regular_ledger_in_index(sample, synthetic_read, staged):
+    checkout = sample.parents[2]
+    ledger = sample.with_name("holdout_access.log")
+    if staged == "removal":
+        args = ["rm", "--cached", str(ledger)]
+    else:
+        ledger.unlink()
+        ledger.symlink_to(sample)
+        args = ["add", str(ledger)]
+    subprocess.run(["git", *args], cwd=checkout, check=True)
+    if staged == "symlink":
+        ledger.unlink()
+        ledger.touch()
+
+    with pytest.raises(HoldoutAccessError, match="holdout_ledger"):
+        synthetic_read()
+    assert ledger.read_bytes() == b""
+
+
+def test_sealed_read_honors_manifest_case_on_disk(sample, synthetic_read):
+    alias = sample.parents[2] / "DATASETS/SAMPLE/MANIFEST.JSON"
+    read = inspect.unwrap(load_split)
+    options = {"allow_sealed": True, "purpose": "release_candidate"}
+    if not alias.exists():
+        shutil.copytree(sample.parent, alias.parent)
+        (alias.parent / sample.name).rename(alias)
+        with pytest.raises(HoldoutAccessError, match="holdout_ledger"):
+            read(alias, "holdout", **options)
+        return
+
+    assert alias.samefile(sample)
+    with patch.object(
+        datasets, "_append_access", wraps=datasets._append_access
+    ) as append:
+        result = read(alias, "holdout", **options)
+    ledger = sample.with_name("holdout_access.log")
+    assert append.call_args.args[0] == ledger
+    assert json.loads(ledger.read_bytes())["label"] == result.ref.label
 
 
 @pytest.mark.parametrize("filename", ["cases.json", "sample-holdout.jsonl"])

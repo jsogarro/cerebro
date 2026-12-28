@@ -145,6 +145,12 @@ def clear_plan_router_cache() -> Generator[None, None, None]:
         module._PLAN_ROUTERS.clear()
 
 
+@pytest.fixture
+def _isolated_git_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for variable in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        monkeypatch.delenv(variable, raising=False)
+
+
 @pytest.fixture(autouse=True)
 def install_test_audit_logger() -> Generator[None, None, None]:
     """Provide audit state for raw ASGI clients without weakening production.

@@ -38,6 +38,7 @@ def _check_ledger_history(base: str) -> None:
         verify_ledger_append_only(git("show", f"HEAD:{path}").stdout, previous)
 
 
+@pytest.mark.usefixtures("_isolated_git_env")
 def test_holdout_ledger_is_append_only() -> None:
     if git("rev-parse", "--verify", "origin/main^{commit}", check=False).returncode:
         pytest.skip("origin/main does not resolve in this checkout")
@@ -45,23 +46,41 @@ def test_holdout_ledger_is_append_only() -> None:
     _check_ledger_history(base)
 
 
+@pytest.mark.usefixtures("_isolated_git_env")
 def test_gitattributes_marks_ledgers_merge_union() -> None:
     result = git("check-attr", "merge", "--", "datasets/golden/holdout_access.log")
     assert result.stdout.strip().endswith(b": merge: union")
 
 
+@pytest.fixture
+def gate_checkout(tmp_path, monkeypatch, _isolated_git_env):
+    monkeypatch.setitem(globals(), "ROOT", tmp_path)
+    return tmp_path
+
+
+@pytest.mark.parametrize("variable", ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"])
+def test_gate_git_ignores_caller_paths(request, tmp_path, monkeypatch, variable):
+    caller = tmp_path / "caller"
+    monkeypatch.setenv(variable, str(caller))
+    checkout = request.getfixturevalue("gate_checkout")
+    git("init", "-q")
+    (checkout / "entry").touch()
+    git("add", "entry")
+    assert (checkout / ".git/index").is_file()
+    assert not caller.exists()
+
+
 @pytest.mark.parametrize(
     "change", ["rewrite", "line_endings", "removed", "symlink", "executable", "append"]
 )
-def test_gate_checks_committed_ledger_history(tmp_path, monkeypatch, change):
-    monkeypatch.setitem(globals(), "ROOT", tmp_path)
+def test_gate_checks_committed_ledger_history(gate_checkout, change):
     git("init", "-q")
     git("config", "user.name", "Test")
     git("config", "user.email", "test@example.invalid")
     git("config", "commit.gpgsign", "false")
     git("config", "core.autocrlf", "false")
     git("config", "core.filemode", "true")
-    ledger = tmp_path / "datasets/example/holdout_access.log"
+    ledger = gate_checkout / "datasets/example/holdout_access.log"
     ledger.parent.mkdir(parents=True)
     base = b"first\r\n"
     ledger.write_bytes(base)

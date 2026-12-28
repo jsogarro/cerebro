@@ -324,7 +324,7 @@ def _read_external_split(
     *,
     allow_sealed: bool,
     purpose: SealedPurpose | None,
-) -> dict[str, dict[str, Any]]:
+) -> tuple[dict[str, dict[str, Any]], Path]:
     if allow_sealed is not True:
         raise HoldoutAccessError("holdout_access", "explicit sealed access required")
     if purpose not in ("calibration_certification", "release_candidate"):
@@ -337,47 +337,64 @@ def _read_external_split(
     directory = ensure_outside_repo(_custody_root(), REPO_ROOT)
     if checkout:
         directory = ensure_outside_repo(directory, checkout)
-    _check_ledger_location(manifest_path, manifest.name, checkout)
+    ledger = _checked_ledger_path(manifest_path, manifest.name, checkout)
     path = directory / f"{manifest.name}-{split}.jsonl"
     try:
         fd = _open_resolved(path, os.O_RDONLY)
         with os.fdopen(fd, "rb") as stream:
             _check_holdout_mode(fd)
-            return _case_index(stream.read(), path)
+            return _case_index(stream.read(), path), ledger
     except HoldoutAccessError:
         raise
     except OSError as exc:
         raise HoldoutAccessError("holdout_file", path.name) from exc
 
 
-def _check_ledger_location(
-    manifest_path: Path, name: str, checkout: Path | None
-) -> None:
-    dataset = Path("datasets") / name
-    if checkout is None or manifest_path != checkout / dataset / "manifest.json":
+def _tracked_regular_files(checkout: Path, paths: list[str]) -> bool:
+    # Compare HEAD with stage-zero index entries; conflict stages cannot be committed.
+    for command in (
+        ["ls-tree", "--format=0 %(objectmode) %(path)", "HEAD"],
+        ["ls-files", "--format=%(stage) %(objectmode) %(path)"],
+    ):
+        entries = subprocess.check_output(
+            ["git", *command, "--", *paths],
+            cwd=checkout,
+            stderr=subprocess.PIPE,
+            text=True,
+        ).splitlines()
+        if any(
+            f"0 100644 {path}" not in entries and f"0 100755 {path}" not in entries
+            for path in paths
+        ):
+            return False
+    return True
+
+
+def _checked_ledger_path(manifest_path: Path, name: str, checkout: Path | None) -> Path:
+    if checkout is None:
         raise HoldoutAccessError(
             "holdout_ledger", "expected the checkout dataset manifest"
         )
-    paths = [
-        str(dataset / filename) for filename in ("manifest.json", "holdout_access.log")
-    ]
+    dataset = Path("datasets") / name
+    manifest = dataset / "manifest.json"
+    ledger = dataset / "holdout_access.log"
+    paths = [str(manifest), str(ledger)]
     try:
-        result = subprocess.run(
-            ["git", "ls-tree", "--format=%(objectmode)", "HEAD", "--", *paths],
-            cwd=checkout,
-            capture_output=True,
-            text=True,
-            check=True,
+        tracked = (
+            manifest_path.parent.samefile(checkout / dataset)
+            and manifest_path.samefile(checkout / manifest)
+            and _tracked_regular_files(checkout, paths)
         )
     except (OSError, subprocess.CalledProcessError) as exc:
         raise HoldoutAccessError(
-            "holdout_ledger", "could not verify committed ledger"
+            "holdout_ledger", "could not verify the checkout manifest and ledger"
         ) from exc
-    modes = result.stdout.splitlines()
-    if len(modes) != len(paths) or not set(modes) <= {"100644", "100755"}:
+    if not tracked:
         raise HoldoutAccessError(
-            "holdout_ledger", "expected a committed manifest and ledger"
+            "holdout_ledger",
+            "expected regular manifest and ledger entries in HEAD and index",
         )
+    return checkout / ledger
 
 
 def _check_holdout_mode(fd: int) -> None:
@@ -420,7 +437,7 @@ def load_split(
     expected = [case for case in manifest.cases if case.split == split]
     external = manifest.splits[split].location == "external"
     if external:
-        cases = _read_external_split(
+        cases, ledger = _read_external_split(
             manifest_path, manifest, split, allow_sealed=allow_sealed, purpose=purpose
         )
         _verify_cases(expected, cases)
@@ -432,7 +449,7 @@ def load_split(
     )
     result = VerifiedDataset(ref=ref, cases=[cases[case.id] for case in expected])
     if external:
-        _append_access(manifest_path.parent / "holdout_access.log", ref, purpose)
+        _append_access(ledger, ref, purpose)
     return result
 
 
