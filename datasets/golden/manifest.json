@@ -1,0 +1,284 @@
+{
+  "manifest_version": "1",
+  "name": "golden",
+  "kind": "regression_fixture",
+  "dataset_version": "2026-05-03",
+  "content_sha256": "d5d6d83a7af29799688d7d157fd6ef8a6c0be50b5c89d9fe191a12a8965fb408",
+  "case_schema": {
+    "id": "golden",
+    "version": "1"
+  },
+  "files": [
+    {
+      "path": "cases.json",
+      "bytes": 56291,
+      "sha256": "14ab55a5b43df1c01b21c3331a2961973a13855ca59b1ebca75d6906b6a294ca"
+    }
+  ],
+  "splits": {
+    "all": {
+      "location": "in_repo",
+      "sealed": false,
+      "case_count": 51,
+      "split_sha256": "e19f6c1bf8f85bb872dd0dea5a9d655ba12a5f0921fc6ac4bab049d35ad8b604"
+    }
+  },
+  "cases": [
+    {
+      "id": "golden-001",
+      "split": "all",
+      "sha256": "de050080924cd3f42ff97fbf36d5646551754fd693fc8e035db6946f51bef311"
+    },
+    {
+      "id": "golden-002",
+      "split": "all",
+      "sha256": "a08627a50a72e655407ca31440ec50ddd906075d7a269a1cf2a1ecf91cd7845f"
+    },
+    {
+      "id": "golden-003",
+      "split": "all",
+      "sha256": "23763e6deac72b5f84c0e28f480ca5ffbc8f439a575002c815cd1c3653367abf"
+    },
+    {
+      "id": "golden-004",
+      "split": "all",
+      "sha256": "d59b18f6fe701fc95c8cfbe69a87ac9e52ebb1458e7a4d5382d7319e2356da70"
+    },
+    {
+      "id": "golden-005",
+      "split": "all",
+      "sha256": "f882c3899684906b886ec3ddbcfffb988bc1a68970c452e00e33ffd5b6cdb72d"
+    },
+    {
+      "id": "golden-006",
+      "split": "all",
+      "sha256": "f5ed5343973ed423b0ae9a08f7d63850479d0b4651c213b5e297922a72d4ef46"
+    },
+    {
+      "id": "golden-007",
+      "split": "all",
+      "sha256": "f888c3d1a03b9182d11e4282a972dbcbad32d69308d2258b8c86d8f7d8c6dd15"
+    },
+    {
+      "id": "golden-008",
+      "split": "all",
+      "sha256": "a45caec05193cdaeff61f360d98622f0f8f03557ede761c3d31767906f6c8abb"
+    },
+    {
+      "id": "golden-009",
+      "split": "all",
+      "sha256": "403beba9b81d2fa665746fccc771fe1a5075e251b9e127e0152c45baa5c0d44e"
+    },
+    {
+      "id": "golden-010",
+      "split": "all",
+      "sha256": "ca99985fe53557579d12e731df8a058091cd8bddea73697738f6b9f7a403f3b1"
+    },
+    {
+      "id": "golden-011",
+      "split": "all",
+      "sha256": "0634610867f2745c694b8cdfc86b5c006addc4d06c015672029d8860d73df3bf"
+    },
+    {
+      "id": "golden-012",
+      "split": "all",
+      "sha256": "1b739fc913b3e56ae91b39aa8e0c63d0a8ece8191a61894cff3c99d9cb1d9d4c"
+    },
+    {
+      "id": "golden-013",
+      "split": "all",
+      "sha256": "c083aa0d6decde807cb42e8653a9e3a81c94161d08538712ca268e2b090a3849"
+    },
+    {
+      "id": "golden-014",
+      "split": "all",
+      "sha256": "7e832c6e38992f311ffdf06153151df12c9adaea6c470661039626e3f04aed63"
+    },
+    {
+      "id": "golden-015",
+      "split": "all",
+      "sha256": "6f6a7b3bf515a2d0c93b013729c79e6ed7b4d413cec1ee0348d5f29f9f2f6e5b"
+    },
+    {
+      "id": "golden-016",
+      "split": "all",
+      "sha256": "c227d4f048a77f9c9b496855c03655e773bf8d6ace5ff81a4aced56872800b60"
+    },
+    {
+      "id": "golden-017",
+      "split": "all",
+      "sha256": "ec09f919af63b173667f9a70707fc3041bd782cff64284352c0a7369b0764519"
+    },
+    {
+      "id": "golden-018",
+      "split": "all",
+      "sha256": "7a48a5fd0fb8082986ec8193056cc29db062f89df68c98fa6a8dac963310ad21"
+    },
+    {
+      "id": "golden-019",
+      "split": "all",
+      "sha256": "ea6cecf3bdab741e67dabf2a296eff084857c9bd6bc334c1858a0d77244a3619"
+    },
+    {
+      "id": "golden-020",
+      "split": "all",
+      "sha256": "48ca595d612a097732df3e9dc26838ed5fc5949eac60e2746bfcefedbe050271"
+    },
+    {
+      "id": "golden-021",
+      "split": "all",
+      "sha256": "63896baeaa70f9b7fffc8ad066978fabad3745759473e8c425f6b3de3ab064c2"
+    },
+    {
+      "id": "golden-022",
+      "split": "all",
+      "sha256": "432bf99f70668db8416b3c548735f145953b96a2b2091ce69d7de5490081f252"
+    },
+    {
+      "id": "golden-023",
+      "split": "all",
+      "sha256": "08bfd5d92afb99ef82dde99efe0198f474acfdc3062ee99d59b81698ca38d52d"
+    },
+    {
+      "id": "golden-024",
+      "split": "all",
+      "sha256": "b9c2c71d1951ae03f83907ecb1646706f38c69de898028d9ec2bcf8b3429bfef"
+    },
+    {
+      "id": "golden-025",
+      "split": "all",
+      "sha256": "3418ca51a8ebd7da9c50345c1a061667798b175a47bdf39a170a2c0baf60347c"
+    },
+    {
+      "id": "golden-026",
+      "split": "all",
+      "sha256": "c844d1e0450b34db2c7a6d30299da75ce227159de28cd99516563579c9129409"
+    },
+    {
+      "id": "golden-027",
+      "split": "all",
+      "sha256": "bef6ddd1023ec359fa58c5314e9a5ff70e69ebdd4951d35eb8be6ef4c2205141"
+    },
+    {
+      "id": "golden-028",
+      "split": "all",
+      "sha256": "7e685971abac9b4e28fbec87653d4e0f1e37e28fac364fbe085daac00b81b986"
+    },
+    {
+      "id": "golden-029",
+      "split": "all",
+      "sha256": "03506cdbdc7a89ecef14d17f32560e91f245c5d5dff3d051bcf5058de033183d"
+    },
+    {
+      "id": "golden-030",
+      "split": "all",
+      "sha256": "7a9123106fd3297617e42f81bc2ec83e486ebee7f197c83eed7a1d0603cdf891"
+    },
+    {
+      "id": "golden-031",
+      "split": "all",
+      "sha256": "ba7bd5b973f969724d2bafedba4cc8f30abcc3b18500c350e42325a8ca96222b"
+    },
+    {
+      "id": "golden-032",
+      "split": "all",
+      "sha256": "38fef6f58e4dc880278a3d727c84056056c3928237b35045e627087fa3768b07"
+    },
+    {
+      "id": "golden-033",
+      "split": "all",
+      "sha256": "a84ad666fd52f43fdbcaa66190ba8727c9e2197be638c16925c6e9daaf46644a"
+    },
+    {
+      "id": "golden-034",
+      "split": "all",
+      "sha256": "bb964c0787773ae50a91625ccfef918098ffde1aed0a0c2ed5ab0031bff32fb8"
+    },
+    {
+      "id": "golden-035",
+      "split": "all",
+      "sha256": "bd30bbf4590de619b25ba98589b265dafad2555603f492eda5cdc6e0fd2092e4"
+    },
+    {
+      "id": "golden-036",
+      "split": "all",
+      "sha256": "ab3bf9ec3183b42fde970de1b4a7fce0d20c70f82b324b033b4f9c44056ce9ac"
+    },
+    {
+      "id": "golden-037",
+      "split": "all",
+      "sha256": "d5d6675ef8663dea74644417e95478ce87ff7b14e3fb38333909b9d2743b28a3"
+    },
+    {
+      "id": "golden-038",
+      "split": "all",
+      "sha256": "ee565ef7fe48aee2b382fd230e300ccbe8976307a7f40dbbc5b8cd0d0073faf7"
+    },
+    {
+      "id": "golden-039",
+      "split": "all",
+      "sha256": "e3b31bacb4e4d3dbbf7ab67fb86b137ed0e010475048bbdf4de858be16a34f41"
+    },
+    {
+      "id": "golden-040",
+      "split": "all",
+      "sha256": "1807f866ca53be22f369ae724dd05cc96f63ea495bda298c2cbb3e8a7d5ae43c"
+    },
+    {
+      "id": "golden-041",
+      "split": "all",
+      "sha256": "56df69ba26975e2ecad78bd1547ba0589e67e34a53f0205897303e367c6ce45d"
+    },
+    {
+      "id": "golden-042",
+      "split": "all",
+      "sha256": "5dab7871c4f371f59380881a176326f121cc06c688738de77c8597812890c57a"
+    },
+    {
+      "id": "golden-043",
+      "split": "all",
+      "sha256": "1c57eb759c3dc4caa78139c8c22e8e6e084c6be9c9d80fd4e62459624c312519"
+    },
+    {
+      "id": "golden-044",
+      "split": "all",
+      "sha256": "d65649143006ba8ddeba93e6ca5f7573d25c7cbe86faf404b2b1c345953d7da5"
+    },
+    {
+      "id": "golden-045",
+      "split": "all",
+      "sha256": "aaa3f6cda521499ce2d8100c2976fad5f696906bbac6fed8bea4d29013931013"
+    },
+    {
+      "id": "golden-046",
+      "split": "all",
+      "sha256": "bb7bca87fcaf61a3eb2441e886b24a8f37183c7159b2d3e40245d61e9219175f"
+    },
+    {
+      "id": "golden-047",
+      "split": "all",
+      "sha256": "a3645dbe0e1e1e871e6ba1d58a933db22d8b836dec53ed6507399e48286d0dfe"
+    },
+    {
+      "id": "golden-048",
+      "split": "all",
+      "sha256": "071c8c2eebda60a2917f842f1dfeb27ff0236c03b2f5d1a8353a68dd262444a7"
+    },
+    {
+      "id": "golden-049",
+      "split": "all",
+      "sha256": "2468080df3ec0e876c2b160a55b02417b9287fcc30b1c017ba663d9922248e08"
+    },
+    {
+      "id": "golden-050",
+      "split": "all",
+      "sha256": "ffc37d2899575ff3eaf76e96c65c194cd7e0feca695f175368ced788b0a77c23"
+    },
+    {
+      "id": "golden-051",
+      "split": "all",
+      "sha256": "7b50c0eb2ffb2bffc37b3d1e5060c5edf2341d14f1d795b2bf52917da47179a3"
+    }
+  ],
+  "canary": "CEREBRO-EVAL-CANARY-010cf1b90b2a46dd92c53fc725350006"
+}

@@ -6,7 +6,7 @@ Two clients talk to the HTTP API: the `research-cli` command-line tool in `src/c
 
 | Feature | Status | Entry point | Source |
 |---|---|---|---|
-| `research-cli` commands (`agents`, `authority`, `library`, `projects`, `runs`, `tokens`, `config`, `health`, `completion`) | Active | `research-cli` | `src/cli/main.py` (`cli`) |
+| `research-cli` commands (`agents`, `authority`, `evals`, `library`, `projects`, `runs`, `tokens`, `config`, `health`, `completion`) | Active | `research-cli` | `src/cli/main.py` (`cli`) |
 | Progress streaming over WebSocket | Active | `research-cli projects progress ID --stream` | `src/cli/websocket_client.py` (`CLIWebSocketClient`) |
 | Web workbench: sign-in and sign-out | Active | `/login`, header sign-out | `cerebro/web/src/pages/Login.tsx`, `cerebro/web/src/api/session.ts` |
 | Web workbench: research projects, agents list, memory | Active | `/app/research`, `/app/agents`, `/app/memory` | `cerebro/web/src/api/research.ts`, `cerebro/web/src/api/agents.ts`, `cerebro/web/src/api/memory.ts` |
@@ -55,7 +55,7 @@ The client retries only `httpx.TransportError` and `httpx.TimeoutException` up t
 
 `RESEARCH_AUTH_TOKEN` is sent as `Authorization: Bearer`. The API reads only the bearer header. Configuring `RESEARCH_API_KEY` without `RESEARCH_AUTH_TOKEN` fails locally before any network request with a deprecation error; an API key is never sent as `X-API-Key` or reinterpreted as a bearer token.
 
-Every command except `health` needs a token; `/health` and `/ready` are public. Obtain a token from the login route (see [authentication and tenancy](04-authentication-and-tenancy.md)) and export it as `RESEARCH_AUTH_TOKEN`.
+The offline `evals dataset` commands run locally. Protected API routes require a token. `/health` and `/ready` are public. Obtain a token from the login route (see [authentication and tenancy](04-authentication-and-tenancy.md)) and export it as `RESEARCH_AUTH_TOKEN`.
 
 `projects create` sends a `user_id`, and the API returns `403` when it differs from the authenticated user. `--user-id` is optional: the client takes the `sub` claim of `RESEARCH_AUTH_TOKEN` (decoded without verification) when the option is absent, and fails with `user id unknown: pass --user-id or authenticate with a JWT token` when there is neither.
 
@@ -70,6 +70,10 @@ Every command except `health` needs a token; `/health` and `/ready` are public. 
 | `--version` | | Print `research-cli, version 0.1.0` |
 
 ### Commands
+
+`research-cli evals dataset verify datasets/golden/manifest.json` checks the file bytes, case digests, split membership and dataset identity. A verification failure prints its invariant code and exits with status 1. `research-cli --format json evals dataset show datasets/golden/manifest.json` prints the verified manifest. Both commands work offline and read only the public files.
+
+For a sealed split, `src.evals.datasets.load_split` reads `<name>-<split>.jsonl` from `CEREBRO_EVAL_HOLDOUT_DIR` (default `~/.cerebro/holdout`). The directory must resolve outside the checkout and the file must have mode `0600`. A local sign-off passes `allow_sealed=True` and either `calibration_certification` or `release_candidate` as its purpose. Scheduled events and CI runs cannot read the holdout. Each successful read appends its timestamp, purpose, dataset label and caller to the dataset's tracked `holdout_access.log`. Commit that line with the sign-off that used the read.
 
 A failed API call in an `agents` or `projects` command prints an error and exits with status `1`, with two exceptions: `projects create --file` catches each project's failure and exits `0` even when every project fails, and `projects progress --watch` (and the `--stream` fallback) prints an `APIError` and keeps polling instead of exiting.
 

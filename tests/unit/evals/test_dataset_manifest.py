@@ -1,0 +1,384 @@
+import hashlib
+import inspect
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from src.core.contracts.base import canonical_sha256
+from src.evals import datasets
+from src.evals.datasets import (
+    DatasetManifest,
+    HoldoutAccessError,
+    ManifestError,
+    ensure_outside_repo,
+    load_split,
+    verify_ledger_append_only,
+    verify_manifest,
+)
+
+ROOT = Path(__file__).resolve().parents[3]
+GOLDEN = ROOT / "datasets/golden/manifest.json"
+
+
+def test_committed_schema_matches_the_model() -> None:
+    schema = ROOT / "datasets/manifest.schema.json"
+    assert schema.is_file()
+
+    assert json.loads(schema.read_text()) == DatasetManifest.model_json_schema()
+
+
+def test_golden_manifest_verifies() -> None:
+    assert GOLDEN.is_file()
+
+    manifest = verify_manifest(GOLDEN)
+    dataset = load_split(GOLDEN, "all")
+    assert manifest.kind == "regression_fixture"
+    assert len(dataset.cases) == 51
+    assert dataset.ref.label == "golden@2026-05-03:d5d6d83a7af2"
+    assert (GOLDEN.parent / "holdout_access.log").is_file()
+
+
+def test_canary_string_does_not_appear_in_src() -> None:
+    assert GOLDEN.is_file()
+    for manifest in (ROOT / "datasets").glob("*/manifest.json"):
+        token = json.loads(manifest.read_text())["canary"].encode()
+        assert all(
+            token not in p.read_bytes()
+            for p in (ROOT / "src").rglob("*")
+            if p.is_file() and "__pycache__" not in p.parts
+        )
+
+
+def _digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _file_record(path):
+    raw = path.read_bytes()
+    return {
+        "path": path.name,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "bytes": len(raw),
+    }
+
+
+@pytest.fixture
+def sample(tmp_path, monkeypatch):
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
+    custody = tmp_path / "custody"
+    monkeypatch.setenv("CEREBRO_EVAL_HOLDOUT_DIR", str(custody))
+    custody.mkdir()
+    directory = tmp_path / "datasets" / "sample"
+    directory.mkdir(parents=True)
+    public = {"id": "alpha", "text": "open"}
+    private = {"id": "beta", "text": "synthetic"}
+    external = custody / "sample-holdout.jsonl"
+    external.write_text(json.dumps(private) + "\n")
+    external.chmod(0o600)
+    cases_file = directory / "cases.json"
+    cases_file.write_text(json.dumps({"cases": [public]}))
+    (directory / "holdout_access.log").touch()
+    cases = [
+        {"id": case["id"], "sha256": canonical_sha256(case), "split": split}
+        for case, split in [(public, "canary"), (private, "holdout")]
+    ]
+    lines = [f"{case['id']}:{case['sha256']}" for case in cases]
+    manifest = {
+        "manifest_version": "1",
+        "name": "sample",
+        "dataset_version": "v1",
+        "kind": "gold",
+        "case_schema": {"id": "sample", "version": "1"},
+        "files": [_file_record(cases_file)],
+        "cases": cases,
+        "canary": "CEREBRO-EVAL-CANARY-" + "a" * 32,
+        "splits": {
+            name: {
+                "location": location,
+                "sealed": sealed,
+                "case_count": 1,
+                "split_sha256": _digest(line),
+            }
+            for (name, location, sealed), line in zip(
+                [("canary", "in_repo", False), ("holdout", "external", True)],
+                lines,
+                strict=True,
+            )
+        },
+        "content_sha256": _digest(
+            "\n".join(
+                f"{case['split']}:{line}"
+                for case, line in zip(cases, lines, strict=True)
+            )
+        ),
+    }
+    path = directory / "manifest.json"
+    path.write_text(json.dumps(manifest))
+    return path
+
+
+def _assert_invalid(sample, code):
+    with pytest.raises(ManifestError) as exc:
+        verify_manifest(sample)
+    assert exc.value.code == code
+
+
+def test_byte_flip(sample):
+    file = sample.parent / "cases.json"
+    file.write_bytes(file.read_bytes().replace(b"open", b"shut"))
+    _assert_invalid(sample, "I1")
+
+
+def test_symlink_escape(sample, tmp_path):
+    file = sample.parent / "cases.json"
+    outside = file.rename(tmp_path / "elsewhere")
+    file.symlink_to(outside)
+    _assert_invalid(sample, "I1")
+
+
+@pytest.mark.parametrize("path", ["../sample/cases.json", "/cases.json"])
+def test_unsafe_path(sample, path):
+    manifest = json.loads(sample.read_text())
+    manifest["files"][0]["path"] = path
+    sample.write_text(json.dumps(manifest))
+    _assert_invalid(sample, "I1")
+
+
+@pytest.mark.parametrize(
+    ("keys", "value", "code"),
+    [
+        (("files", 0, "bytes"), 1, "I1"),
+        (("cases", 0, "id"), "absent", "I2"),
+        (("cases", 0, "split"), "absent", "I2"),
+        (("cases", 1, "id"), "alpha", "I2"),
+        (("splits", "canary", "case_count"), 2, "I3"),
+        (("splits", "canary", "split_sha256"), "0" * 64, "I3"),
+        (("content_sha256",), "0" * 64, "I4"),
+        (("splits", "holdout", "location"), "in_repo", "I5"),
+        (("splits", "holdout", "sealed"), False, "I7"),
+    ],
+)
+def test_altered_manifest_field(sample, keys, value, code):
+    manifest = json.loads(sample.read_text())
+    record = manifest
+    for key in keys[:-1]:
+        record = record[key]
+    record[keys[-1]] = value
+    sample.write_text(json.dumps(manifest))
+    _assert_invalid(sample, code)
+
+
+@pytest.mark.parametrize(
+    ("rows", "code"),
+    [
+        ([{"id": "alpha", "text": "edited"}], "I2"),
+        ([{"id": "alpha", "text": "open"}, {"id": "unknown"}], "I2"),
+        ([{"id": "alpha", "text": "open"}, {"id": "beta"}], "I5"),
+    ],
+)
+def test_altered_case_file(sample, rows, code):
+    file = sample.parent / "cases.json"
+    file.write_text(json.dumps({"cases": rows}))
+    manifest = json.loads(sample.read_text())
+    manifest["files"] = [_file_record(file)]
+    sample.write_text(json.dumps(manifest))
+    _assert_invalid(sample, code)
+
+
+@pytest.mark.parametrize("case_id", ["beta", "unknown"])
+def test_subset_excludes_sealed_and_unknown_ids(sample, case_id):
+    manifest = json.loads(sample.read_text())
+    manifest["subsets"] = {"tiny": {"case_ids": [case_id]}}
+    sample.write_text(json.dumps(manifest))
+    _assert_invalid(sample, "I6")
+
+
+def test_load_split_returns_a_ref_with_label(sample):
+    loaded = load_split(sample, "canary")
+    digest = json.loads(sample.read_text())["content_sha256"]
+    assert loaded.cases == [{"id": "alpha", "text": "open"}]
+    assert loaded.ref.label == f"sample@v1:{digest[:12]}"
+    assert loaded.ref.split == "canary"
+    assert not (sample.parent / "holdout_access.log").read_bytes()
+
+
+def test_verifier_rejects_a_canary_in_source(sample, tmp_path, monkeypatch):
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "template.j2").write_text(json.loads(sample.read_text())["canary"])
+    monkeypatch.setattr(datasets, "REPO_ROOT", tmp_path)
+    with pytest.raises(datasets.ManifestError) as exc:
+        datasets.verify_manifest(sample)
+    assert exc.value.code == "I8"
+
+
+def test_a_split_named_canary_is_accepted_by_the_schema(sample):
+    manifest = DatasetManifest.model_validate_json(sample.read_bytes())
+    assert "canary" in manifest.splits
+    properties = DatasetManifest.model_json_schema()["properties"]
+    for field in ("splits", "subsets"):
+        assert properties[field]["additionalProperties"] is False
+        assert "^[a-z][a-z0-9_]{0,31}$" in properties[field]["patternProperties"]
+
+
+@pytest.fixture
+def synthetic_read(sample):
+    # Only this fixture enables reads, and sample points custody into tmp_path.
+    return lambda **kwargs: inspect.unwrap(datasets.load_split)(
+        sample,
+        "holdout",
+        **{"allow_sealed": True, "purpose": "release_candidate", **kwargs},
+    )
+
+
+@pytest.mark.parametrize(
+    "options", [{"allow_sealed": False}, {"purpose": None}, {"purpose": "nightly"}]
+)
+def test_sealed_read_requires_allow_and_purpose(synthetic_read, options):
+    with pytest.raises(HoldoutAccessError):
+        synthetic_read(**options)
+
+
+@pytest.mark.parametrize(
+    ("ci", "event", "allowed"),
+    [
+        ("", "schedule", False),
+        ("true", "workflow_dispatch", False),
+        ("1", "", False),
+        ("", "", True),
+        ("false", "workflow_dispatch", True),
+    ],
+)
+def test_sealed_read_ci_policy(synthetic_read, monkeypatch, ci, event, allowed):
+    monkeypatch.setenv("CI", ci)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", event)
+    if allowed:
+        assert synthetic_read().cases[0]["id"] == "beta"
+    else:
+        with pytest.raises(HoldoutAccessError) as exc:
+            synthetic_read()
+        assert exc.value.code == "holdout_ci"
+
+
+def test_sealed_read_requires_the_holdout_directory(
+    synthetic_read, tmp_path, monkeypatch
+):
+
+    monkeypatch.setenv("CEREBRO_EVAL_HOLDOUT_DIR", str(tmp_path / "absent"))
+    with pytest.raises(HoldoutAccessError):
+        synthetic_read()
+
+
+def test_sealed_read_reverifies_case_digests(synthetic_read, tmp_path):
+    (tmp_path / "custody/sample-holdout.jsonl").write_text(
+        '{"id":"beta","text":"altered"}\n'
+    )
+    with pytest.raises(ManifestError) as exc:
+        synthetic_read()
+    assert exc.value.code == "I2"
+
+
+@pytest.mark.parametrize("mode", [0o640, 0o644, 0o700, 0o600])
+def test_sealed_read_refuses_a_holdout_file_that_is_not_0600(
+    synthetic_read, tmp_path, mode
+):
+
+    (tmp_path / "custody/sample-holdout.jsonl").chmod(mode)
+    if mode == 0o600:
+        assert synthetic_read().cases
+    else:
+        with pytest.raises(HoldoutAccessError) as exc:
+            synthetic_read()
+        assert exc.value.code == "holdout_mode"
+
+
+def test_ensure_outside_repo_is_public_and_resolves(tmp_path):
+    outside = tmp_path / "outside"
+    outside.symlink_to(tmp_path / "elsewhere")
+    assert ensure_outside_repo(outside, ROOT) == outside.resolve()
+    link = tmp_path / "link"
+    link.symlink_to(ROOT)
+    for path in (ROOT, link / "src"):
+        with pytest.raises(HoldoutAccessError) as exc:
+            ensure_outside_repo(path, ROOT)
+        assert exc.value.code == "holdout_in_repo"
+
+
+@pytest.mark.parametrize("symlink", [False, True])
+def test_sealed_read_refuses_a_holdout_dir_inside_the_repo(
+    synthetic_read, monkeypatch, tmp_path, symlink
+):
+
+    path = ROOT
+    if symlink:
+        path = tmp_path / "linked"
+        path.symlink_to(ROOT)
+    monkeypatch.setenv("CEREBRO_EVAL_HOLDOUT_DIR", str(path))
+    with pytest.raises(HoldoutAccessError) as exc:
+        synthetic_read()
+    assert exc.value.code == "holdout_in_repo"
+
+
+def test_load_split_uses_ensure_outside_repo(synthetic_read):
+    with (
+        patch(
+            "src.evals.datasets.ensure_outside_repo",
+            side_effect=PermissionError("blocked"),
+        ),
+        pytest.raises(PermissionError, match="blocked"),
+    ):
+        synthetic_read()
+
+
+def test_holdout_cannot_live_in_the_manifest_checkout(sample, synthetic_read):
+    # A CLI installation can verify manifests in another linked worktree.
+    checkout = sample.parents[2]
+    (checkout / ".git").write_text("gitdir: ../linked-worktree")
+    with pytest.raises(HoldoutAccessError) as exc:
+        synthetic_read()
+    assert exc.value.code == "holdout_in_repo"
+
+
+def test_sealed_read_appends_one_ledger_line_before_returning(synthetic_read, sample):
+    ledger = sample.parent / "holdout_access.log"
+    before = datetime.now(UTC)
+    for index, purpose in enumerate(
+        ("calibration_certification", "release_candidate"), 1
+    ):
+        result = synthetic_read(purpose=purpose)
+        lines = ledger.read_text().splitlines()
+        assert len(lines) == index
+        entry = json.loads(lines[-1])
+        assert entry["purpose"] == purpose
+        assert entry["label"] == result.ref.label
+        assert entry["caller"]
+        assert before <= datetime.fromisoformat(entry["timestamp"]) <= datetime.now(UTC)
+
+
+def test_unwritable_ledger_blocks_the_read(synthetic_read, sample):
+    ledger = sample.parent / "holdout_access.log"
+    ledger.unlink()
+    ledger.mkdir()
+    with pytest.raises(HoldoutAccessError):
+        synthetic_read()
+
+
+@pytest.mark.parametrize("head", ["a\nb\nc\nd\n", "b\nc\n", "x\nb\nc\n", "b\na\nc\n"])
+def test_verify_ledger_append_only(head):
+    base = "a\nb\nc\n"
+    if head.startswith(base):
+        verify_ledger_append_only(head, base)
+    else:
+        with pytest.raises(ManifestError) as exc:
+            verify_ledger_append_only(head, base)
+        assert exc.value.code == "ledger_rewritten"
+
+
+@pytest.mark.parametrize("split", ["holdout", "canary"])
+def test_default_test_run_never_reads_a_sealed_split(sample, split):
+    with pytest.raises(pytest.fail.Exception, match="sealed"):
+        load_split(sample, split, allow_sealed=True, purpose="release_candidate")

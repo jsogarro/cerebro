@@ -15,7 +15,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import cast
 
-DATASET_PATH = Path(__file__).resolve().parents[1] / "fixtures" / "golden_dataset.json"
+DATASET_PATH = Path(__file__).resolve().parents[2] / "datasets/golden/cases.json"
 
 
 def test_golden_dataset_fixture_has_expected_contract() -> None:

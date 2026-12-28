@@ -1,0 +1,249 @@
+{
+  "$defs": {
+    "CaseDigest": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "sha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        },
+        "split": {
+          "title": "Split",
+          "type": "string"
+        },
+        "stratum": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Stratum",
+          "type": "object"
+        }
+      },
+      "required": [
+        "id",
+        "sha256",
+        "split"
+      ],
+      "title": "CaseDigest",
+      "type": "object"
+    },
+    "CaseSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "minLength": 1,
+          "title": "Id",
+          "type": "string"
+        },
+        "version": {
+          "minLength": 1,
+          "title": "Version",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "version"
+      ],
+      "title": "CaseSchema",
+      "type": "object"
+    },
+    "DatasetFile": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$",
+          "title": "Path",
+          "type": "string"
+        },
+        "sha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Sha256",
+          "type": "string"
+        },
+        "bytes": {
+          "minimum": 1,
+          "title": "Bytes",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path",
+        "sha256",
+        "bytes"
+      ],
+      "title": "DatasetFile",
+      "type": "object"
+    },
+    "DatasetSplit": {
+      "additionalProperties": false,
+      "properties": {
+        "location": {
+          "enum": [
+            "in_repo",
+            "external"
+          ],
+          "title": "Location",
+          "type": "string"
+        },
+        "sealed": {
+          "title": "Sealed",
+          "type": "boolean"
+        },
+        "case_count": {
+          "minimum": 1,
+          "title": "Case Count",
+          "type": "integer"
+        },
+        "split_sha256": {
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Split Sha256",
+          "type": "string"
+        }
+      },
+      "required": [
+        "location",
+        "sealed",
+        "case_count",
+        "split_sha256"
+      ],
+      "title": "DatasetSplit",
+      "type": "object"
+    },
+    "DatasetSubset": {
+      "additionalProperties": false,
+      "properties": {
+        "case_ids": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Case Ids",
+          "type": "array",
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "case_ids"
+      ],
+      "title": "DatasetSubset",
+      "type": "object"
+    }
+  },
+  "$id": "urn:cerebro:dataset-manifest:1",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "manifest_version": {
+      "const": "1",
+      "title": "Manifest Version",
+      "type": "string"
+    },
+    "name": {
+      "pattern": "^[a-z][a-z0-9_-]{1,63}$",
+      "title": "Name",
+      "type": "string"
+    },
+    "kind": {
+      "enum": [
+        "regression_fixture",
+        "gold",
+        "scenario_suite",
+        "canary_set"
+      ],
+      "title": "Kind",
+      "type": "string"
+    },
+    "dataset_version": {
+      "maxLength": 64,
+      "minLength": 1,
+      "title": "Dataset Version",
+      "type": "string"
+    },
+    "parent_version": {
+      "anyOf": [
+        {
+          "maxLength": 64,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Parent Version"
+    },
+    "content_sha256": {
+      "pattern": "^[a-f0-9]{64}$",
+      "title": "Content Sha256",
+      "type": "string"
+    },
+    "case_schema": {
+      "$ref": "#/$defs/CaseSchema"
+    },
+    "files": {
+      "items": {
+        "$ref": "#/$defs/DatasetFile"
+      },
+      "minItems": 1,
+      "title": "Files",
+      "type": "array"
+    },
+    "splits": {
+      "additionalProperties": false,
+      "minProperties": 1,
+      "patternProperties": {
+        "^[a-z][a-z0-9_]{0,31}$": {
+          "$ref": "#/$defs/DatasetSplit"
+        }
+      },
+      "title": "Splits",
+      "type": "object"
+    },
+    "subsets": {
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[a-z][a-z0-9_]{0,31}$": {
+          "$ref": "#/$defs/DatasetSubset"
+        }
+      },
+      "title": "Subsets",
+      "type": "object"
+    },
+    "cases": {
+      "items": {
+        "$ref": "#/$defs/CaseDigest"
+      },
+      "minItems": 1,
+      "title": "Cases",
+      "type": "array"
+    },
+    "canary": {
+      "pattern": "^CEREBRO-EVAL-CANARY-[0-9a-f]{32}$",
+      "title": "Canary",
+      "type": "string"
+    }
+  },
+  "required": [
+    "manifest_version",
+    "name",
+    "kind",
+    "dataset_version",
+    "content_sha256",
+    "case_schema",
+    "files",
+    "splits",
+    "cases",
+    "canary"
+  ],
+  "title": "DatasetManifest",
+  "type": "object"
+}
