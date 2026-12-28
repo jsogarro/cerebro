@@ -8,7 +8,7 @@ components it actually used rather than whatever is current.
 """
 
 from enum import StrEnum
-from typing import Literal, Self
+from typing import Literal, NamedTuple, Self
 
 from pydantic import model_validator
 
@@ -24,6 +24,14 @@ class PinnedComponentKind(StrEnum):
     POLICY = "policy"
     TOOL = "tool"
     MODEL = "model"
+
+
+class PinnedCoreKind(StrEnum):
+    """The top-level pins every snapshot carries outside its component list."""
+
+    WORKFLOW_DEFINITION = "workflow_definition"
+    ROUTING_POLICY = "routing_policy"
+    EVENT_ENVELOPE = "event_envelope"
 
 
 class PinnedComponentVersion(ContractModel):
@@ -46,10 +54,15 @@ class PinnedComponentVersion(ContractModel):
 ChangeKind = Literal["added", "removed", "version", "content"]
 
 
+class _PinValue(NamedTuple):
+    version: Version
+    content_sha256: ContentSha256 | None = None
+
+
 class ComponentChange(ContractModel):
     """One component that differs between two pinned run configurations."""
 
-    kind: PinnedComponentKind
+    kind: PinnedComponentKind | PinnedCoreKind
     component_id: ContractId
     change: ChangeKind
 
@@ -127,11 +140,30 @@ class PinnedVersions(ContractModel):
         )
         return canonical_sha256(payload)
 
-    def diff(self, other: Self) -> tuple[ComponentChange, ...]:
-        """Name every component that differs from ``other``; ``self`` is the baseline."""
+    def _pins_by_identity(
+        self,
+    ) -> dict[tuple[PinnedComponentKind | PinnedCoreKind, ContractId], _PinValue]:
+        workflow_key = (PinnedCoreKind.WORKFLOW_DEFINITION, self.workflow_definition_id)
+        pins: dict[tuple[PinnedCoreKind | PinnedComponentKind, str], _PinValue] = {
+            workflow_key: _PinValue(self.workflow_definition_version),
+            (PinnedCoreKind.ROUTING_POLICY, self.routing_policy_id): _PinValue(
+                self.routing_policy_version
+            ),
+            (PinnedCoreKind.EVENT_ENVELOPE, "event_envelope"): _PinValue(
+                self.event_envelope_version
+            ),
+        }
+        for pin in self.components:
+            pins[pin.kind, pin.component_id] = _PinValue(
+                pin.version, pin.content_sha256
+            )
+        return pins
 
-        baseline = {(c.kind, c.component_id): c for c in self.components}
-        current = {(c.kind, c.component_id): c for c in other.components}
+    def diff(self, other: Self) -> tuple[ComponentChange, ...]:
+        """Report one change per pin identity, with content taking precedence over version."""
+
+        baseline = self._pins_by_identity()
+        current = other._pins_by_identity()
         changes: list[ComponentChange] = []
         for key in sorted(baseline.keys() | current.keys()):
             before, after = baseline.get(key), current.get(key)
@@ -140,10 +172,10 @@ class PinnedVersions(ContractModel):
                 change = "added"
             elif after is None:
                 change = "removed"
-            elif before.version != after.version:
-                change = "version"
             elif before.content_sha256 != after.content_sha256:
                 change = "content"
+            elif before.version != after.version:
+                change = "version"
             else:
                 continue
             changes.append(

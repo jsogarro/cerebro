@@ -49,6 +49,7 @@ from .pinning import (
     ComponentChange,
     PinnedComponentKind,
     PinnedComponentVersion,
+    PinnedCoreKind,
     PinnedVersions,
 )
 from .provenance import (
@@ -128,6 +129,7 @@ __all__ = [
     "InvalidTransitionError",
     "PinnedComponentKind",
     "PinnedComponentVersion",
+    "PinnedCoreKind",
     "PinnedVersions",
     "PlanAmendment",
     "ProducerKind",

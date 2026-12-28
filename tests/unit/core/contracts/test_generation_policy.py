@@ -105,3 +105,36 @@ def test_policy_digest_literal() -> None:
     digest = canonical_sha256(WORKER_POLICY.model_dump(mode="json"))
 
     assert digest == _WORKER_POLICY_DIGEST
+
+
+_FIXED_BASE = GenerationPolicy(
+    seed=7, bypass_cache=True, strict=True, reasoning_effort="low", max_tokens=100
+)
+
+
+def test_resolve_policy_with_an_empty_override_preserves_the_whole_policy() -> None:
+    assert resolve_policy(_FIXED_BASE, GenerationOverride()) == _FIXED_BASE
+
+
+@pytest.mark.parametrize("field", ["strict", "bypass_cache"])
+def test_resolve_policy_cannot_weaken_a_flag_the_base_sets(field: str) -> None:
+    resolved = resolve_policy(_FIXED_BASE, GenerationOverride(**{field: False}))
+
+    assert getattr(resolved, field) is True
+
+
+def test_resolve_policy_cannot_clear_a_fixed_seed() -> None:
+    assert resolve_policy(_FIXED_BASE, GenerationOverride()).seed == 7
+
+
+def test_resolve_policy_accepts_a_seed_equal_to_the_fixed_one() -> None:
+    assert resolve_policy(_FIXED_BASE, GenerationOverride(seed=7)).seed == 7
+
+
+def test_resolve_policy_fills_an_unset_seed() -> None:
+    assert resolve_policy(WORKER_POLICY, GenerationOverride(seed=9)).seed == 9
+
+
+def test_resolve_policy_rejects_a_seed_that_conflicts_with_the_fixed_one() -> None:
+    with pytest.raises(ValueError, match="seed"):
+        resolve_policy(_FIXED_BASE, GenerationOverride(seed=9))

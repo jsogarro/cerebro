@@ -6,6 +6,7 @@ from pydantic import ValidationError
 from src.core.contracts import (
     PinnedComponentKind,
     PinnedComponentVersion,
+    PinnedCoreKind,
     PinnedVersions,
 )
 
@@ -274,3 +275,125 @@ def test_diff_reports_added_removed_version_and_content() -> None:
         (PinnedComponentKind.TOOL, "edited"): "content",
     }
     assert baseline.diff(baseline) == ()
+
+
+def test_pins_sha256_is_independent_of_the_order_of_same_kind_pins() -> None:
+    first = _digest_pin(PinnedComponentKind.PROMPT, "agent.a", digest="a" * 64)
+    second = _digest_pin(PinnedComponentKind.PROMPT, "agent.b", digest="b" * 64)
+    other = _digest_pin(PinnedComponentKind.EVALUATOR, "judge", digest="c" * 64)
+
+    forward = _pinned_versions(components=(first, second, other))
+    swapped = _pinned_versions(components=(second, other, first))
+
+    assert forward.pins_sha256() == swapped.pins_sha256()
+
+
+def _prompt_pin(digest: str, *, version: str | None = None) -> PinnedComponentVersion:
+    """A prompt pin whose version is derived from its digest (DECISIONS D1)."""
+    return _digest_pin(
+        PinnedComponentKind.PROMPT,
+        "agent.writer",
+        version=digest[:12] if version is None else version,
+        digest=digest,
+    )
+
+
+def _single_change(
+    before: PinnedComponentVersion, after: PinnedComponentVersion
+) -> list[str]:
+    return [
+        change.change
+        for change in _pinned_versions(components=(before,)).diff(
+            _pinned_versions(components=(after,))
+        )
+    ]
+
+
+def test_diff_reports_content_when_digest_and_derived_version_both_change() -> None:
+    assert _single_change(_prompt_pin("a" * 64), _prompt_pin("b" * 64)) == ["content"]
+
+
+def test_diff_reports_content_when_only_the_digest_changes() -> None:
+    assert _single_change(
+        _prompt_pin("a" * 64, version="1"), _prompt_pin("b" * 64, version="1")
+    ) == ["content"]
+
+
+def test_diff_reports_version_when_only_the_version_changes() -> None:
+    assert _single_change(
+        _prompt_pin("a" * 64, version="1"), _prompt_pin("a" * 64, version="2")
+    ) == ["version"]
+
+
+def test_diff_reports_version_when_neither_pin_has_a_digest() -> None:
+    before = _digest_pin(PinnedComponentKind.TOOL, "t", version="1")
+    after = _digest_pin(PinnedComponentKind.TOOL, "t", version="2")
+
+    assert _single_change(before, after) == ["version"]
+
+
+def test_diff_reports_content_when_a_digest_appears_with_a_version_bump() -> None:
+    before = _digest_pin(PinnedComponentKind.TOOL, "t", version="1")
+    after = _digest_pin(PinnedComponentKind.TOOL, "t", version="2", digest="a" * 64)
+
+    assert _single_change(before, after) == ["content"]
+
+
+def test_diff_is_empty_when_version_and_digest_are_both_unchanged() -> None:
+    pin = _prompt_pin("a" * 64)
+
+    assert _single_change(pin, pin) == []
+
+
+@pytest.mark.parametrize(
+    ("field", "kind", "component_id"),
+    [
+        ("workflow_definition_version", PinnedCoreKind.WORKFLOW_DEFINITION, "research"),
+        ("routing_policy_version", PinnedCoreKind.ROUTING_POLICY, "default"),
+        ("event_envelope_version", PinnedCoreKind.EVENT_ENVELOPE, "event_envelope"),
+    ],
+)
+def test_diff_names_a_changed_core_version_pin(
+    field: str, kind: PinnedCoreKind, component_id: str
+) -> None:
+    baseline = _pinned_versions()
+    other = _pinned_versions(**{field: "2"})
+
+    assert baseline.pins_sha256() != other.pins_sha256()
+    assert [(c.kind, c.component_id, c.change) for c in baseline.diff(other)] == [
+        (kind, component_id, "version")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "kind"),
+    [
+        (
+            "workflow_definition_id",
+            "other-workflow",
+            PinnedCoreKind.WORKFLOW_DEFINITION,
+        ),
+        ("routing_policy_id", "other-routing", PinnedCoreKind.ROUTING_POLICY),
+    ],
+)
+def test_diff_names_a_replaced_core_identity_as_removed_and_added(
+    field: str, value: str, kind: PinnedCoreKind
+) -> None:
+    baseline = _pinned_versions()
+    other = _pinned_versions(**{field: value})
+
+    assert baseline.pins_sha256() != other.pins_sha256()
+    assert {(c.kind, c.component_id, c.change) for c in baseline.diff(other)} == {
+        (kind, getattr(baseline, field), "removed"),
+        (kind, value, "added"),
+    }
+
+
+def test_diff_is_empty_exactly_when_pins_sha256_is_equal() -> None:
+    baseline = _pinned_versions()
+    reordered = _pinned_versions(
+        components=(POLICY_PIN, SCHEMA_PIN, EVALUATOR_PIN, PROMPT_PIN)
+    )
+
+    assert baseline.pins_sha256() == reordered.pins_sha256()
+    assert baseline.diff(reordered) == ()

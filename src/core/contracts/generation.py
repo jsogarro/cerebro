@@ -61,6 +61,8 @@ def resolve_policy(
 
     if override is None:
         return base
+    if base.seed is not None and override.seed not in (None, base.seed):
+        raise ValueError("Generation override conflicts with the fixed base seed")
     return base.model_copy(
         update={
             "seed": base.seed if override.seed is None else override.seed,
