@@ -26,7 +26,9 @@ from .base_provider import (
     ProviderHealthStatus,
     ProviderHttpError,
     log_sanitized_provider_error,
+    mark_provider_dispatch,
     resolve_reported_usage,
+    track_provider_dispatch,
 )
 
 if TYPE_CHECKING:
@@ -299,6 +301,7 @@ class OpenRouterProvider(BaseProvider):
         metadata = request.metadata or {}
         return self._select_model_from_tier(metadata.get("tier"))
 
+    @track_provider_dispatch
     async def generate(
         self, request: ModelRequest, model_name: str | None = None
     ) -> ModelResponse:
@@ -448,6 +451,7 @@ class OpenRouterProvider(BaseProvider):
             "X-Title": "Cerebro AI Brain",
         }
 
+        mark_provider_dispatch(payload.get("seed"))
         response = await self.client.post(
             self.api_endpoint, headers=headers, json=payload
         )

@@ -1,6 +1,11 @@
+import asyncio
 import hashlib
+import json
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from langchain_core.messages import AIMessage
+from structlog.testing import capture_logs
 
 from src.agents.llm_worker_base import PlanProviderUnavailableError
 from src.agents.models import AgentTask
@@ -8,9 +13,11 @@ from src.ai_brain.providers.base_provider import ModelRequest
 from src.core.budget import BUDGET_LEDGER_CONTEXT_KEY
 from src.core.contracts.generation import GENERATION_OBSERVER_CONTEXT_KEY
 from src.core.generation_record import GenerationObserver
+from src.services.gemini_service import GeminiService
 from src.services.model_invocation import (
     MODEL_INVOCATION_CONTEXT_KEY,
     ModelInvocationContext,
+    UnbilledTransportError,
 )
 from tests.test_budget_enforcement import _Worker
 from tests.test_provider_invocation_contract import (
@@ -49,7 +56,7 @@ async def test_record_uses_the_built_request_and_response(metered):
         "upstream_provider": "upstream",
         "upstream_cache_hit": False,
     }
-    route = _structured_route(_response(metadata=metadata))
+    route = _structured_route(_response(metadata=metadata, seed_sent=41))
     result = await _Worker()._route_call(route, request, task, route.routing_decision)
     assert result.succeeded
     sent = route.router.route_and_generate.await_args.args[0]
@@ -76,7 +83,9 @@ async def test_record_uses_the_built_request_and_response(metered):
 
 async def test_legacy_truncation_retry_records_each_assembled_request(monkeypatch):
     observer = GenerationObserver()
-    task = _task(**{GENERATION_OBSERVER_CONTEXT_KEY: observer})
+    task = _task(
+        **{MODEL_INVOCATION_CONTEXT_KEY: ModelInvocationContext(observer=observer)}
+    )
     route = _structured_route(
         _response(content='{"a": 1}', finish_reason="length"),
         _response(content='{"a": 2}'),
@@ -131,19 +140,180 @@ async def test_no_record_when_no_provider_response(monkeypatch, unsent):
     assert observer.payload()["records"] == []
 
 
-async def test_observation_failure_preserves_settled_result(monkeypatch):
+@pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
+async def test_observation_failure_preserves_settled_result(monkeypatch, error):
     observer = GenerationObserver()
 
-    def unavailable(_record):
-        raise RuntimeError("observation failed")
-
+    unavailable = Mock(side_effect=error("private prompt sentinel"))
     monkeypatch.setattr(observer, "record", unavailable)
     journal = _Journal()
     ctx = ModelInvocationContext(observer=observer, journal=journal)
     task = _task(**{MODEL_INVOCATION_CONTEXT_KEY: ctx})
     route = _structured_route(_response())
-    result = await _Worker()._route_call(
-        route, ModelRequest(prompt="p"), task, route.routing_decision
-    )
+    with capture_logs() as logs:
+        result = await _Worker()._route_call(
+            route,
+            ModelRequest(prompt="private prompt sentinel"),
+            task,
+            route.routing_decision,
+        )
     assert result.succeeded
     assert journal.names == ["reserve", "mark", "settle_known"]
+    unavailable.assert_called_once()
+    assert unavailable.call_args.args[0].call_id == journal.events[-1][1]
+    [warning] = [
+        entry for entry in logs if entry["event"] == "generation_observation_failed"
+    ]
+    assert warning.get("error_type") == error.__name__
+    assert not warning.get("exc_info") and warning["log_level"] != "exception"
+    assert "private prompt sentinel" not in str(warning)
+
+
+async def test_transport_retry_keeps_original_workflow_attempt():
+    observer = GenerationObserver()
+    ctx = ModelInvocationContext(observer=observer, max_attempts=2)
+    task = _task(**{MODEL_INVOCATION_CONTEXT_KEY: ctx})
+    route = _structured_route(_response())
+
+    async def send(*args, **kwargs):
+        if route.router.route_and_generate.await_count == 1:
+            observer.start_attempt(2)
+            raise UnbilledTransportError
+        return _response()
+
+    route.router.route_and_generate.side_effect = send
+    await _Worker()._route_call(
+        route, ModelRequest(prompt="p"), task, route.routing_decision
+    )
+    [record] = observer.payload()["records"]
+    assert record["attempt"] == 1
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {
+            "model_observed": object(),
+            "generation_id": "gen-42",
+            "upstream_cache_hit": "yes",
+        },
+        {
+            "model_observed": "private prompt sentinel",
+            "generation_id": "x" * 257,
+            "upstream_provider": "private prompt sentinel",
+        },
+        dict.fromkeys(
+            ("model_observed", "upstream_provider", "generation_id"),
+            "PRIVATE_PROMPT_SENTINEL",
+        ),
+        None,
+    ],
+)
+async def test_optional_metadata_cannot_drop_or_leak_a_record(metadata):
+    observer = GenerationObserver()
+    route = _structured_route(_response(metadata=metadata))
+    await _Worker()._route_call(
+        route,
+        ModelRequest(prompt="PRIVATE_PROMPT_SENTINEL"),
+        _task(**{GENERATION_OBSERVER_CONTEXT_KEY: observer}),
+        route.routing_decision,
+    )
+    [record] = observer.payload()["records"]
+    assert record["call_id"] and record["prompt_sha256"]
+    assert (
+        record["model_observed"]
+        is record["upstream_provider"]
+        is record["upstream_cache_hit"]
+        is None
+    )
+    assert record["generation_id"] == (
+        "gen-42" if metadata and metadata.get("generation_id") == "gen-42" else None
+    )
+    assert "private prompt sentinel" not in json.dumps(record)
+    assert "PRIVATE_PROMPT_SENTINEL" not in json.dumps(record)
+
+
+@pytest.mark.parametrize(
+    "cancel", [False, True], ids=["late-attempt", "cancel-settlement"]
+)
+async def test_record_survives_delayed_settlement(monkeypatch, cancel):
+    observer = GenerationObserver()
+    journal = _Journal()
+    entered, release, settled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    settle_known = journal.settle_known
+
+    async def delayed(call_id, **kwargs):
+        entered.set()
+        await release.wait()
+        changed = await settle_known(call_id, **kwargs)
+        settled.set()
+        return changed
+
+    monkeypatch.setattr(journal, "settle_known", delayed)
+    task = _task(
+        **{
+            MODEL_INVOCATION_CONTEXT_KEY: ModelInvocationContext(
+                observer=observer, journal=journal
+            )
+        }
+    )
+    route = _structured_route(_response())
+    call = asyncio.create_task(
+        _Worker()._route_call(
+            route, ModelRequest(prompt="p"), task, route.routing_decision
+        )
+    )
+    await asyncio.wait_for(entered.wait(), timeout=2)
+    observer.start_attempt(2)
+    if cancel:
+        call.cancel()
+    release.set()
+    if cancel:
+        with pytest.raises(asyncio.CancelledError):
+            await call
+    else:
+        await call
+    await asyncio.wait_for(settled.wait(), timeout=2)
+    [record] = observer.payload()["records"]
+    assert record["attempt"] == 1
+    assert journal.events[-1] == ("settle_known", record["call_id"])
+
+
+@pytest.mark.parametrize("structured", [False, True], ids=["text", "structured"])
+@pytest.mark.parametrize("fallback", [False, True], ids=["direct", "fallback"])
+async def test_gemini_records_the_dispatched_prompt(monkeypatch, structured, fallback):
+    observer = GenerationObserver()
+    task = _task(
+        **{MODEL_INVOCATION_CONTEXT_KEY: ModelInvocationContext(observer=observer)}
+    )
+    sdk = Mock()
+    sdk.ainvoke = AsyncMock(
+        return_value=AIMessage(
+            content='{"a":2}', response_metadata={"finish_reason": "STOP"}
+        )
+    )
+    monkeypatch.setattr(GeminiService, "_build_model", lambda *_: sdk)
+    worker = _Worker()
+    worker.gemini_service = GeminiService(api_key="test", temperature=0.4, top_p=0.8)
+    route = (
+        _structured_route(_response(success=False), fail_closed=False)
+        if fallback
+        else None
+    )
+    monkeypatch.setattr(worker, "_select_generation_route", lambda _: route)
+    if structured:
+        result = await worker._generate_structured_with_routing("private", _Shape, task)
+        assert result.a == 2
+    else:
+        assert (await worker._generate_with_routing("private", task))[0] == '{"a":2}'
+    sdk.ainvoke.assert_awaited_once()
+    records = observer.payload()["records"]
+    assert len(records) == 1 + int(fallback)
+    record = records[-1]
+    assert (
+        record["prompt_sha256"]
+        == hashlib.sha256(sdk.ainvoke.await_args.args[0].encode()).hexdigest()
+    )
+    assert record["model_requested"] == worker.gemini_service.model_name
+    assert record["finish_reason"] == "STOP"
+    assert (record["temperature"], record["top_p"], record["seed"]) == (0.4, 0.8, None)

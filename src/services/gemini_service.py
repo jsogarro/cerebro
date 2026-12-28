@@ -10,16 +10,23 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
 from langchain_google_genai import ChatGoogleGenerativeAI
 from structlog import get_logger
 
+from src.core.generation_record import ObserverFailureBoundary
 from src.core.observability import LLMCallMetrics, record_llm_call
 from src.core.tools.circuit import CircuitBreaker
 from src.services.gemini_config import GeminiConfig
 from src.services.gemini_limiter import RateLimiter
+from src.services.model_invocation import (
+    ModelCallResult,
+    ModelInvocationContext,
+    invoke_model,
+)
 
 logger = get_logger()
 
@@ -68,6 +75,59 @@ def _invoke_kwargs(options: GeminiGenerationOptions | None) -> dict[str, Any]:
         # The SDK omits explicit None but fills absent kwargs from the shared model.
         kwargs.update(temperature=options.temperature, top_p=options.top_p)
     return kwargs
+
+
+async def invoke_gemini(
+    ctx: ModelInvocationContext,
+    gemini: GeminiService,
+    prompt: str,
+    options: GeminiGenerationOptions | None = None,
+) -> ModelCallResult:
+    from src.ai_brain.providers.base_provider import ModelRequest
+
+    async def call(_remaining: float | None) -> Any:
+        generated = await gemini.generate_content_result(prompt, options=options)
+        return SimpleNamespace(
+            success=True,
+            content=generated.content,
+            finish_reason=generated.finish_reason,
+            prompt_tokens=generated.prompt_tokens,
+            completion_tokens=generated.completion_tokens,
+            total_tokens=generated.total_tokens,
+            model_name=gemini.model_name,
+            provider="gemini",
+            cost_estimate=None,
+        )
+
+    request = None
+    model_requested = None
+    if ctx.observer is not None:
+        with ObserverFailureBoundary():
+            kwargs = _invoke_kwargs(options)
+            config = getattr(gemini, "config", None)
+            model_requested = (
+                options.model_name
+                if options and options.model_name
+                else gemini.model_name
+            )
+            request = ModelRequest(
+                prompt=prompt,
+                temperature=kwargs.get(
+                    "temperature", getattr(config, "temperature", None)
+                ),
+                top_p=kwargs.get("top_p", getattr(config, "top_p", None)),
+            )
+    return await invoke_model(
+        ctx,
+        call,
+        request=request,
+        model_requested=model_requested,
+        estimated_tokens=len(prompt.encode("utf-8"))
+        + (
+            options.max_output_tokens if options and options.max_output_tokens else 2000
+        ),
+        price=None,
+    )
 
 
 _PROVIDER_SIDE_HTTP = frozenset({408, 429})
@@ -227,6 +287,9 @@ class GeminiService:
             raise
         try:
             async with self.rate_limiter.acquire():
+                from src.ai_brain.providers.base_provider import mark_provider_dispatch
+
+                mark_provider_dispatch()
                 message = await target_model.ainvoke(prompt, **invoke_kwargs)
             result = _result_from(message)
         except BaseException as exc:
@@ -312,6 +375,7 @@ class GeminiService:
         max_retries: int = 0,
         *,
         max_output_tokens: int | None = None,
+        invocation_context: ModelInvocationContext | None = None,
     ) -> Any:
         """
         Generate structured content from Gemini using Pydantic schema validation.
@@ -347,9 +411,15 @@ class GeminiService:
         for attempt in range(max_retries + 1):
             try:
                 # One call per attempt; a re-ask is the caller's explicit choice
-                response = await self._generate_content(
-                    enhanced_prompt, options=options
-                )
+                if invocation_context is None:
+                    response = await self._generate_content(
+                        enhanced_prompt, options=options
+                    )
+                else:
+                    result = await invoke_gemini(
+                        invocation_context, self, enhanced_prompt, options
+                    )
+                    response = result.content or ""
 
                 parsed = parser.parse(response)
                 logger.debug(

@@ -1,6 +1,8 @@
-from unittest.mock import AsyncMock, MagicMock
+import json
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
+from structlog.testing import capture_logs
 from tenacity import wait_none
 
 from src.agents.llm_worker_base import PlanProviderUnavailableError
@@ -48,10 +50,12 @@ async def test_terminal_event_carries_generation(monkeypatch, observed, event):
     persist = AsyncMock(wraps=service._persist_transition)
     monkeypatch.setattr(service, "_persist_transition", persist)
     bridge = service.supervisor_bridge.execute_execution_plan
-    route = _structured_route(_response(), _response())
+    route = _structured_route(
+        _response(finish_reason="private prompt sentinel"), _response()
+    )
 
     async def execute(_plan, task):
-        request = ModelRequest(prompt="private", max_tokens=1)
+        request = ModelRequest(prompt="private prompt sentinel", max_tokens=1)
         await _Worker()._route_call(route, request, task, route.routing_decision)
         if event == "run.failed":
             raise PlanProviderUnavailableError("unavailable")
@@ -76,8 +80,61 @@ async def test_terminal_event_carries_generation(monkeypatch, observed, event):
     payload = terminal["payload"]
     assert "usage" in payload
     if observed:
+        assert "private prompt sentinel" not in json.dumps(payload)
+        assert payload["generation"]["records"][0]["finish_reason"] is None
         attempts = [1, 2] if event == "run.succeeded" else [1]
         assert payload["generation"]["attempt"] == attempts[-1]
         assert [r["attempt"] for r in payload["generation"]["records"]] == attempts
     else:
         assert "generation" not in payload
+
+
+@pytest.mark.parametrize("method", ["start_attempt", "payload"])
+@pytest.mark.parametrize("fails", [False, True], ids=["succeeds", "fails"])
+async def test_observer_exception_preserves_terminal_outcome(
+    monkeypatch, method, fails
+):
+    service = _make_service()
+    project = _make_project()
+    plan = _minimal_execution_plan()
+    decision = service.masr_router.route.return_value
+    monkeypatch.setattr(service.execution_plan_compiler, "compile", lambda *_: plan)
+    admitted = await service.admit_trusted_execution(
+        project, _lifespan_binding(), decision, dispatch=False
+    )
+    status = admitted._execution_status
+    broken = Mock(side_effect=ValueError("private prompt sentinel"))
+    monkeypatch.setattr(status._generation_observer, method, broken)
+    persist = AsyncMock(wraps=service._persist_transition)
+    monkeypatch.setattr(service, "_persist_transition", persist)
+    bridge = service.supervisor_bridge.execute_execution_plan
+    route = _structured_route(_response())
+    output = bridge.return_value
+
+    async def execute(_plan, task):
+        await _Worker()._route_call(
+            route, ModelRequest(prompt="p", max_tokens=1), task, route.routing_decision
+        )
+        if fails:
+            raise PlanProviderUnavailableError("offline")
+        return output
+
+    bridge.side_effect = execute
+    run = DirectExecutionService._execute_research_workflow.retry_with(wait=wait_none())
+    with capture_logs() as logs:
+        workflow = run(
+            service, project, status, routing_decision=decision, execution_plan=plan
+        )
+        if fails:
+            with pytest.raises(PlanProviderUnavailableError, match="offline"):
+                await workflow
+        else:
+            await workflow
+    route.router.route_and_generate.assert_awaited_once()
+    broken.assert_called_once()
+    assert persist.await_args.kwargs["event_type"] == (
+        "run.failed" if fails else "run.succeeded"
+    )
+    warning = next(entry for entry in logs if entry.get("error_type") == "ValueError")
+    assert "private prompt sentinel" not in str(warning)
+    assert not warning.get("exc_info") and warning["log_level"] != "exception"

@@ -1,11 +1,35 @@
 import json
 
+import pytest
+
 from src.core.generation_record import GenerationObserver, GenerationRecord
 
 
-def test_payload_round_trips_and_stamps_workflow_attempts():
-    observer = GenerationObserver()
-    record = GenerationRecord(
+@pytest.mark.parametrize(
+    ("key", "invalid"),
+    [
+        ("seed", 2**31),
+        ("seed", True),
+        ("temperature", float("nan")),
+        ("top_p", 1.1),
+        ("reasoning_effort", "private prompt"),
+        ("model_requested", "a" * 300),
+        ("generation_id", "private prompt"),
+        ("finish_reason", "private prompt"),
+        ("upstream_cache_hit", 1),
+    ],
+)
+def test_malformed_optional_field_is_null(record, key, invalid):
+    fields = record.model_dump()
+    fields[key] = invalid
+    record = GenerationRecord.model_validate(fields)
+    assert record.model_dump()[key] is None
+    assert record.call_id == "first"
+
+
+@pytest.fixture
+def record():
+    return GenerationRecord(
         call_id="first",
         seed=7,
         strict=True,
@@ -21,6 +45,10 @@ def test_payload_round_trips_and_stamps_workflow_attempts():
         prompt_sha256="a" * 64,
         finish_reason="stop",
     )
+
+
+def test_payload_round_trips_and_stamps_workflow_attempts(record):
+    observer = GenerationObserver()
     observer.record(record)
     observer.start_attempt(2)
     observer.record(record.model_copy(update={"call_id": "second"}))

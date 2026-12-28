@@ -51,7 +51,7 @@ from src.core.budget import (
 )
 from src.core.config import settings
 from src.core.evaluation.events import EXPERIMENT_OUTCOME_DESTINATION
-from src.core.generation_record import GenerationObserver
+from src.core.generation_record import GenerationObserver, ObserverFailureBoundary
 from src.core.observability import (
     run_cancellation_delay_seconds,
     run_ownership_expired_total,
@@ -3697,7 +3697,8 @@ class DirectExecutionService:
         ledger = execution_status._budget_ledger
         enriched = dict(fields)
         if execution_status._generation_observer is not None:
-            enriched["generation"] = execution_status._generation_observer.payload()
+            with ObserverFailureBoundary():
+                enriched["generation"] = execution_status._generation_observer.payload()
         if execution_status.verification_rounds:
             enriched["verification_rounds"] = _journalable_value(
                 redact(execution_status.verification_rounds)
@@ -3737,9 +3738,10 @@ class DirectExecutionService:
 
         try:
             if execution_status._generation_observer is not None:
-                execution_status._generation_observer.start_attempt(
-                    execution_status.retry_count + 1
-                )
+                with ObserverFailureBoundary():
+                    execution_status._generation_observer.start_attempt(
+                        execution_status.retry_count + 1
+                    )
             # Persist the durable transition before flipping the in-memory
             # flag other code (including every caller polling
             # ``active_executions``) treats as observable truth — otherwise a

@@ -1,6 +1,119 @@
+import json
+from unittest.mock import AsyncMock
+
+import httpx
 import pytest
 
 from src.ai_brain.providers.base_provider import ModelRequest
+from src.ai_brain.providers.deepseek_provider import DeepSeekProvider
+from src.ai_brain.providers.model_router import ModelRouter
+from src.core.generation_record import GenerationObserver
+from src.services.model_invocation import ModelInvocationContext, invoke_model
+
+
+@pytest.mark.parametrize("adapter", ["openrouter", "deepseek"])
+async def test_generation_record_seed_matches_http_body(
+    adapter, openrouter_wire, monkeypatch
+):
+    def reply(request):
+        openrouter_wire.payloads.append(json.loads(request.content))
+        return httpx.Response(200, json=openrouter_wire.chat)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as client:
+        provider = openrouter_wire.provider
+        model = "deepseek/deepseek-chat"
+        if adapter == "deepseek":
+            provider = DeepSeekProvider({"api_key": "test"})
+            provider.client = client
+            model = "deepseek-v3"
+        else:
+            build = provider._build_request_payload
+            monkeypatch.setattr(
+                provider,
+                "_build_request_payload",
+                lambda *args: {**build(*args), "seed": 42},
+            )
+        observer = GenerationObserver()
+        request = ModelRequest(prompt="p", seed=41)
+        result = await invoke_model(
+            ModelInvocationContext(observer=observer),
+            lambda _: provider.generate(request, model),
+            estimated_tokens=1,
+            price=None,
+            request=request,
+        )
+    assert result.succeeded
+    [body] = openrouter_wire.payloads
+    [record] = observer.payload()["records"]
+    assert record["seed"] == body.get("seed")
+
+
+async def test_local_openrouter_validation_has_no_generation_record(openrouter_wire):
+    router = ModelRouter({})
+    router.registry.providers["openrouter"] = openrouter_wire.provider
+    decision = {
+        "primary_model": {"provider": "openrouter", "name": "deepseek/deepseek-chat"}
+    }
+    request = ModelRequest(prompt="p", max_tokens=8001, generation_strict=True)
+    observer = GenerationObserver()
+    result = await invoke_model(
+        ModelInvocationContext(observer=observer),
+        lambda _: router.route_and_generate(request, decision),
+        estimated_tokens=1,
+        price=None,
+        request=request,
+    )
+    assert not result.succeeded and not openrouter_wire.payloads
+    assert observer.payload()["records"] == []
+
+
+async def test_routing_error_before_adapter_selection_is_unsent(monkeypatch):
+    router = ModelRouter({})
+    monkeypatch.setattr(
+        router, "_make_routing_decision", AsyncMock(side_effect=ValueError("no route"))
+    )
+    request = ModelRequest(prompt="p")
+    observer = GenerationObserver()
+    result = await invoke_model(
+        ModelInvocationContext(observer=observer),
+        lambda _: router.route_and_generate(request),
+        estimated_tokens=1,
+        price=None,
+        request=request,
+    )
+    assert not result.succeeded
+    assert observer.payload()["records"] == []
+
+
+@pytest.mark.parametrize(
+    "contacted", [False, True], ids=["missing-key", "empty-response"]
+)
+async def test_failed_route_keeps_dispatch_evidence(openrouter_wire, contacted):
+    router = ModelRouter({})
+    provider = openrouter_wire.provider
+    router.registry.providers["openrouter"] = provider
+    await provider.ensure_configuration_loaded()
+    if not contacted:
+        provider.api_key = None
+    openrouter_wire.chat.pop("usage")
+    openrouter_wire.chat["choices"][0]["message"]["content"] = None
+    decision = {
+        "primary_model": {"provider": "openrouter", "name": "deepseek/deepseek-chat"}
+    }
+    request = ModelRequest(prompt="p", seed=17)
+    observer = GenerationObserver()
+    result = await invoke_model(
+        ModelInvocationContext(observer=observer),
+        lambda _: router.route_and_generate(request, decision),
+        estimated_tokens=1,
+        price=None,
+        request=request,
+    )
+    assert not result.succeeded
+    assert [r["seed"] for r in observer.payload()["records"]] == [
+        body["seed"] for body in openrouter_wire.payloads
+    ]
+    assert len(openrouter_wire.payloads) == int(contacted)
 
 
 @pytest.mark.parametrize("seed", [0, None], ids=["seed-set", "seed-unset"])

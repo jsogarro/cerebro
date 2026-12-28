@@ -20,7 +20,9 @@ from .base_provider import (
     ProviderHttpError,
     ResponseFormat,
     log_sanitized_provider_error,
+    mark_provider_dispatch,
     resolve_reported_usage,
+    track_provider_dispatch,
 )
 
 logger = get_logger(__name__)
@@ -134,6 +136,7 @@ class DeepSeekProvider(BaseProvider):
         cost: Any = spec.get("cost_per_1k_tokens", 0.002)
         return float(cost)
 
+    @track_provider_dispatch
     async def generate(
         self, request: ModelRequest, model_name: str | None = None
     ) -> ModelResponse:
@@ -281,6 +284,7 @@ class DeepSeekProvider(BaseProvider):
         if not self.client:
             raise ValueError("HTTP client not initialized")
 
+        mark_provider_dispatch(payload.get("seed"))
         response = await self.client.post(
             f"{self.api_endpoint}/chat/completions",
             headers=self._get_headers(),

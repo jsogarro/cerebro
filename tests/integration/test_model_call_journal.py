@@ -26,7 +26,9 @@ from sqlalchemy.ext.asyncio import (
 )
 from testcontainers.postgres import PostgresContainer
 
+from src.ai_brain.providers.base_provider import ModelRequest, ModelResponse
 from src.core.budget import BudgetDimension, BudgetExceededError
+from src.core.generation_record import GenerationObserver
 from src.models.db.base import Base
 from src.models.db.model_call_reservation import ModelCallReservation
 from src.repositories.model_call_reservation_repository import (
@@ -34,6 +36,11 @@ from src.repositories.model_call_reservation_repository import (
     ModelCallReservationRepository,
     OwnerBudget,
     OwnerLostError,
+)
+from src.services.model_invocation import (
+    CallPrice,
+    ModelInvocationContext,
+    invoke_model,
 )
 from tests.integration.container_lifecycle import managed_postgres_container
 
@@ -279,6 +286,47 @@ async def test_concurrent_reservations_cannot_spend_the_same_remainder(
     assert len(admitted) == 2 and len(refused) == 3
     totals = await _repo(factory, owner).totals()
     assert totals.open_tokens == 800
+
+
+async def test_generation_record_matches_durable_settlement(
+    engine: AsyncEngine, factory: Callable[[], AsyncSession]
+) -> None:
+    observer = GenerationObserver()
+    ctx = ModelInvocationContext(
+        journal=_repo(factory, await _owner(engine)), observer=observer, fencing_token=7
+    )
+    observer.start_attempt(2)
+
+    async def provider(_remaining: float | None) -> ModelResponse:
+        observer.start_attempt(3)
+        return ModelResponse(
+            request_id="r",
+            content="answer",
+            total_tokens=12,
+            cost_estimate=0.01,
+            metadata={"model_observed": []},
+        )
+
+    await invoke_model(
+        ctx,
+        provider,
+        request=ModelRequest(prompt="p"),
+        estimated_tokens=20,
+        price=CallPrice(Decimal("0.1"), DIGEST),
+    )
+    [record] = observer.payload()["records"]
+    assert record["attempt"] == 2 and record["model_observed"] is None
+    async with engine.connect() as conn:
+        row = (
+            await conn.execute(
+                text(
+                    "SELECT settlement_state, actual_tokens FROM "
+                    "model_call_reservations WHERE call_id=:id"
+                ),
+                {"id": record["call_id"]},
+            )
+        ).one()
+        assert tuple(row) == ("settled_known", 12)
 
 
 async def test_a_call_settles_exactly_once(

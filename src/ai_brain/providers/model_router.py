@@ -32,7 +32,9 @@ from .base_provider import (
     ModelResponse,
     ProviderHealthStatus,
     log_sanitized_provider_error,
+    mark_provider_dispatch,
     sanitize_provider_error,
+    track_provider_dispatch,
 )
 
 logger = get_logger(__name__)
@@ -154,6 +156,7 @@ class ModelRouter:
                     exc_info=True,
                 )
 
+    @track_provider_dispatch
     async def route_and_generate(
         self, request: ModelRequest, routing_decision: dict[str, Any] | None = None
     ) -> ModelResponse:
@@ -247,11 +250,6 @@ class ModelRouter:
                         or "Response contained no text content"
                     )
                 return billed_failure
-            if refusal is not None:
-                refusal.request_unsent = dispatch_count == 0
-                return refusal
-            return self._create_failure_response(request, "All providers failed")
-
         except _RouterStateError as e:
             logger.warning("routing_unavailable", error=str(e))
             response = self._create_failure_response(
@@ -264,6 +262,7 @@ class ModelRouter:
                 logger, "Routing failed", "router", e
             )
             return self._create_failure_response(request, safe_error)
+        return refusal or self._create_failure_response(request, "All providers failed")
 
     async def _try_provider(
         self, request: ModelRequest, provider_name: str, model_name: str
@@ -287,6 +286,8 @@ class ModelRouter:
             raise _RouterStateError(f"Provider {provider_name} is unhealthy")
 
         response = await provider.generate(request, model_name)
+        if not response.request_unsent:
+            mark_provider_dispatch(response.seed_sent)
 
         self._record_outcome(provider_name, response)
 

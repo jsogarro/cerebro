@@ -45,17 +45,21 @@ Journal write failures after the call (`SQLAlchemyError`, `OSError`) are logged 
 
 ## Telemetry
 
-For routed research calls, the observer records the final request’s prompt SHA-256,
-seed, strictness, cache bypass, sampling parameters, reasoning effort and requested
-model. After settlement it joins these fields to the finish reason and the provider
-metadata using the journal’s `call_id`. Missing upstream metadata stays null.
+For routed research calls and direct Gemini text and structured calls, the observer
+records the assembled prompt’s SHA-256, strictness, cache bypass, sampling
+parameters, reasoning effort and requested model. The seed comes from the provider
+payload and is null when omitted. Recording shares the cancellation shield with
+settlement and uses the journal’s `call_id`. Missing or malformed optional
+metadata stays null. An unrecognized finish-reason token is recorded as `unknown`.
 Calls that raise or are refused before dispatch produce no generation record.
 
 The terminal event’s optional `generation` object holds the final workflow
 `attempt` (starting at 1), `records` and `truncated`. Each record carries its
-workflow attempt. The observer retains the first 200 records across retries and
+workflow attempt at call start. The observer retains the first 200 records across retries and
 sets `truncated` on overflow. Prompt and response text are excluded. Token counts
-and cost remain in the usage and journal data.
+and cost remain in the usage and journal data. Observer failures preserve the call
+and workflow outcomes. If generation payload export fails, the terminal event omits
+`generation`.
 
 For durable research runs, `DirectExecutionService._invocation_context_entry` sets `trace_parent` with `run_trace_id(run_id)` (the first 32 hex characters of the SHA-256 of the run id when `LANGFUSE_ENABLED=true`, else `None`); in-memory runs have no journal and leave `trace_parent` as `None`. With a `trace_parent` and a Langfuse client, each real attempt opens one `model_call` generation observation under that trace and ends it on every exit, including cancellation. The observation carries the call id, attempt number, estimated tokens, outcome, provider, model, finish reason, usage certainty, request id and, when reported, token usage and cost. It never carries prompts, response text or provider error text. A missing parent, a disabled client or a failing backend (an HTTP, OS, value, attribute or runtime error from the span call) yields no span and changes no result, usage or journal write; any other exception from a span call propagates. See [security, audit and observability](12-security-audit-observability.md#tracing).
 
