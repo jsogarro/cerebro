@@ -1,4 +1,4 @@
-"""Outbox handler that runs the registered evaluators after a run succeeds.
+"""Run registered evaluators for succeeded runs and explicit evaluation requests.
 
 The relay connects as the maintenance role, which has no policy on
 ``agent_evaluation_results``. Everything the evaluators read or write therefore
@@ -10,15 +10,18 @@ cannot affect the run: the run, its events and its report were committed before
 this row was ever claimed, and nothing here writes to them.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import AbstractAsyncContextManager
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog import get_logger
 
 from src.core.contracts import EvaluationStatus
-from src.core.evaluation.dispatcher import EvaluationDispatcher
-from src.core.evaluation.events import EVALUATION_TRIGGER_EVENT
+from src.core.evaluation.dispatcher import EvaluationDispatcher, RecordedHook
+from src.core.evaluation.events import (
+    EVALUATION_REQUESTED_EVENT,
+    EVALUATION_TRIGGER_EVENT,
+)
 from src.core.evaluation.registry import EvaluatorRegistry
 from src.models.db.run_event import AgentRunEventOutbox
 from src.models.db.session import tenant_session
@@ -37,13 +40,22 @@ class EvaluationOutboxHandler:
         *,
         session_factory: Callable[[], AsyncSession],
         registry: EvaluatorRegistry,
+        recorded_hooks: Sequence[RecordedHook] = (),
     ) -> None:
         self._session_factory = session_factory
         self._registry = registry
+        self.recorded_hooks = recorded_hooks
 
     async def __call__(self, row: AgentRunEventOutbox) -> bool:
         envelope = row.payload or {}
-        if envelope.get("event_type") != EVALUATION_TRIGGER_EVENT:
+        event_type = envelope.get("event_type")
+        trigger = EVALUATION_TRIGGER_EVENT
+        evaluator_ids = None
+        if event_type == EVALUATION_REQUESTED_EVENT:
+            payload = envelope["payload"]
+            trigger = payload["trigger"]
+            evaluator_ids = payload.get("evaluator_ids")
+        elif event_type != EVALUATION_TRIGGER_EVENT:
             return True
         if row.organization_id is None:
             return False
@@ -60,11 +72,13 @@ class EvaluationOutboxHandler:
         dispatcher = EvaluationDispatcher(
             session_factory=scoped,
             registry=self._registry,
+            recorded_hooks=self.recorded_hooks,
         )
         await dispatcher.evaluate_run(
             run_id=row.run_id,
             organization_id=organization,
-            trigger=EVALUATION_TRIGGER_EVENT,
+            trigger=trigger,
+            evaluator_ids=evaluator_ids,
             artifact_id=reports[-1].artifact_id if reports else None,
         )
         # The dispatcher records an evaluator failure as an ``error`` row rather
@@ -74,7 +88,7 @@ class EvaluationOutboxHandler:
             rows = await EvaluationResultRepository(session).list_evaluations_for_run(
                 row.run_id,
                 organization_id=organization,
-                trigger=EVALUATION_TRIGGER_EVENT,
+                trigger=trigger,
                 limit=10_000,
             )
         done = {
@@ -85,4 +99,5 @@ class EvaluationOutboxHandler:
         return all(
             (e.evaluator_id, e.evaluator_version) in done
             for e in self._registry.evaluators()
+            if evaluator_ids is None or e.evaluator_id in evaluator_ids
         )

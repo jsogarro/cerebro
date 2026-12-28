@@ -30,12 +30,14 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.sql.elements import ColumnElement
 from structlog import get_logger
 
 from src.api.services.event_publisher import EventPublisher
 from src.api.websocket.run_stream import RunStreamHub, run_stream_hub
 from src.core.evaluation.events import (
     ADAPTIVE_OUTCOME_DESTINATION,
+    BUILTIN_OUTBOX_DESTINATIONS,
     EXPERIMENT_OUTCOME_DESTINATION,
 )
 from src.core.observability import outbox_dead_lettered_total, outbox_rows
@@ -49,7 +51,6 @@ logger = get_logger()
 _HANDLER_FAILURES = (TimeoutError, SQLAlchemyError, OSError)
 
 _MAX_BACKOFF_SECONDS = 300
-_BUILTIN_DESTINATIONS = frozenset({"redis", "websocket"})
 # Destination names are stored in a 100-char column and echoed into logs and
 # idempotency keys, so a registered name is held to a short, lowercase token.
 _DESTINATION_NAME = re.compile(r"[a-z][a-z0-9_.-]{0,63}")
@@ -61,16 +62,18 @@ _DEFAULT_CLAIM_LEASE_SECONDS = 60.0
 _DEFAULT_HANDLER_TIMEOUT_SECONDS = 20.0
 
 
+def valid_destination_name(name: str) -> bool:
+    return (
+        name not in BUILTIN_OUTBOX_DESTINATIONS
+        and _DESTINATION_NAME.fullmatch(name) is not None
+    )
+
+
 class OutboxRelay:
     """Polls ``agent_run_event_outbox`` and delivers claimable rows.
 
-    Assumes a single relay instance per process. Concurrent relay instances
-    across processes would race on claiming the same rows without corrupting
-    data (claims are an atomic ``UPDATE ... WHERE status IN (...)``), but
-    could both attempt delivery of the same row before either commits its
-    claim — acceptable under at-least-once delivery, but not something this
-    packet tunes for throughput. Multi-instance coordination (e.g. claiming
-    with ``SKIP LOCKED``) is future work, not a correctness requirement here.
+    The main and long-handler relays have disjoint destinations. Each claim
+    rechecks eligibility in the UPDATE and each finalization checks ownership.
 
     A claim is a *lease*, not a permanent assignment: a row left ``in_flight``
     by a relay that died mid-batch becomes claimable again once
@@ -106,6 +109,8 @@ class OutboxRelay:
         claim_lease_seconds: float = _DEFAULT_CLAIM_LEASE_SECONDS,
         stream_hub: RunStreamHub | None = None,
         handlers: Mapping[str, OutboxHandler] | None = None,
+        destinations: frozenset[str] | None = None,
+        excluded_destinations: frozenset[str] = frozenset(),
         handler_timeout_seconds: float = _DEFAULT_HANDLER_TIMEOUT_SECONDS,
     ) -> None:
         """``handlers`` maps extra destination names to async delivery callables.
@@ -115,9 +120,15 @@ class OutboxRelay:
         dead-letter path, so a broken handler can only ever delay its own rows.
         """
         for name in handlers or {}:
-            if name in _BUILTIN_DESTINATIONS or not _DESTINATION_NAME.fullmatch(name):
+            if not valid_destination_name(name):
                 raise ValueError(f"invalid outbox destination name {name!r}")
+        if destinations and destinations & excluded_destinations:
+            raise ValueError("included and excluded destinations overlap")
+        if handlers and handler_timeout_seconds >= claim_lease_seconds:
+            raise ValueError("handler timeout must be shorter than the claim lease")
         self.handlers = dict(handlers or {})
+        self.destinations = destinations
+        self.excluded_destinations = excluded_destinations
         self.handler_timeout_seconds = handler_timeout_seconds
         self._handler_errors: dict[int, str] = {}
         self.session_factory = session_factory
@@ -240,6 +251,16 @@ class OutboxRelay:
                 organization_id=row.organization_id, run_id=row.run_id
             )
 
+    def _destination_filters(self) -> list[ColumnElement[bool]]:
+        filters: list[ColumnElement[bool]] = []
+        if self.destinations is not None:
+            filters.append(AgentRunEventOutbox.destination.in_(self.destinations))
+        if self.excluded_destinations:
+            filters.append(
+                AgentRunEventOutbox.destination.not_in(self.excluded_destinations)
+            )
+        return filters
+
     async def _claim_batch(self, session: AsyncSession) -> list[AgentRunEventOutbox]:
         """Atomically move claimable rows to ``in_flight`` and return them.
 
@@ -262,6 +283,7 @@ class OutboxRelay:
         now = datetime.now(UTC)
         lease_expires_before = now - timedelta(seconds=self.claim_lease_seconds)
         claimable = and_(
+            *self._destination_filters(),
             # A row that has already used up its allotted attempts is
             # dead-lettered by ``_finalize`` (see there) and must never be
             # claimed again, whether it is sitting ``failed`` or was abandoned
@@ -395,6 +417,7 @@ class OutboxRelay:
         now = datetime.now(UTC)
         lease_expires_before = now - timedelta(seconds=self.claim_lease_seconds)
         abandoned_at_ceiling = and_(
+            *self._destination_filters(),
             AgentRunEventOutbox.status == EventDeliveryStatus.IN_FLIGHT.value,
             AgentRunEventOutbox.attempts >= self.max_attempts,
             or_(
@@ -442,50 +465,56 @@ class OutboxRelay:
             f"(max_attempts={self.max_attempts}): {error}"
         )
 
+    def _delivery_error(self, row: AgentRunEventOutbox, raised: str | None) -> str:
+        if row.destination == "redis":
+            return "redis publish unavailable or failed"
+        if row.destination == "websocket":
+            return "stream row has no organization to notify"
+        if row.destination in self.handlers:
+            return (
+                f"handler raised {raised}"
+                if raised
+                else f"handler for {row.destination!r} reported failure"
+            )
+        return f"unknown destination {row.destination!r}"
+
     async def _finalize(
         self, session: AsyncSession, row: AgentRunEventOutbox, *, delivered: bool
     ) -> None:
         now = datetime.now(UTC)
         raised = self._handler_errors.pop(row.id, None)
+        dead_letter = not delivered and row.attempts >= self.max_attempts
+        statement = update(AgentRunEventOutbox).where(
+            AgentRunEventOutbox.id == row.id,
+            AgentRunEventOutbox.claimed_by == self.worker_id,
+            AgentRunEventOutbox.status == EventDeliveryStatus.IN_FLIGHT.value,
+        )
         if delivered:
-            await session.execute(
-                update(AgentRunEventOutbox)
-                .where(AgentRunEventOutbox.id == row.id)
-                .values(status=EventDeliveryStatus.DELIVERED.value, delivered_at=now)
-            )
-            return
-        if row.destination == "redis":
-            error = "redis publish unavailable or failed"
-        elif row.destination == "websocket":
-            error = "stream row has no organization to notify"
-        elif row.destination in self.handlers:
-            error = (
-                f"handler raised {raised}"
-                if raised
-                else f"handler for {row.destination!r} reported failure"
+            statement = statement.values(
+                status=EventDeliveryStatus.DELIVERED.value, delivered_at=now
             )
         else:
-            error = f"unknown destination {row.destination!r}"
-        if row.attempts >= self.max_attempts:
-            # Dead-letter: an explicit, observable terminal state built out
-            # of existing columns rather than a new status value or column.
-            # ``status`` stays the already-permitted ``failed`` (the DB
-            # CHECK constraint on this table only allows the four values
-            # frozen in the Wave 3 migration), and ``_claim_batch``'s
-            # ``attempts < max_attempts`` bound means this row can never be
-            # claimed again — no dead-letter queue, no give-up before this,
-            # just permanent silent retries against a ceiling that was
-            # configured but never enforced.
-            await session.execute(
-                update(AgentRunEventOutbox)
-                .where(AgentRunEventOutbox.id == row.id)
-                .values(
-                    status=EventDeliveryStatus.FAILED.value,
-                    last_error=self._dead_letter_message(
-                        attempts=row.attempts, error=error
-                    ),
+            error = self._delivery_error(row, raised)
+            if dead_letter:
+                error = self._dead_letter_message(attempts=row.attempts, error=error)
+            else:
+                delay = min(2**row.attempts, _MAX_BACKOFF_SECONDS)
+                statement = statement.values(
+                    available_at=now + timedelta(seconds=delay)
                 )
+            statement = statement.values(
+                status=EventDeliveryStatus.FAILED.value, last_error=error
             )
+
+        updated = await session.execute(statement.returning(AgentRunEventOutbox.id))
+        if updated.scalar_one_or_none() is None:
+            logger.warning(
+                "outbox_relay_finalize_lost_claim",
+                event_id=row.event_id,
+                destination=row.destination,
+            )
+            return
+        if dead_letter:
             outbox_dead_lettered_total.inc()
             logger.error(
                 "outbox_relay_dead_lettered",
@@ -495,17 +524,43 @@ class OutboxRelay:
                 attempts=row.attempts,
                 max_attempts=self.max_attempts,
             )
-            return
-        backoff_seconds = min(2**row.attempts, _MAX_BACKOFF_SECONDS)
-        await session.execute(
-            update(AgentRunEventOutbox)
-            .where(AgentRunEventOutbox.id == row.id)
-            .values(
-                status=EventDeliveryStatus.FAILED.value,
-                available_at=now + timedelta(seconds=backoff_seconds),
-                last_error=error,
-            )
-        )
 
 
-__all__ = ["OutboxRelay"]
+def build_outbox_relays(
+    *,
+    session_factory: async_sessionmaker[AsyncSession],
+    event_publisher: EventPublisher,
+    handlers: Mapping[str, OutboxHandler],
+    long_handlers: Mapping[str, OutboxHandler],
+    handler_timeout_seconds: float,
+    poll_interval_seconds: float = 1.0,
+    long_claim_lease_seconds: float = 300.0,
+    long_handler_timeout_seconds: float = 240.0,
+) -> tuple[OutboxRelay, ...]:
+    if handlers.keys() & long_handlers.keys():
+        raise ValueError("main and long handler destinations overlap")
+    long_names = frozenset(long_handlers)
+    main = OutboxRelay(
+        session_factory=session_factory,
+        event_publisher=event_publisher,
+        handlers=handlers,
+        excluded_destinations=long_names,
+        handler_timeout_seconds=handler_timeout_seconds,
+        poll_interval_seconds=poll_interval_seconds,
+    )
+    if not long_handlers:
+        return (main,)
+    long = OutboxRelay(
+        session_factory=session_factory,
+        event_publisher=event_publisher,
+        handlers=long_handlers,
+        destinations=long_names,
+        batch_size=1,
+        claim_lease_seconds=long_claim_lease_seconds,
+        handler_timeout_seconds=long_handler_timeout_seconds,
+        poll_interval_seconds=poll_interval_seconds,
+    )
+    return main, long
+
+
+__all__ = ["OutboxRelay", "build_outbox_relays", "valid_destination_name"]
