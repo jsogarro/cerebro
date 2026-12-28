@@ -920,11 +920,6 @@ async def test_changed_prompt_source_and_evaluator_invalidate_pinned_results(
     svc_prompt: DirectExecutionService | None = None
     try:
         with monkeypatch.context() as mp:
-            mp.setitem(
-                agent_prompts_module.AGENT_PROMPT_TEMPLATE_METADATA,
-                "literature_review",
-                {"template": "generate_literature_agent_prompt", "version": "2.0.0"},
-            )
             mp.setattr(
                 agent_prompts_module,
                 "generate_literature_agent_prompt",
@@ -958,9 +953,9 @@ async def test_changed_prompt_source_and_evaluator_invalidate_pinned_results(
     new_prompt_digest = pinned_prompt.content_hash_of(
         PinnedComponentKind.PROMPT, expected_pin.component_id
     )
-    assert new_prompt_version == "2.0.0"
-    assert new_prompt_version != base_prompt_version
     assert new_prompt_digest is not None
+    assert new_prompt_version == new_prompt_digest[:12]
+    assert new_prompt_version != base_prompt_version
     assert new_prompt_digest != base_prompt_digest
     summary_prompt = _normalize_run_summary(rec_prompt)
     assert summary_prompt["report_sha256"] != summary_base["report_sha256"]

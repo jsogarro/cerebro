@@ -8,6 +8,7 @@ from src.core.tools.secrets import MappingSecretProvider
 from src.models.report import Report, ReportConfiguration
 from src.services.prompts.agent_prompts import (
     AGENT_PROMPT_TEMPLATE_METADATA,
+    get_agent_prompt_pin,
     get_agent_prompt_version,
 )
 from src.services.report_config import ReportSettings
@@ -84,9 +85,9 @@ def test_agent_prompt_templates_expose_versions() -> None:
 
     assert expected_agents <= set(AGENT_PROMPT_TEMPLATE_METADATA)
     for agent_type in expected_agents:
-        metadata = AGENT_PROMPT_TEMPLATE_METADATA[agent_type]
-        assert metadata["version"]
-        assert get_agent_prompt_version(agent_type) == metadata["version"]
+        pin = get_agent_prompt_pin(agent_type)
+        assert pin and pin.content_sha256
+        assert get_agent_prompt_version(agent_type) == pin.content_sha256[:12]
 
 
 def test_agent_execution_metadata_tracks_prompt_version() -> None:

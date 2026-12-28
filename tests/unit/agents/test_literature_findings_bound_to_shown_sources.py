@@ -404,7 +404,9 @@ async def test_planted_ref_injection_rejected_and_data_rule_wraps_block() -> Non
 
     result = await agent.execute(_task())
 
-    assert get_agent_prompt_version("literature_review") == "1.2.0"
+    pin = get_agent_prompt_pin("literature_review")
+    assert pin and pin.content_sha256
+    assert get_agent_prompt_version("literature_review") == pin.content_sha256[:12]
     assert result.status == "success"
     assert result.output["key_findings"] == ["Real finding."]
     assert result.output["ungrounded_findings"] == [

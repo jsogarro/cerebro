@@ -12,6 +12,7 @@ from structlog import get_logger
 from src.agents.llm_worker_base import LLMWorkerAgentBase
 from src.agents.models import AgentResult, AgentTask
 from src.core.constants import LONG_TERM_CACHE_TTL
+from src.services.prompts import agent_prompts
 
 logger = get_logger()
 
@@ -147,9 +148,4 @@ class MethodologyAgent(LLMWorkerAgentBase):
         return hashlib.md5(key_string.encode()).hexdigest()
 
     def _build_prompt(self, input_data: dict[str, Any]) -> str:  # type: ignore[override]
-        """Build prompt for Gemini."""
-        return f"""Design a research methodology for: {input_data.get("research_question")}
-        Type: {input_data.get("research_type", "mixed")}
-        Scope: {input_data.get("scope", "general")}
-        
-        Provide methodology recommendations in JSON format."""
+        return agent_prompts.build_methodology_worker_prompt(input_data)
