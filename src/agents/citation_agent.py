@@ -42,6 +42,7 @@ from src.core.acquisition.doi import is_valid_doi, titles_match
 from src.core.budget import BudgetExceededError
 from src.core.constants import LONG_TERM_CACHE_TTL
 from src.core.contracts.generation import GenerationPolicyUnsupportedError
+from src.services.prompts import agent_prompts
 
 logger = get_logger()
 
@@ -399,13 +400,7 @@ class CitationAgent(LLMWorkerAgentBase):
         ).hexdigest()
 
     def _build_prompt(self, sources: list[dict[str, Any]], style: str) -> str:  # type: ignore[override]
-        """Build prompt for Gemini."""
-        sources_text = orjson.dumps(sources, option=orjson.OPT_INDENT_2).decode()
-        return f"""Format the following sources according to {style} citation style:
-
-        {sources_text}
-
-        Provide formatted citations and bibliography in JSON format."""
+        return agent_prompts.build_citation_worker_prompt(sources, style)
 
     def _format_author_list(self, source: dict[str, Any]) -> str:
         """Format author list from source data."""
@@ -537,15 +532,7 @@ class CitationAgent(LLMWorkerAgentBase):
         """
         from src.agents.schemas import CitationSchema
 
-        prompt = f"""Format the following academic sources in {style} citation style:
-
-Sources:
-{orjson.dumps(sources, option=orjson.OPT_INDENT_2).decode()}
-
-Format each source as a complete {style} citation with proper formatting.
-Include all available metadata (authors, year, title, journal, DOI).
-
-Return formatted citations as structured JSON."""
+        prompt = self._build_prompt(sources, style)
 
         try:
             result = await self._generate_structured_with_routing(

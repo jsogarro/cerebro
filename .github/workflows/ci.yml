@@ -80,6 +80,8 @@ jobs:
     
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -111,6 +113,7 @@ jobs:
 
       - name: Run tests with coverage
         env:
+          LLM_RATCHET_BASE: ${{ github.event.pull_request.base.sha || github.event.before || 'HEAD^' }}
           DATABASE_URL: postgresql://test:test@localhost:5432/research_test
           REDIS_URL: redis://localhost:6379
         run: |

@@ -94,7 +94,10 @@ from src.repositories.run_config_snapshot_repository import (
     hash_configuration,
 )
 from src.repositories.run_lifecycle_repository import RunLifecycleRepository
-from src.services.prompts.agent_prompts import get_agent_prompt_pin
+from src.services.prompts.agent_prompts import (
+    get_agent_prompt_pin,
+    get_tool_call_instructions_pin,
+)
 from tests.integration.crash_fixtures import make_binding
 
 ORG_A = "00000000-0000-0000-0000-0000000000aa"
@@ -262,8 +265,8 @@ async def test_clean_launch_commits_snapshot_with_g26_prompt_pins_and_dispatches
 
         expected_pin = get_agent_prompt_pin("literature_review")
         assert expected_pin is not None
-        assert expected_pin.version == "1.2.0"
         assert expected_pin.content_sha256 is not None
+        assert expected_pin.version == expected_pin.content_sha256[:12]
 
         async with sqlite_factory() as session:
             snapshot = await RunConfigSnapshotRepository(session).get_by_run(
@@ -275,7 +278,7 @@ async def test_clean_launch_commits_snapshot_with_g26_prompt_pins_and_dispatches
             pinned = PinnedVersions.model_validate(snapshot.pinned_versions)
             assert (
                 pinned.version_of(PinnedComponentKind.PROMPT, expected_pin.component_id)
-                == "1.2.0"
+                == expected_pin.version
             )
             assert (
                 pinned.content_hash_of(
@@ -283,8 +286,16 @@ async def test_clean_launch_commits_snapshot_with_g26_prompt_pins_and_dispatches
                 )
                 == expected_pin.content_sha256
             )
+            verifier_pin = get_agent_prompt_pin("verification")
+            assert verifier_pin is not None
+            expected_pins = (
+                expected_pin,
+                verifier_pin,
+                get_tool_call_instructions_pin(),
+            )
+            assert pinned.components == expected_pins
             assert snapshot.configuration["prompt_pins"] == [
-                expected_pin.model_dump(mode="json")
+                pin.model_dump(mode="json") for pin in expected_pins
             ]
             assert snapshot.configuration["launch"] == {
                 "launch_digest": result.launch_digest,

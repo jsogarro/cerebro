@@ -2,7 +2,7 @@
 
 A lightweight ``BaseAgent`` scaffold for domain worker agents that reason over
 the query (and any prior-stage context) with the Gemini service. Subclasses set
-``agent_type`` and implement ``_build_prompt``. No external data sources.
+``agent_type`` and register a prompt template. No external data sources.
 
 Workers may request an internal tool only with the exact JSON envelope described
 by :data:`TOOL_CALL_RESPONSE_INSTRUCTIONS`. Anything else is ordinary model
@@ -72,8 +72,10 @@ from src.services.model_invocation import (
     price_digest,
 )
 from src.services.prompts.agent_prompts import (
+    TOOL_CALL_RESPONSE_INSTRUCTIONS,
     bind_agent_prompt,
     build_prompt_identity_verifier,
+    render_agent_prompt,
     render_agent_prompt_with_source,
 )
 
@@ -84,18 +86,6 @@ if TYPE_CHECKING:
 
 MAX_TOOL_MODEL_TURNS: Final[int] = 2
 """Maximum model turns for one worker execution that enters the tool loop."""
-
-TOOL_CALL_RESPONSE_INSTRUCTIONS: Final[str] = """Tool-call response contract:
-To request a listed tool, respond with exactly one JSON object of this shape:
-{"tool_call":{"name":"tool_name","arguments":{}}}
-The top-level object must contain only ``tool_call``. The ``tool_call`` object
-must contain only ``name`` and ``arguments``; ``name`` is a non-empty string and
-``arguments`` is a JSON object. Do not use markdown fences or surrounding text.
-If no tool is needed, respond with ordinary text instead of JSON. Only one tool
-call is allowed; after a tool result, provide the final answer as ordinary text.
-"""
-"""The prompt-visible, strict response envelope accepted by the worker."""
-
 
 UPSTREAM_RESULTS_KEY: Final[str] = "upstream_results"
 """Runtime-owned worker input: validated outputs of direct predecessors."""
@@ -275,8 +265,8 @@ class LLMWorkerAgentBase(BaseAgent):
         return self.agent_type
 
     def _build_prompt(self, query: str, task: AgentTask) -> str:
-        """Return the agent-specific prompt. Overridden by each agent."""
-        raise NotImplementedError
+        """Render the template registered for this worker."""
+        return render_agent_prompt(self.agent_type, query, task)
 
     def _generation_params(self, task: AgentTask | None) -> GenerationPolicy:
         override = task.context.get(GENERATION_OVERRIDE_CONTEXT_KEY) if task else None
@@ -758,7 +748,7 @@ class LLMWorkerAgentBase(BaseAgent):
         """Render, assemble, bind, verify, and send a tracked worker prompt."""
         agent_type = self.get_agent_type()
         raw_prompt, rendered_template = render_agent_prompt_with_source(
-            agent_type, *prompt_args
+            agent_type, *prompt_args, builder=self._build_prompt
         )
         assembled = self._with_brief(raw_prompt, task)
         rendered = bind_agent_prompt(

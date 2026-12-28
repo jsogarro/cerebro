@@ -204,7 +204,7 @@ async def test_harvest_service_is_isolated_and_closed() -> None:
 
 def test_trial_setup_is_not_imported_by_production_code() -> None:
     root = Path(__file__).resolve().parents[3]
-    offenders = []
+    eval_imports = set()
     for path in [
         *root.joinpath("src").rglob("*.py"),
         *root.joinpath("alembic").rglob("*.py"),
@@ -219,6 +219,9 @@ def test_trial_setup_is_not_imported_by_production_code() -> None:
                 if isinstance(node, ast.Import)
                 else []
             )
-            if any(name.startswith("src.evals") for name in names):
-                offenders.append(str(path.relative_to(root)))
-    assert offenders == []
+            eval_imports.update(
+                (path.relative_to(root).as_posix(), name)
+                for name in names
+                if name.startswith("src.evals")
+            )
+    assert eval_imports == {("src/cli/commands/evals.py", "src.evals.datasets")}

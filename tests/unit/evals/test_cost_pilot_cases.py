@@ -4,6 +4,7 @@ import json
 from collections import Counter
 from pathlib import Path
 
+from src.evals.datasets import load_split
 from src.evals.trial_setup import DOMAIN_WORKERS
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -28,11 +29,8 @@ def test_cases_follow_the_approved_domain_mix() -> None:
 
 
 def test_research_cases_are_golden_queries_verbatim() -> None:
-    golden_path = ROOT / "tests" / "fixtures" / "golden_dataset.json"
-    golden = {
-        f"research-{case['id']}": case["query"]
-        for case in json.loads(golden_path.read_text(encoding="utf-8"))["cases"]
-    }
+    dataset = load_split(ROOT / "datasets/golden/manifest.json", "all")
+    golden = {f"research-{case['id']}": case["query"] for case in dataset.cases}
 
     for case in _cases():
         if case["domain"] == "research":

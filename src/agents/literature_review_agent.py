@@ -95,10 +95,10 @@ from src.core.observability import record_literature_selection
 from src.core.tools import RenderedPrompt, ToolOutcomeStatus
 from src.models.research_project import ResearchDepth
 from src.services.parsers.json_parser import parse_json_response
+from src.services.prompts import agent_prompts
 from src.services.prompts.agent_prompts import (
     get_agent_prompt_pin,
     get_agent_prompt_version,
-    render_agent_prompt,
 )
 
 logger = get_logger()
@@ -603,6 +603,9 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
     def get_agent_type(self) -> str:
         """Return the agent type identifier."""
         return "literature_review"
+
+    def _build_prompt(self, input_data: dict[str, Any]) -> str:  # type: ignore[override]
+        return agent_prompts.generate_literature_agent_prompt(input_data)
 
     async def execute(self, task: AgentTask) -> AgentResult:
         """
@@ -1593,8 +1596,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         output_reserve = self._resolve_output_reserve()
         # Render with a sentinel space so the <RETRIEVED_SOURCES> wrapper is counted too.
         wrapper_prompt = self._with_brief(
-            render_agent_prompt(
-                self.get_agent_type(),
+            self._build_prompt(
                 {
                     **input_data,
                     "found_sources": " ",

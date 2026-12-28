@@ -39,6 +39,7 @@ from src.mcp.tools.statistics_tool import (
     format_correlation_narrative,
 )
 from src.services.parsers.json_parser import parse_json_response
+from src.services.prompts import agent_prompts
 
 logger = get_logger()
 
@@ -62,6 +63,9 @@ class ComparativeAnalysisAgent(LLMWorkerAgentBase):
     def get_agent_type(self) -> str:
         """Return the agent type identifier."""
         return "comparative_analysis"
+
+    def _build_prompt(self, input_data: dict[str, Any]) -> str:  # type: ignore[override]
+        return agent_prompts.generate_comparative_agent_prompt(input_data)
 
     def _handle_insufficient_items(
         self, task: AgentTask, items: list[dict[str, Any]]
