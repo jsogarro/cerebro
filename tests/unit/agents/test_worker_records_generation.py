@@ -42,7 +42,7 @@ async def test_record_uses_the_built_request_and_response(metered):
     )
     task = _task(**{MODEL_INVOCATION_CONTEXT_KEY: ctx})
     request = ModelRequest(
-        prompt="served",
+        prompt="private query µ",
         seed=41,
         generation_strict=True,
         cache_bypass=True,
@@ -211,6 +211,11 @@ async def test_transport_retry_keeps_original_workflow_attempt():
             ("model_observed", "upstream_provider", "generation_id"),
             "PRIVATE_PROMPT_SENTINEL",
         ),
+        {
+            "model_observed": "vendor/PRIVATE_PROMPT_SENTINEL",
+            "upstream_provider": "provider-PRIVATE_PROMPT_SENTINEL",
+            "generation_id": "gen-42",
+        },
         None,
     ],
 )

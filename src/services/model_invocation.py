@@ -522,7 +522,9 @@ def _observe(
         metadata = {}
 
     def identifier(value: object) -> str | None:
-        return value if isinstance(value, str) and value != request.prompt else None
+        if not isinstance(value, str) or (request.prompt and request.prompt in value):
+            return None
+        return value
 
     observer.record(
         GenerationRecord(
