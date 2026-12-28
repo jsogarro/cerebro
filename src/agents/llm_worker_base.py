@@ -38,7 +38,6 @@ from src.core.budget import (
     BUDGET_LEDGER_CONTEXT_KEY,
     BudgetDimension,
     BudgetExceededError,
-    estimate_prompt_tokens,
 )
 from src.core.capabilities import (
     CAPABILITY_GRANTS_CONTEXT_KEY,
@@ -597,7 +596,7 @@ class LLMWorkerAgentBase(BaseAgent):
         ctx = self._invocation_context(task)
         if ctx is None:
             return normalize_response(await call(None))
-        prompt_tokens = estimate_prompt_tokens(request.prompt)
+        prompt_tokens = len(request.prompt.encode("utf-8"))
         return await invoke_model(
             ctx,
             call,
@@ -878,7 +877,7 @@ class LLMWorkerAgentBase(BaseAgent):
             result = await invoke_model(
                 ctx,
                 lambda _remaining: self._gemini_response(gemini, prompt),
-                estimated_tokens=estimate_prompt_tokens(prompt) + 2000,
+                estimated_tokens=len(prompt.encode("utf-8")) + 2000,
                 # GeminiService carries no pinned catalog price.
                 price=None,
             )

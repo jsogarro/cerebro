@@ -6,7 +6,7 @@ draw on the same budget rather than starting a fresh one.
 
 Policy, stated once:
 
-* Before a model call the ledger *reserves* ``prompt estimate + max_tokens``.
+* Before a research model call the ledger *reserves* ``UTF-8 prompt bytes + max_tokens``.
   A call that cannot fit is refused; it is never shrunk or moved to a cheaper
   model to make it fit.
 * After the call the reservation is replaced by the provider's reported
@@ -301,8 +301,7 @@ def _is_well_formed(usage: ReportedUsage) -> bool:
 
 
 def estimate_prompt_tokens(prompt: str) -> int:
-    # Not telemetry's count_tokens: that returns 0 when tiktoken is missing,
-    # which would reserve nothing. This always errs high.
+    """Approximate tokens for prompt sizing and reporting. Reservations use UTF-8 bytes."""
     return len(prompt) // _CHARS_PER_TOKEN + 1
 
 

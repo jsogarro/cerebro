@@ -39,7 +39,7 @@ from src.api.services.direct_execution_service import (
 )
 from src.api.services.workflow_catalog import default_workflow_entries
 from src.core.acquisition.pdf_text import ExtractedText, PageSpan
-from src.core.budget import DailySpendCapExceededError, estimate_prompt_tokens
+from src.core.budget import DailySpendCapExceededError
 from src.core.config import settings
 from src.core.contracts import AttemptStatus, RunStatus, TaskStatus
 from src.core.memory_encryption import document_cipher
@@ -329,13 +329,9 @@ async def _reservations(admin: Factory, org: uuid.UUID) -> list[ModelCallReserva
         return list(rows.scalars())
 
 
-def _critique_output_bound(row: ModelCallReservation, prompt: str) -> int:
+def _reserved_output_tokens(row: ModelCallReservation, prompt: str) -> int:
     """The journal stores input plus output; the input bound is the prompt's UTF-8 bytes."""
     return row.reserved_tokens - len(prompt.encode("utf-8"))
-
-
-def _research_completion_bound(row: ModelCallReservation, prompt: str) -> int:
-    return row.reserved_tokens - estimate_prompt_tokens(prompt)
 
 
 def _critique_reservation_cost(prompt: str, output_bound: int) -> Decimal:
@@ -349,7 +345,7 @@ def _critique_reservation_cost(prompt: str, output_bound: int) -> Decimal:
 def _research_reservation_cost() -> Decimal:
     pricing = MODEL_PRICING[RESEARCH_MODEL_ID]
     return (
-        Decimal(estimate_prompt_tokens(RESEARCH_PROMPT)) * pricing.input_usd_per_token
+        Decimal(len(RESEARCH_PROMPT.encode("utf-8"))) * pricing.input_usd_per_token
         + Decimal(2000) * pricing.output_usd_per_token
     )
 
@@ -399,7 +395,7 @@ async def test_the_critique_wire_cap_is_within_its_reservation(
     (row,) = await _reservations(admin, org)
     (request,) = transport.requests
     wire_cap = request.body["generationConfig"]["maxOutputTokens"]
-    assert 0 < wire_cap <= _critique_output_bound(row, CRITIQUE_PROMPT)
+    assert 0 < wire_cap <= _reserved_output_tokens(row, CRITIQUE_PROMPT)
     assert row.reserved_cost_usd >= _critique_reservation_cost(
         CRITIQUE_PROMPT, wire_cap
     )
@@ -420,7 +416,7 @@ async def test_the_research_wire_cap_is_within_its_reservation(
     (row,) = await _reservations(admin, org)
     (request,) = transport.requests
     wire_cap = request.body["generationConfig"]["maxOutputTokens"]
-    assert 0 < wire_cap <= _research_completion_bound(row, RESEARCH_PROMPT)
+    assert 0 < wire_cap <= _reserved_output_tokens(row, RESEARCH_PROMPT)
     assert row.reserved_cost_usd >= _research_reservation_cost()
 
 
