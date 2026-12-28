@@ -315,7 +315,6 @@ class TestModelCallBoundary:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from src.ai_brain.providers.gemini_provider import GeminiProvider
-        from src.core.budget import estimate_prompt_tokens
         from src.services import gemini_service as gemini_service_module
         from src.services.model_invocation import (
             MODEL_INVOCATION_CONTEXT_KEY,
@@ -328,9 +327,9 @@ class TestModelCallBoundary:
         )
         provider = GeminiProvider({"api_key": "k"})
         pricing = MODEL_PRICING["gemini-2.5-flash"]
-        prompt = "Summarize."
+        prompt = "要約してください"
         output_tokens = 10_000
-        prompt_tokens = estimate_prompt_tokens(prompt)
+        prompt_tokens = len(prompt.encode("utf-8"))
         expected_cost = (
             Decimal(prompt_tokens) * pricing.input_usd_per_token
             + Decimal(output_tokens) * pricing.output_usd_per_token
@@ -363,7 +362,10 @@ class TestModelCallBoundary:
         decision = {"primary_model": {"provider": "gemini", "name": "gemini-2.5-flash"}}
         request = SimpleNamespace(prompt=prompt, max_tokens=output_tokens)
 
-        route = _route([_response(100)])
+        response = _response(100)
+        response.prompt_tokens = 8
+        response.completion_tokens = 92
+        route = _route([response])
         route.router.registry.providers = {"gemini": provider}
         task = AgentTask(
             id="t-reserve",
@@ -442,7 +444,6 @@ class TestModelCallBoundary:
     ) -> None:
         from src.ai_brain.providers.deepseek_provider import DeepSeekProvider
         from src.ai_brain.providers.llama_provider import LlamaProvider
-        from src.core.budget import estimate_prompt_tokens
         from src.services.model_invocation import (
             MODEL_INVOCATION_CONTEXT_KEY,
             MODEL_PRICING,
@@ -453,7 +454,7 @@ class TestModelCallBoundary:
         llama = LlamaProvider({})
 
         prompt = "Summarize."
-        prompt_tokens = estimate_prompt_tokens(prompt)
+        prompt_tokens = len(prompt.encode("utf-8"))
         ds_pricing = MODEL_PRICING["deepseek-v3"]
         expected_ds_cost = (
             Decimal(prompt_tokens) * ds_pricing.input_usd_per_token
@@ -674,7 +675,6 @@ class TestModelCallBoundary:
         from src.ai_brain.providers.base_provider import ModelRequest
         from src.ai_brain.providers.gemini_provider import GeminiProvider
         from src.ai_brain.providers.model_router import ModelRouter
-        from src.core.budget import estimate_prompt_tokens
         from src.models.db.base import Base
         from src.models.db.model_call_reservation import ModelCallReservation
         from src.repositories.model_call_reservation_repository import (
@@ -747,7 +747,7 @@ class TestModelCallBoundary:
             prompt = "Summarize."
             max_tokens = 10_000
             pricing = MODEL_PRICING["gemini-2.5-flash"]
-            expected_prompt = estimate_prompt_tokens(prompt)
+            expected_prompt = len(prompt.encode("utf-8"))
             expected_reserved_cost = (
                 Decimal(expected_prompt) * pricing.input_usd_per_token
                 + Decimal(max_tokens) * pricing.output_usd_per_token
@@ -822,7 +822,6 @@ class TestModelCallBoundary:
         from src.ai_brain.providers.base_provider import ModelRequest
         from src.ai_brain.providers.deepseek_provider import DeepSeekProvider
         from src.ai_brain.providers.model_router import ModelRouter
-        from src.core.budget import estimate_prompt_tokens
         from src.models.db.base import Base
         from src.models.db.model_call_reservation import ModelCallReservation
         from src.repositories.model_call_reservation_repository import (
@@ -885,7 +884,7 @@ class TestModelCallBoundary:
             prompt = "Summarize."
             max_tokens = 2_000
             pricing = MODEL_PRICING["deepseek-v3"]
-            expected_prompt = estimate_prompt_tokens(prompt)
+            expected_prompt = len(prompt.encode("utf-8"))
             expected_reserved_cost = (
                 Decimal(expected_prompt) * pricing.input_usd_per_token
                 + Decimal(max_tokens) * pricing.output_usd_per_token
@@ -1020,7 +1019,6 @@ class TestModelCallBoundary:
         complexity_score: float,
         expected_slug: str,
     ) -> None:
-        from src.core.budget import estimate_prompt_tokens
         from src.core.config import settings
         from src.services.model_invocation import (
             MODEL_INVOCATION_CONTEXT_KEY,
@@ -1123,7 +1121,7 @@ class TestModelCallBoundary:
         assert dispatched_payload["model"] == expected_slug
 
         pricing = MODEL_PRICING[expected_slug]
-        prompt_tokens = estimate_prompt_tokens(prompt)
+        prompt_tokens = len(prompt.encode("utf-8"))
         expected_reserved_cost = (
             Decimal(prompt_tokens) * pricing.input_usd_per_token
             + Decimal(2000) * pricing.output_usd_per_token
