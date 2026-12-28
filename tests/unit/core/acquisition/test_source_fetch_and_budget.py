@@ -2826,7 +2826,7 @@ class TestLiteratureWorkerFullTextFetch:
         monkeypatch: pytest.MonkeyPatch,
         slow_put_call: int,
     ) -> None:
-        """Astra re-review: blocking snapshot put (raw or extracted text) does not stall the event loop past the fetch deadline."""
+        """A fetch can time out while its raw or extracted-text snapshot write is blocked."""
         import threading
 
         import src.agents.literature_review_agent as lit_module
@@ -2854,8 +2854,10 @@ class TestLiteratureWorkerFullTextFetch:
         inner_store = FilesystemSnapshotStore(
             root=tmp_path / f"snaps-put-{slow_put_call}"
         )
-        write_started = threading.Event()
+        loop = asyncio.get_running_loop()
+        write_started = asyncio.Event()
         release_write = threading.Event()
+        write_finished = threading.Event()
         put_calls = 0
 
         class _SlowWriteStore:
@@ -2863,8 +2865,9 @@ class TestLiteratureWorkerFullTextFetch:
                 nonlocal put_calls
                 put_calls += 1
                 if put_calls == slow_put_call:
-                    write_started.set()
-                    release_write.wait(timeout=0.55)
+                    loop.call_soon_threadsafe(write_started.set)
+                    release_write.wait(timeout=5.0)
+                    write_finished.set()
                 return inner_store.put(data)
 
             def get(self, storage_uri: str) -> bytes:
@@ -2890,6 +2893,22 @@ class TestLiteratureWorkerFullTextFetch:
         )
         agent = _make_lit_agent(integration, analysis_delay=0.35)
         fetch_durations = _measure_fetch_phase(agent)
+        await_fetch_tasks = agent._await_fetch_tasks
+        startup_duration = 0.0
+
+        async def wait_during_write(
+            tasks: set[asyncio.Task[dict[str, Any]]],
+        ) -> tuple[
+            set[asyncio.Task[dict[str, Any]]], set[asyncio.Task[dict[str, Any]]]
+        ]:
+            nonlocal startup_duration
+            # Worker startup and the preceding raw put can outlast the test deadline.
+            start = loop.time()
+            await asyncio.wait_for(write_started.wait(), timeout=5.0)
+            startup_duration = loop.time() - start
+            return await await_fetch_tasks(tasks)
+
+        monkeypatch.setattr(agent, "_await_fetch_tasks", wait_during_write)
         try:
             result = await agent.execute(
                 AgentTask(
@@ -2900,9 +2919,10 @@ class TestLiteratureWorkerFullTextFetch:
             )
             assert len(fetch_durations) == 1
             assert write_started.is_set()
+            assert fetch_durations[0] - startup_duration < 0.30
+            assert not write_finished.is_set()
             assert result.status == "success"
             assert result.output["full_text"][0]["status"] == "failed"
-            assert fetch_durations[0] < 0.30
         finally:
             release_write.set()
             pending_bg = list(
