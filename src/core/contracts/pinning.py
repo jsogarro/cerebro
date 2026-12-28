@@ -8,11 +8,11 @@ components it actually used rather than whatever is current.
 """
 
 from enum import StrEnum
-from typing import Self
+from typing import Literal, Self
 
 from pydantic import model_validator
 
-from .base import ContentSha256, ContractId, ContractModel, Version
+from .base import ContentSha256, ContractId, ContractModel, Version, canonical_sha256
 
 
 class PinnedComponentKind(StrEnum):
@@ -23,6 +23,7 @@ class PinnedComponentKind(StrEnum):
     ARTIFACT_SCHEMA = "artifact_schema"
     POLICY = "policy"
     TOOL = "tool"
+    MODEL = "model"
 
 
 class PinnedComponentVersion(ContractModel):
@@ -40,6 +41,17 @@ class PinnedComponentVersion(ContractModel):
     component_id: ContractId
     version: Version
     content_sha256: ContentSha256 | None = None
+
+
+ChangeKind = Literal["added", "removed", "version", "content"]
+
+
+class ComponentChange(ContractModel):
+    """One component that differs between two pinned run configurations."""
+
+    kind: PinnedComponentKind
+    component_id: ContractId
+    change: ChangeKind
 
 
 class PinnedVersions(ContractModel):
@@ -100,3 +112,41 @@ class PinnedVersions(ContractModel):
             for component in self.components
             if component.kind is kind
         }
+
+    def pins_sha256(self) -> ContentSha256:
+        """Return the run-level identity of everything this snapshot pins.
+
+        Unlike the snapshot's ``content_sha256`` it ignores run-specific fields
+        such as the run id, and it does not depend on component order, so two
+        runs admitted under identical pins share one digest.
+        """
+
+        payload = self.model_dump(mode="json")
+        payload["components"] = sorted(
+            payload["components"], key=lambda item: (item["kind"], item["component_id"])
+        )
+        return canonical_sha256(payload)
+
+    def diff(self, other: Self) -> tuple[ComponentChange, ...]:
+        """Name every component that differs from ``other``; ``self`` is the baseline."""
+
+        baseline = {(c.kind, c.component_id): c for c in self.components}
+        current = {(c.kind, c.component_id): c for c in other.components}
+        changes: list[ComponentChange] = []
+        for key in sorted(baseline.keys() | current.keys()):
+            before, after = baseline.get(key), current.get(key)
+            change: ChangeKind
+            if before is None:
+                change = "added"
+            elif after is None:
+                change = "removed"
+            elif before.version != after.version:
+                change = "version"
+            elif before.content_sha256 != after.content_sha256:
+                change = "content"
+            else:
+                continue
+            changes.append(
+                ComponentChange(kind=key[0], component_id=key[1], change=change)
+            )
+        return tuple(changes)

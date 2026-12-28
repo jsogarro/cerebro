@@ -190,3 +190,87 @@ def test_the_pinned_digest_is_retrievable_for_drift_comparison() -> None:
         == "c" * 64
     )
     assert pinned.content_hash_of(PinnedComponentKind.PROMPT, "absent") is None
+
+
+def _digest_pin(
+    kind: PinnedComponentKind,
+    component_id: str,
+    *,
+    version: str = "1",
+    digest: str | None = None,
+) -> PinnedComponentVersion:
+    return PinnedComponentVersion(
+        kind=kind,
+        component_id=component_id,
+        version=version,
+        content_sha256=digest,
+    )
+
+
+def test_model_is_a_pinnable_kind() -> None:
+    model_pin = PinnedComponentVersion(
+        kind=PinnedComponentKind("model"),
+        component_id="route.research",
+        version="openai/gpt-5.4-mini",
+    )
+    pinned = _pinned_versions(components=(model_pin,))
+
+    restored = PinnedVersions.model_validate_json(pinned.canonical_json())
+
+    assert PinnedComponentKind.MODEL.value == "model"
+    assert restored == pinned
+    assert restored.versions_for(PinnedComponentKind.MODEL) == {
+        "route.research": "openai/gpt-5.4-mini"
+    }
+
+
+def test_pins_sha256_ignores_component_order() -> None:
+    forward = _pinned_versions(components=(PROMPT_PIN, EVALUATOR_PIN, SCHEMA_PIN))
+    reverse = _pinned_versions(components=(SCHEMA_PIN, EVALUATOR_PIN, PROMPT_PIN))
+
+    assert forward.pins_sha256() == reverse.pins_sha256()
+    assert len(forward.pins_sha256()) == 64
+
+
+def test_pins_sha256_changes_when_one_digest_changes() -> None:
+    before = _pinned_versions(
+        components=(_digest_pin(PinnedComponentKind.PROMPT, "a", digest="a" * 64),)
+    )
+    after = _pinned_versions(
+        components=(_digest_pin(PinnedComponentKind.PROMPT, "a", digest="b" * 64),)
+    )
+
+    assert before.pins_sha256() != after.pins_sha256()
+
+
+def test_diff_reports_added_removed_version_and_content() -> None:
+    kept = _digest_pin(PinnedComponentKind.POLICY, "kept", digest="1" * 64)
+    baseline = _pinned_versions(
+        components=(
+            kept,
+            _digest_pin(PinnedComponentKind.PROMPT, "gone"),
+            _digest_pin(PinnedComponentKind.EVALUATOR, "bumped", version="1"),
+            _digest_pin(PinnedComponentKind.TOOL, "edited", digest="a" * 64),
+        )
+    )
+    other = _pinned_versions(
+        components=(
+            kept,
+            _digest_pin(PinnedComponentKind.ARTIFACT_SCHEMA, "new"),
+            _digest_pin(PinnedComponentKind.EVALUATOR, "bumped", version="2"),
+            _digest_pin(PinnedComponentKind.TOOL, "edited", digest="b" * 64),
+        )
+    )
+
+    changes = {
+        (change.kind, change.component_id): change.change
+        for change in baseline.diff(other)
+    }
+
+    assert changes == {
+        (PinnedComponentKind.ARTIFACT_SCHEMA, "new"): "added",
+        (PinnedComponentKind.PROMPT, "gone"): "removed",
+        (PinnedComponentKind.EVALUATOR, "bumped"): "version",
+        (PinnedComponentKind.TOOL, "edited"): "content",
+    }
+    assert baseline.diff(baseline) == ()
