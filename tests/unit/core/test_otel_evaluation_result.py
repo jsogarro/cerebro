@@ -11,6 +11,7 @@ import pytest
 from opentelemetry import trace
 from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from structlog.testing import capture_logs
 
 from src.core import otel
 from src.core.contracts.outcomes import EvaluationResult
@@ -23,7 +24,7 @@ def reset():
     otel.reset_otel_state()
 
 
-def _result(status="passed", score=None, error=None):
+def _result(status="passed", score=None, error=None, deterministic=True):
     return EvaluationResult(
         evaluation_result_id="result",
         run_id="synthetic-run",
@@ -31,7 +32,7 @@ def _result(status="passed", score=None, error=None):
         evaluator_version="1",
         dimension="coverage",
         status=status,
-        deterministic=True,
+        deterministic=deterministic,
         score=score,
         error_code=error,
         completed_at=datetime.now(UTC),
@@ -41,21 +42,23 @@ def _result(status="passed", score=None, error=None):
 
 
 @pytest.mark.parametrize(
-    ("status", "score", "error", "optional"),
+    ("status", "score", "error", "deterministic", "optional"),
     [
-        ("passed", 1.0, None, {"gen_ai.evaluation.score.value": 1.0}),
-        ("failed", 0.0, None, {"gen_ai.evaluation.score.value": 0.0}),
-        ("error", None, "BAD_INPUT", {"error.type": "BAD_INPUT"}),
-        ("abstained", None, "NO_DATA", {"error.type": "NO_DATA"}),
+        ("passed", 1.0, None, True, {"gen_ai.evaluation.score.value": 1.0}),
+        ("failed", 0.0, "LOW_SCORE", False, {"gen_ai.evaluation.score.value": 0.0}),
+        ("error", None, "BAD_INPUT", True, {"error.type": "BAD_INPUT"}),
+        ("abstained", None, "NO_DATA", True, {"error.type": "NO_DATA"}),
     ],
 )
-def test_standalone_mirror_has_exact_attributes(status, score, error, optional):
+def test_standalone_mirror_has_exact_attributes(
+    status, score, error, deterministic, optional
+):
     exporter = InMemoryLogRecordExporter()
     assert otel.init_otel(
         force_enable=True, span_exporter=InMemorySpanExporter(), log_exporter=exporter
     )
     assert not trace.get_current_span().get_span_context().is_valid
-    otel.emit_evaluation_result(_result(status, score, error))
+    otel.emit_evaluation_result(_result(status, score, error, deterministic))
     (entry,) = exporter.get_finished_logs()
     record = entry.log_record
     assert record.event_name == "gen_ai.evaluation.result"
@@ -67,7 +70,7 @@ def test_standalone_mirror_has_exact_attributes(status, score, error, optional):
         "gen_ai.conversation.id": "synthetic-run",
         "cerebro.evaluator.id": "grader",
         "cerebro.evaluator.version": "1",
-        "cerebro.evaluation.deterministic": True,
+        "cerebro.evaluation.deterministic": deterministic,
         **optional,
     }
     assert entry.resource == otel.get_otel_tracer_provider().resource
@@ -84,10 +87,64 @@ def test_log_provider_lifecycle(monkeypatch):
         for _ in range(2):
             assert otel.init_otel(force_enable=True, log_exporter=exporter)
         otel.emit_evaluation_result(_result())
+        provider = otel._providers.logs
         otel.shutdown_otel()
         shutdown.assert_called_once()
-    otel.emit_evaluation_result(_result())
+    with patch.object(provider, "get_logger", wraps=provider.get_logger) as get_logger:
+        otel.emit_evaluation_result(_result())
+        get_logger.assert_not_called()
     assert len(exporter.get_finished_logs()) == 1
+
+
+@pytest.mark.parametrize(
+    ("setting", "value", "endpoint", "error_type"),
+    [
+        ("OTEL_LOGRECORD_ATTRIBUTE_COUNT_LIMIT", "invalid", None, "ValueError"),
+        (
+            "OTEL_PYTHON_EXPORTER_OTLP_HTTP_LOGS_CREDENTIAL_PROVIDER",
+            "missing-test-provider",
+            "http://collector:4318",
+            "RuntimeError",
+        ),
+    ],
+)
+def test_bad_logs_configuration_preserves_traces(
+    monkeypatch, setting, value, endpoint, error_type
+):
+    monkeypatch.setenv(setting, value)
+    monkeypatch.setattr(
+        otel,
+        "_read_settings",
+        lambda: SimpleNamespace(
+            ENABLE_TRACING=True, OTEL_EXPORTER_OTLP_ENDPOINT=endpoint
+        ),
+    )
+    spans = InMemorySpanExporter()
+    with capture_logs() as messages:
+        assert otel.init_otel(span_exporter=spans)
+    assert {
+        "event": "otel_log_exporter_init_failed",
+        "log_level": "warning",
+        "error_type": error_type,
+    } in messages
+    otel.emit_evaluation_result(_result())
+    with otel.trace_plan_span("synthetic-run"):
+        pass
+    assert [span.name for span in spans.get_finished_spans()] == ["plan"]
+
+
+def test_invalid_batch_configuration_closes_unattached_log_exporter(monkeypatch):
+    monkeypatch.setenv("OTEL_BLRP_MAX_QUEUE_SIZE", "0")
+    monkeypatch.setattr(
+        otel,
+        "_read_settings",
+        lambda: SimpleNamespace(OTEL_EXPORTER_OTLP_ENDPOINT="http://collector:4318"),
+    )
+    with patch(
+        "opentelemetry.exporter.otlp.proto.http.log_exporter.OTLPLogExporter"
+    ) as exporter:
+        assert otel.init_otel(force_enable=True, span_exporter=InMemorySpanExporter())
+        exporter.return_value.shutdown.assert_called_once_with()
 
 
 @pytest.mark.parametrize(

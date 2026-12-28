@@ -13,6 +13,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 ENDPOINT = "http://otel-collector:4318"
+DELIVERY_TIMEOUT = 2400
 
 
 def test_collector_profile_wires_both_signals():
@@ -89,12 +90,49 @@ def test_receipt_requires_the_same_run_in_each_decoded_signal():
     }
 
 
+@pytest.mark.parametrize("stalled", ["up", "run"])
+def test_collector_timeout_tears_down_project(monkeypatch, stalled):
+    calls = []
+
+    def simulate(command, *, timeout, **kwargs):
+        calls.append((command, timeout))
+        if stalled in command:
+            raise subprocess.TimeoutExpired(command, timeout)
+        services = {
+            "otel-collector": {"networks": ["research-network"]},
+            "api": {
+                "networks": ["research-network"],
+                "environment": {
+                    "ENABLE_TRACING": "true",
+                    "OTEL_EXPORTER_OTLP_ENDPOINT": ENDPOINT,
+                },
+            },
+        }
+        return subprocess.CompletedProcess(
+            command, 0, json.dumps({"services": services})
+        )
+
+    monkeypatch.setattr(subprocess, "run", simulate)
+    with pytest.raises(subprocess.TimeoutExpired) as error:
+        _check_collector_delivery()
+    failed = error.value.cmd
+    project = failed[: failed.index(stalled)]
+    teardown, _ = calls[-1]
+    assert teardown == [*project, "down", "-v", "--rmi", "local"]
+    assert all(timeout is not None and timeout > 0 for _, timeout in calls)
+    assert sum(timeout for _, timeout in calls) + 30 < DELIVERY_TIMEOUT
+
+
 @pytest.mark.skipif(
     os.getenv("CEREBRO_TEST_OTEL_COLLECTOR") != "1",
     reason="set CEREBRO_TEST_OTEL_COLLECTOR=1 and run under docker-gate for the Docker delivery check",
 )
-@pytest.mark.timeout(2400)
+@pytest.mark.timeout(DELIVERY_TIMEOUT)
 def test_collector_receives_both_api_signals():
+    _check_collector_delivery()
+
+
+def _check_collector_delivery():
     run_id = f"otel-probe-{uuid4().hex}"
     # Run the whole test under docker-gate; gating each call would let a
     # queued slot exceed the per-call timeouts below.
@@ -112,7 +150,7 @@ def test_collector_receives_both_api_signals():
         "OTEL_EXPORTER_OTLP_ENDPOINT": ENDPOINT,
     }
 
-    def compose(*args, timeout=None):
+    def compose(*args, timeout):
         return subprocess.run(
             [*command, *args],
             env=env,
@@ -141,15 +179,15 @@ try:
 finally:
     shutdown_otel()
 """
-    compose("config", "-q")
-    services = json.loads(compose("config", "--format", "json"))["services"]
+    compose("config", "-q", timeout=30)
+    services = json.loads(compose("config", "--format", "json", timeout=30))["services"]
     assert "research-network" in services["otel-collector"]["networks"]
     api = services["api"]
     assert "research-network" in api["networks"]
     assert api["environment"]["ENABLE_TRACING"] == "true"
     assert api["environment"]["OTEL_EXPORTER_OTLP_ENDPOINT"] == ENDPOINT
     try:
-        compose("up", "-d", "otel-collector")
+        compose("up", "-d", "otel-collector", timeout=300)
         compose(
             "run",
             "--build",
@@ -162,6 +200,7 @@ finally:
             "-c",
             emit,
             run_id,
+            timeout=1800,
         )
         deadline = time.monotonic() + 30
         while True:
@@ -180,4 +219,4 @@ finally:
             )
             time.sleep(0.5)
     finally:
-        compose("down", "-v", "--rmi", "local")
+        compose("down", "-v", "--rmi", "local", timeout=120)

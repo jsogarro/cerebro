@@ -595,7 +595,7 @@ def _uninstrument_all(
 def _create_logger_provider(
     resource: Resource, endpoint: str | None, exporter: LogRecordExporter | None
 ) -> LoggerProvider:
-    from opentelemetry.sdk.logs import LoggerProvider
+    from opentelemetry.sdk.logs import LoggerProvider, LogRecordProcessor
     from opentelemetry.sdk.logs.export import (
         BatchLogRecordProcessor,
         SimpleLogRecordProcessor,
@@ -603,18 +603,25 @@ def _create_logger_provider(
 
     provider = LoggerProvider(resource=resource, shutdown_on_exit=False)
     if exporter is not None:
-        provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
+        processor: LogRecordProcessor = SimpleLogRecordProcessor(exporter)
     elif endpoint and endpoint.strip():
         from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
 
         base = normalize_otlp_traces_endpoint(endpoint).removesuffix("/v1/traces")
+        otlp_exporter = OTLPLogExporter(endpoint=f"{base}/v1/logs", timeout=5.0)
         try:
-            otlp_exporter = OTLPLogExporter(endpoint=f"{base}/v1/logs", timeout=5.0)
-            provider.add_log_record_processor(BatchLogRecordProcessor(otlp_exporter))
-        except (ValueError, OSError) as exc:
-            logger.warning(
-                "otel_log_exporter_init_failed", error_type=type(exc).__name__
-            )
+            processor = BatchLogRecordProcessor(otlp_exporter)
+        except Exception:
+            otlp_exporter.shutdown()
+            raise
+    else:
+        return provider
+
+    try:
+        provider.add_log_record_processor(processor)
+    except Exception:
+        processor.shutdown()
+        raise
     return provider
 
 
@@ -716,9 +723,14 @@ def init_otel(
             if processor is not None:
                 provider.add_span_processor(processor)
 
-            _providers.logs = _create_logger_provider(
-                provider.resource, endpoint, log_exporter
-            )
+            try:
+                _providers.logs = _create_logger_provider(
+                    provider.resource, endpoint, log_exporter
+                )
+            except Exception as exc:  # slop-ok: swallowed-exception Logs plugins must not abort API startup.
+                logger.warning(
+                    "otel_log_exporter_init_failed", error_type=type(exc).__name__
+                )
             _providers.traces = provider
 
         active_provider = _providers.traces
