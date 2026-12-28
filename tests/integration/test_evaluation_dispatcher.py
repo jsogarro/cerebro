@@ -217,6 +217,45 @@ async def test_an_errored_evaluator_is_retried_and_the_success_supersedes_the_er
     assert [r.status for r in latest] == ["passed"]
 
 
+async def test_automatic_delivery_accepts_an_evaluator_result_id_with_request_prefix(
+    factory,
+):
+    from src.api.services.evaluation_outbox_handler import EvaluationOutboxHandler
+    from src.models.db.run_event import AgentRunEventOutbox
+
+    probe = _Probe(
+        behaviour=lambda p, ctx: [p.result(ctx, evaluation_result_id="request:custom")]
+    )
+    registry = EvaluatorRegistry()
+    registry.register(probe)
+    handler = EvaluationOutboxHandler(session_factory=factory, registry=registry)
+    delivery = AgentRunEventOutbox(
+        organization_id=ORG, run_id="run-1", payload={"event_type": "run.succeeded"}
+    )
+    acknowledgments = [await handler(delivery), await handler(delivery)]
+    (row,) = await _rows(factory)
+    assert (row.evaluation_result_id, row.status) == ("request:custom", "passed")
+    assert acknowledgments == [True, True]
+    assert probe.calls == 1
+
+
+async def test_pass_identity_is_independent_of_evaluator_details(factory):
+    from sqlalchemy import select
+
+    from src.models.db.evaluation_result import AgentEvaluationResult
+
+    details = {"0": "a" * 64, "request_id": "supplied by evaluator"}
+    probe = _Probe(behaviour=lambda p, ctx: [p.result(ctx, details=details)])
+    dispatcher = _dispatcher(factory, probe)
+    for request_id in (None, "a" * 64):
+        assert await _run(dispatcher, request_id=request_id) == 1
+        assert await _run(dispatcher, request_id=request_id) == 0
+    assert probe.calls == 2
+    async with factory() as session:
+        values = await session.scalars(select(AgentEvaluationResult.details))
+        assert values.all() == [details, details]
+
+
 async def test_an_evaluator_that_errors_again_adds_no_second_error_row(
     factory: async_sessionmaker[AsyncSession],
 ) -> None:
@@ -646,11 +685,17 @@ def statements(test_engine):
 async def test_request_evaluation_writes_one_event_with_one_row_for_its_destination(
     factory,
 ):
+    from src.core.evaluation.events import _NAMESPACE
+
     async with factory.begin() as session:
         assert await _enqueue(session, evaluator_ids={"b", "a"})
     async with factory() as session:
         (event,), (row,) = await _requests(session)
     assert event.deduplication_key == row.event_id == event.event_id
+    identity = (str(ORG), "run-1", "evaluation", "k1")
+    assert event.event_id == str(
+        uuid.uuid5(_NAMESPACE, json.dumps(identity, separators=(",", ":")))
+    )
     assert row.destination == "evaluation"
     assert len(event.payload["request_id"]) == 64
     assert event.payload == {
@@ -698,93 +743,13 @@ async def test_delimiters_in_distinct_requests_do_not_collide(factory):
     }
 
 
-@pytest.mark.parametrize("tuple_encoding", [False, True])
-async def test_retry_recognizes_an_event_with_the_original_request_id(
-    factory, tuple_encoding
-):
-    from src.core.evaluation.events import _NAMESPACE
-    from src.repositories.run_event_repository import RunEventRepository
-
-    parts = (str(ORG), "run-1", "evaluation", "k1")
-    encoded = (
-        json.dumps(parts, separators=(",", ":")) if tuple_encoding else "|".join(parts)
-    )
-    legacy_id = str(uuid.uuid5(_NAMESPACE, encoded))
-    async with factory.begin() as session:
-        await RunEventRepository(session).append_event(
-            run_id="run-1",
-            organization_id=ORG,
-            event_id=legacy_id,
-            aggregate_type="run",
-            aggregate_id="run-1",
-            event_type="evaluation.requested",
-            event_type_version="1",
-            occurred_at=NOW,
-            producer="evaluation",
-            deduplication_key=legacy_id,
-            destinations=("evaluation",),
-            payload={
-                "destination": "evaluation",
-                "trigger": "claim-support:k1",
-                "evaluator_ids": None,
-            },
-        )
-    async with factory.begin() as session:
-        assert await _enqueue(session) is False
-    async with factory() as session:
-        (event,), (row,) = await _requests(session)
-    assert event.event_id == row.event_id == legacy_id
-
-
-@pytest.mark.parametrize("key", ["k1", "g07|rerun"])
-async def test_rollback_writer_recognizes_the_committed_request(factory, key):
-    from sqlalchemy import select
-
-    from src.core.evaluation.events import _NAMESPACE
-    from src.models.db.run_event import AgentRunEvent
-
-    async with factory.begin() as session:
-        assert await _enqueue(session, dedup_key=key)
-    legacy_id = str(uuid.uuid5(_NAMESPACE, f"{ORG}|run-1|evaluation|{key}"))
-    async with factory() as session:
-        # The parent writer returns False only if this exact lookup finds a row.
-        found = await session.scalar(
-            select(AgentRunEvent.event_id).where(
-                AgentRunEvent.organization_id == ORG,
-                AgentRunEvent.run_id == "run-1",
-                AgentRunEvent.event_id == legacy_id,
-            )
-        )
-        assert found == legacy_id
-        (event,), (delivery,) = await _requests(session)
-        assert event.event_id == delivery.event_id == found
-
-
-@pytest.mark.parametrize("legacy", [False, True])
-async def test_colliding_redactions_require_each_pass_to_succeed(factory, legacy):
+async def test_colliding_redactions_require_each_pass_to_succeed(factory):
     from src.api.services.evaluation_outbox_handler import EvaluationOutboxHandler
-    from src.repositories.run_event_repository import RunEventRepository
 
     triggers = REDACTABLE_TRIGGERS
     async with factory.begin() as session:
         for key, trigger in enumerate(triggers):
-            if legacy:
-                await RunEventRepository(session).append_event(
-                    run_id="run-1",
-                    organization_id=ORG,
-                    event_id=f"old-{key}",
-                    aggregate_type="run",
-                    aggregate_id="run-1",
-                    event_type="evaluation.requested",
-                    event_type_version="1",
-                    occurred_at=NOW,
-                    producer="evaluation",
-                    deduplication_key=str(key),
-                    destinations=("evaluation",),
-                    payload={"destination": "evaluation", "trigger": "[REDACTED]"},
-                )
-            else:
-                assert await _enqueue(session, dedup_key=str(key), trigger=trigger)
+            assert await _enqueue(session, dedup_key=str(key), trigger=trigger)
     async with factory() as session:
         events, deliveries = await _requests(session)
     assert len(events) == len(deliveries) == 2

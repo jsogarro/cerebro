@@ -10,16 +10,15 @@ cannot affect the run: the run, its events and its report were committed before
 this row was ever claimed, and nothing here writes to them.
 """
 
-import uuid
 from collections.abc import Callable, Sequence
 from contextlib import AbstractAsyncContextManager
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog import get_logger
 
+from src.core.contracts.outcomes import TRIGGER_LIMIT
 from src.core.evaluation.dispatcher import EvaluationDispatcher, RecordedHook
 from src.core.evaluation.events import (
-    _NAMESPACE,
     EVALUATION_REQUESTED_EVENT,
     EVALUATION_TRIGGER_EVENT,
 )
@@ -27,7 +26,10 @@ from src.core.evaluation.registry import EvaluatorRegistry
 from src.models.db.run_event import AgentRunEventOutbox
 from src.models.db.session import tenant_session
 from src.repositories.artifact_repository import ArtifactRepository
-from src.repositories.evaluation_result_repository import EvaluationResultRepository
+from src.repositories.evaluation_result_repository import (
+    EvaluationResultRepository,
+    redacted_text,
+)
 
 logger = get_logger()
 
@@ -55,12 +57,8 @@ class EvaluationOutboxHandler:
         request_id = None
         if event_type == EVALUATION_REQUESTED_EVENT:
             payload = envelope["payload"]
-            trigger = payload["trigger"]
-            # A legacy event can have lost its raw trigger to redaction.
-            # Its immutable event ID still identifies that particular pass.
-            request_id = payload.get("request_id") or str(
-                uuid.uuid5(_NAMESPACE, row.event_id)
-            )
+            trigger = redacted_text(payload["trigger"], TRIGGER_LIMIT)
+            request_id = payload["request_id"]
             evaluator_ids = payload.get("evaluator_ids")
         elif event_type != EVALUATION_TRIGGER_EVENT:
             return True

@@ -151,7 +151,7 @@ async def test_concurrent_requests_with_one_key_enqueue_once_and_keep_the_losers
         assert deliveries == [(event_id, "evaluation")]
 
 
-async def test_concurrent_runs_with_one_legacy_id_keep_both_deliveries(app, admin):
+async def test_concurrent_requests_with_delimiters_keep_both_deliveries(app, admin):
     from src.core.evaluation.dispatcher import request_evaluation
 
     org = uuid.uuid4()

@@ -51,7 +51,11 @@ class EvaluationResultRepository:
         return row
 
     async def append_evaluation(
-        self, result: EvaluationResult, *, organization_id: OrganizationId
+        self,
+        result: EvaluationResult,
+        *,
+        organization_id: OrganizationId,
+        request_id: str | None = None,
     ) -> tuple[AgentEvaluationResult, bool]:
         """Like :meth:`record_evaluation`, also saying whether a row was written.
 
@@ -82,6 +86,7 @@ class EvaluationResultRepository:
         if existing is not None:
             return existing, False
 
+        details = redact(result.details)
         row = AgentEvaluationResult(
             evaluation_result_id=result.evaluation_result_id,
             run_id=result.run_id,
@@ -95,7 +100,7 @@ class EvaluationResultRepository:
             deterministic=result.deterministic,
             score=result.score,
             error_code=result.error_code,
-            details=redact(result.details),
+            stored_details=[request_id, details] if request_id is not None else details,
             rationale=redacted_text(result.rationale, RATIONALE_LIMIT)
             if result.rationale
             else None,
@@ -141,11 +146,7 @@ class EvaluationResultRepository:
                 row.run_id == run_id,
                 row.trigger == redacted_text(trigger, TRIGGER_LIMIT),
                 row.status != EvaluationStatus.ERROR.value,
-                row.evaluation_result_id.startswith(
-                    f"request:{request_id}:", autoescape=True
-                )
-                if request_id is not None
-                else ~row.evaluation_result_id.startswith("request:"),
+                row.request_id == request_id,
             )
         )
         query = scope_to_organization(

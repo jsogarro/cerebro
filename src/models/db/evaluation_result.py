@@ -13,12 +13,13 @@ as ``not_attempted``, never as a pass; nothing in this table stands in for it.
 
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import (
     JSON,
     Boolean,
     CheckConstraint,
+    ColumnElement,
     DateTime,
     Float,
     ForeignKey,
@@ -26,9 +27,11 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    case,
     func,
 )
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.ext.hybrid import hybrid_property
+from sqlalchemy.orm import Mapped, column_property, mapped_column
 
 from src.core.contracts import EvaluationStatus
 from src.models.db.append_only import register_append_only
@@ -68,7 +71,12 @@ class AgentEvaluationResult(Base):
     deterministic: Mapped[bool] = mapped_column(Boolean, nullable=False)
     score: Mapped[float | None] = mapped_column(Float, nullable=True)
     error_code: Mapped[str | None] = mapped_column(String(255), nullable=True)
-    details: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
+    # Plain results store a details object. A requested pass stores [request_id,
+    # details], so evaluator-controlled object keys cannot impersonate a pass.
+    stored_details: Mapped[dict[str, Any] | list[str | dict[str, Any]]] = mapped_column(
+        "details", JSON, nullable=False, default=dict
+    )
+    request_id: Mapped[str | None] = column_property(stored_details[0].as_string())
     rationale: Mapped[str | None] = mapped_column(Text, nullable=True)
     rubric_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
     judge_model_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -144,6 +152,24 @@ class AgentEvaluationResult(Base):
         return (
             f"<AgentEvaluationResult(id={self.evaluation_result_id}, "
             f"status={self.status})>"
+        )
+
+    @hybrid_property
+    def details(self) -> dict[str, Any]:
+        if isinstance(self.stored_details, list):
+            return cast(dict[str, Any], self.stored_details[1])
+        return self.stored_details
+
+    @details.inplace.setter
+    def _set_details(self, value: dict[str, Any]) -> None:
+        self.stored_details = value
+
+    @details.inplace.expression
+    @classmethod
+    def _details_expression(cls) -> ColumnElement[dict[str, Any]]:
+        return case(
+            (cls.request_id.is_not(None), cls.stored_details[1]),
+            else_=cls.stored_details,
         )
 
 

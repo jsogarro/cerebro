@@ -782,31 +782,42 @@ async def test_requested_trigger_is_redacted_before_enqueue_and_delivered(factor
     ) == {"claims.coverage"}
 
 
-async def test_legacy_requested_row_completes_under_its_stored_evaluation_trigger(
-    factory,
-):
+async def test_requested_delivery_bounds_a_trigger_expanded_by_redaction(factory):
+    from src.core.contracts import redact
+
+    trigger = redact("x://a:b@h ".ljust(255, "."))
+    assert trigger == "[REDACTED]h ".ljust(257, ".")
     async with factory.begin() as session:
         await seed_run_task_attempt(session, organization_id=ORG)
         await RunEventRepository(session).append_event(
             run_id="run-1",
             organization_id=ORG,
-            event_id="legacy",
+            event_id="expanded",
             aggregate_type="run",
             aggregate_id="run-1",
             event_type="evaluation.requested",
             event_type_version="1",
             occurred_at=NOW,
             producer="evaluation",
-            deduplication_key="legacy",
+            deduplication_key="expanded",
             destinations=("evaluation",),
             payload={
                 "destination": "evaluation",
-                "trigger": "AKIAIOSFODNN7EXAMPLE",
+                "trigger": trigger,
+                "request_id": "a" * 64,
                 "evaluator_ids": ["claims.coverage"],
             },
         )
     handler = EvaluationOutboxHandler(
         session_factory=factory, registry=build_default_registry()
     )
-    await _relay(factory, {"evaluation": handler}).run_once()
-    assert (await _outbox(factory, "legacy")).status == "delivered"
+    delivery = await _outbox(factory, "expanded")
+    assert await handler(delivery)
+    assert await handler(delivery)
+    async with factory() as session:
+        (row,) = (await session.scalars(select(AgentEvaluationResult))).all()
+    assert (row.trigger, row.status, row.error_code) == (
+        "[REDACTED]h ".ljust(255, "."),
+        "abstained",
+        "no_final_report",
+    )

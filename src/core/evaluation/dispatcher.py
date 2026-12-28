@@ -20,7 +20,7 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
-from sqlalchemy import select, text
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog import get_logger
 
@@ -164,32 +164,16 @@ async def request_evaluation(
     if await session.scalar(lock) is None:
         raise ValueError("run unavailable")
     identity = (str(organization), run_id, destination, dedup_key)
-    tuple_id = str(uuid.uuid5(_NAMESPACE, json.dumps(identity, separators=(",", ":"))))
-    legacy_id = str(uuid.uuid5(_NAMESPACE, "|".join(identity)))
-    # Delimiters can give different runs the same legacy ID. Their individual
-    # run locks cannot serialize the choice of which one gets that ID.
-    if (
-        any("|" in part for part in identity)
-        and session.get_bind().dialect.name == "postgresql"
-    ):
-        await session.execute(
-            text("SELECT pg_advisory_xact_lock(hashtext(:key))"), {"key": legacy_id}
-        )
+    event_id = str(uuid.uuid5(_NAMESPACE, json.dumps(identity, separators=(",", ":"))))
     # A separate READ COMMITTED statement sees the previous holder's commit.
-    existing = await session.execute(
-        select(
-            AgentRunEvent.run_id, AgentRunEvent.payload["destination"].as_string()
-        ).where(
+    existing = await session.scalar(
+        select(AgentRunEvent.event_id).where(
             AgentRunEvent.organization_id == organization,
-            AgentRunEvent.event_id.in_((tuple_id, legacy_id)),
+            AgentRunEvent.event_id == event_id,
         )
     )
-    matches = existing.all()
-    if (run_id, destination) in matches:
+    if existing is not None:
         return False
-    # A rollback writer knows only legacy_id. Use the tuple encoding only
-    # when the legacy ID is already occupied and cannot be inserted again.
-    event_id = tuple_id if matches else legacy_id
     await RunEventRepository(session).append_event(
         run_id=run_id,
         organization_id=organization,
@@ -362,7 +346,9 @@ class EvaluationDispatcher:
                         }
                     )
                 row, is_new = await repository.append_evaluation(
-                    result, organization_id=ctx.organization_id
+                    result,
+                    organization_id=ctx.organization_id,
+                    request_id=ctx.request_id,
                 )
                 if is_new:
                     if (
