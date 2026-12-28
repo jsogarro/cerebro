@@ -24,6 +24,10 @@ class OrderedEvent:
     completed_sequence: int | None = None
 
 
+# A scope component longer than a ContractId can't name a plan or worker.
+_MAX_ID = 255
+
+
 class TrajectoryOrderError(ValueError):
     """A recorded invocation has no corresponding audit event."""
 
@@ -34,7 +38,7 @@ class TrajectoryStep(ContractModel):
     task_id: ContractId
     worker_scope: str | None
     worker_id: ContractId | None
-    depends_on_worker_ids: frozenset[ContractId] | None
+    depends_on_worker_ids: tuple[ContractId, ...] | None
     tool_name: ContractId
     tool_version: Version
     status: ToolInvocationStatus
@@ -115,12 +119,17 @@ def build_trajectory(
         row, event = latest[key], order[key]
         scope = event.worker_scope
         parts = scope.split(":") if scope else []
-        worker = parts[1] if len(parts) == 2 and all(parts) else None
-        parents = (
+        worker = (
+            parts[1]
+            if len(parts) == 2 and all(0 < len(part) <= _MAX_ID for part in parts)
+            else None
+        )
+        known = (
             worker_dependencies.get(worker)
             if worker is not None and worker_dependencies is not None
             else None
         )
+        parents = None if known is None else tuple(sorted(known))
         pair = (row.task_id, scope)
         previous = history.get(pair)
         group, index = ordinal, 0
@@ -143,7 +152,7 @@ def build_trajectory(
             task_id=row.task_id,
             worker_scope=scope,
             worker_id=worker,
-            depends_on_worker_ids=None if parents is None else frozenset(parents),
+            depends_on_worker_ids=parents,
             tool_name=row.tool_name,
             tool_version=row.tool_version,
             status=row.status,

@@ -170,7 +170,7 @@ def test_independent_workers_can_commit_in_either_order():
         assert [
             (s.tool_invocation_id, s.sequence_ordinal, s.depends_on_worker_ids)
             for s in result.calls
-        ] == [(first, 0, {"A"}), (second, 1, {"A"})]
+        ] == [(first, 0, ("A",)), (second, 1, ("A",))]
 
 
 @pytest.mark.parametrize("recorded", [True, False])
@@ -263,9 +263,35 @@ def test_dependencies_keep_only_known_worker_edges():
             for s in steps
         }
         assert by_scope == {
-            "p:A": ("A", frozenset(), positions[0]),
-            "p:B": ("B", frozenset({"A"}), positions[1]),
+            "p:A": ("A", (), positions[0]),
+            "p:B": ("B", ("A",), positions[1]),
             "p:absent": ("absent", None, 2),
             "p:part:B": (None, None, 3),
         }
         assert all(s.depends_on_worker_ids is None for s in view(rows, order).calls)
+
+
+def test_a_long_retry_chain_keeps_counting():
+    rows = [call("x", Status.FAILED), call("y", Status.FAILED), call("z")]
+    order = {
+        row.tool_invocation_id: OrderedEvent(2 * i, "p:A", 2 * i + 1)
+        for i, row in enumerate(rows)
+    }
+    steps = view(rows, order).calls
+    assert [s.retry_index for s in steps] == [0, 1, 2]
+    assert len({s.retry_group for s in steps}) == 1
+
+
+@pytest.mark.parametrize("scope", ["p:" + "w" * 256, "p" * 256 + ":A"])
+def test_an_invalid_scope_component_leaves_the_worker_unknown(scope):
+    rows = [call("x")]
+    steps = view(rows, {"x": OrderedEvent(0, scope)}, deps={"A": set()}).calls
+    assert steps[0].worker_scope == scope
+    assert (steps[0].worker_id, steps[0].depends_on_worker_ids) == (None, None)
+
+
+def test_parents_serialize_in_a_stable_order():
+    deps = {"D": {"C", "B", "A"}}
+    step = view([call("x")], {"x": OrderedEvent(0, "p:D")}, deps=deps).calls[0]
+    assert step.depends_on_worker_ids == ("A", "B", "C")
+    assert '"depends_on_worker_ids":["A","B","C"]' in step.canonical_json()
