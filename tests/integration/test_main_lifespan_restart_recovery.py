@@ -479,6 +479,88 @@ async def test_main_lifespan_shares_one_hook_list_with_the_evaluation_handler(
         assert handler.recorded_hooks[-1] is hook
 
 
+@pytest.mark.parametrize(
+    "mode", ["enabled", "tracing_off", "sdk_disabled", "init_false"]
+)
+async def test_lifespan_mirrors_committed_evaluation_when_otel_initializes(
+    durable_app, monkeypatch, mode
+):
+    from functools import partial
+    from unittest.mock import Mock
+
+    from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    from src.api import main
+    from src.api.services import outbox_relay
+    from src.api.services.evaluation_telemetry import evaluation_result_hook
+    from src.core import otel
+    from src.core.evaluation.events import EVALUATION_TRIGGER_EVENT
+    from src.models.db.run_event import AgentRunEventOutbox
+    from src.models.db.session import get_session_factory
+    from src.repositories.evaluation_result_repository import EvaluationResultRepository
+
+    logs = InMemoryLogRecordExporter()
+    monkeypatch.setattr(main.settings, "ENABLE_TRACING", mode != "tracing_off")
+    monkeypatch.setenv(
+        "OTEL_SDK_DISABLED", "true" if mode == "sdk_disabled" else "false"
+    )
+    init = partial(
+        otel.init_otel, log_exporter=logs, span_exporter=InMemorySpanExporter()
+    )
+    monkeypatch.setattr(
+        otel, "init_otel", Mock(return_value=False) if mode == "init_false" else init
+    )
+    relays = Mock(return_value=[])
+    monkeypatch.setattr(outbox_relay, "build_outbox_relays", relays)
+
+    async with durable_app.router.lifespan_context(durable_app):
+        handler = relays.call_args.kwargs["handlers"]["evaluation"]
+        hooks = durable_app.state.evaluation_recorded_hooks
+        assert handler.recorded_hooks is hooks
+        assert hooks.count(evaluation_result_hook) == int(mode == "enabled")
+
+        run = _seeded_binding("telemetry-run", now=datetime.now(UTC)).run
+        factory = get_session_factory()
+        async with factory.begin() as session:
+            await RunLifecycleRepository(session).create_run(
+                run, organization_id=ORG_ID
+            )
+        assert await handler(
+            AgentRunEventOutbox(
+                run_id=run.run_id,
+                organization_id=uuid.UUID(ORG_ID),
+                payload={"event_type": EVALUATION_TRIGGER_EVENT},
+            )
+        )
+        async with factory() as session:
+            (result,) = await EvaluationResultRepository(
+                session
+            ).list_evaluations_for_run(run.run_id, organization_id=ORG_ID)
+        records = logs.get_finished_logs()
+        if mode == "enabled":
+            (entry,) = records
+            assert entry.log_record.event_name == "gen_ai.evaluation.result"
+            attributes = entry.log_record.attributes
+            assert attributes["cerebro.run_id"] == result.run_id
+            assert attributes["cerebro.evaluator.id"] == result.evaluator_id
+            assert attributes["gen_ai.evaluation.score.label"] == result.status
+        else:
+            assert not records
+
+    if mode == "enabled":
+        async with durable_app.router.lifespan_context(durable_app):
+            new_hooks = durable_app.state.evaluation_recorded_hooks
+            assert (
+                relays.call_args.kwargs["handlers"]["evaluation"].recorded_hooks
+                is new_hooks
+            )
+            assert new_hooks is not hooks
+            assert new_hooks.count(evaluation_result_hook) == 1
+
+
 async def test_main_lifespan_starts_and_stops_every_relay_from_the_factory(
     durable_app, monkeypatch
 ):
