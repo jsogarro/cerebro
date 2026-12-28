@@ -47,7 +47,17 @@ def evaluator_pins(
             )
         )
     if settings.EVALUATION_DISPATCH_ENABLED:
-        pins.extend((registry or cached_default_registry()).pins())
+        registered = (registry or cached_default_registry()).pins()
+        registered_ids = {pin.component_id for pin in registered}
+        for index, builtin in enumerate(pins):
+            component_id = builtin.component_id
+            suffix = 0
+            while component_id in registered_ids:
+                suffix += 1
+                component_id = f"builtin:{builtin.component_id}:{suffix}"
+            if component_id != builtin.component_id:
+                pins[index] = builtin.model_copy(update={"component_id": component_id})
+        pins.extend(registered)
     return pins
 
 

@@ -8,9 +8,9 @@ components it actually used rather than whatever is current.
 """
 
 from enum import StrEnum
-from typing import Literal, NamedTuple, Self
+from typing import Annotated, Literal, NamedTuple, Self
 
-from pydantic import model_validator
+from pydantic import Field, ValidationInfo, field_validator, model_validator
 
 from .base import ContentSha256, ContractId, ContractModel, Version, canonical_sha256
 
@@ -34,6 +34,9 @@ class PinnedCoreKind(StrEnum):
     EVENT_ENVELOPE = "event_envelope"
 
 
+JoinedVersions = Annotated[str, Field(pattern=r"^[\s\S]{1,100}(?:,[\s\S]{1,100})+$")]
+
+
 class PinnedComponentVersion(ContractModel):
     """One component identity pinned to the version a run was admitted with.
 
@@ -47,8 +50,18 @@ class PinnedComponentVersion(ContractModel):
 
     kind: PinnedComponentKind
     component_id: ContractId
-    version: Version
+    version: Version | JoinedVersions
     content_sha256: ContentSha256 | None = None
+
+    @field_validator("version")
+    @classmethod
+    def validate_grouped_version(cls, version: str, info: ValidationInfo) -> str:
+        if (
+            len(version) > 100
+            and info.data.get("kind") != PinnedComponentKind.EVALUATOR
+        ):
+            raise ValueError("Only evaluator pins can group registered versions")
+        return version
 
 
 ChangeKind = Literal["added", "removed", "version", "content"]
