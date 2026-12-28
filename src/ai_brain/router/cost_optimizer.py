@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any
 import yaml  # type: ignore[import-untyped]
 from structlog import get_logger
 
-from src.core.contracts.generation import JUDGE_MODEL_SLUGS
+from src.core.contracts.generation import is_judge_model
 
 if TYPE_CHECKING:
     from ..config.model_config_manager import ModelConfigManager
@@ -264,15 +264,10 @@ class CostOptimizer:
         """Build and validate an immutable catalog snapshot without mutating state."""
         from ..config.model_config_manager import compute_catalog_hash
 
-        enabled_models = config.get_enabled_models()
-        enabled_providers = config.get_enabled_providers()
-        converted: dict[str, ModelSpec] = {}
-        for model_name, model_spec in enabled_models.items():
-            if model_spec.provider not in enabled_providers:
-                continue
-            converted[model_name] = _spec_from_model_specification(
-                model_name, model_spec
-            )
+        converted = {
+            name: _spec_from_model_specification(name, spec)
+            for name, spec in config.get_routable_workers().items()
+        }
 
         if not converted:
             raise ValueError(
@@ -515,7 +510,7 @@ class CostOptimizer:
         source_models = models if models is not None else self.models
 
         for model in source_models.values():
-            if model.name in JUDGE_MODEL_SLUGS:
+            if is_judge_model(model.name):
                 continue
             if allowed_providers and model.provider not in allowed_providers:
                 continue

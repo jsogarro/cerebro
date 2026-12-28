@@ -25,6 +25,14 @@ from src.services.model_invocation import (
 )
 
 JUDGES = ("openai/gpt-5.4-mini", "x-ai/grok-4.3")
+JUDGE_ROUTES = (
+    *JUDGES,
+    "openai/gpt-5.4-mini:nitro",
+    "x-ai/grok-4.3:nitro",
+    "OPENAI/GPT-5.4-MINI",
+    "OpenRouter/X-AI/Grok-4.3:floor",
+    "openrouter:openai/gpt-5.4-mini:online",
+)
 
 
 async def test_strict_stream_refuses_before_transport(monkeypatch):
@@ -114,7 +122,7 @@ async def test_strict_refusal_settlement(openrouter_wire, ledger, contact):
         assert ledger.unknown_cost_usd == Decimal("1")
 
 
-@pytest.mark.parametrize("slug", JUDGES)
+@pytest.mark.parametrize("slug", JUDGE_ROUTES)
 @pytest.mark.parametrize("tier", [None, "simple"])
 async def test_general_tier_cannot_select_judge(openrouter_wire, slug, tier):
     router = ModelRouter({})
@@ -126,16 +134,20 @@ async def test_general_tier_cannot_select_judge(openrouter_wire, slug, tier):
     )
     assert response.success, response.error_message
     (body,) = openrouter_wire.payloads
-    assert body["model"] not in JUDGES
+    assert body["model"] == "anthropic/claude-sonnet-4.6"
 
 
 @pytest.mark.parametrize("configured", [False, True])
-async def test_capable_catalog_excludes_judges(openrouter_wire, configured):
+async def test_capable_catalog_excludes_judges(
+    openrouter_wire, configured, monkeypatch
+):
     router = ModelRouter({})
     provider = openrouter_wire.provider
     await provider.ensure_configuration_loaded()
     worker = "deepseek/deepseek-chat"
-    provider.supported_models = [*JUDGES, worker]
+    for slug in JUDGE_ROUTES:
+        monkeypatch.setitem(MODEL_PRICING, slug, MODEL_PRICING[JUDGES[0]])
+    provider.supported_models = [*JUDGE_ROUTES, worker]
     if configured:
         provider.model_config_manager = AsyncMock()
         provider._model_specs = dict.fromkeys(
@@ -157,7 +169,7 @@ async def test_cost_optimizer_excludes_judges_from_custom_catalog():
         {
             "custom_models": {
                 slug: {**spec, "name": slug, "provider": "openrouter"}
-                for slug in JUDGES
+                for slug in JUDGE_ROUTES
             }
         }
     )
@@ -165,7 +177,7 @@ async def test_cost_optimizer_excludes_judges_from_custom_catalog():
         SimpleNamespace(estimated_tokens=100, domains=[]), {}
     )
     assert candidates
-    assert set(JUDGES).isdisjoint(model.name for model in candidates)
+    assert set(JUDGE_ROUTES).isdisjoint(model.name for model in candidates)
 
 
 @pytest.mark.parametrize("unsupported_first", [False, True])

@@ -16,7 +16,7 @@ from urllib.parse import urljoin
 import httpx
 from structlog import get_logger
 
-from src.core.contracts.generation import JUDGE_MODEL_SLUGS
+from src.core.contracts.generation import is_judge_model
 
 from .base_provider import (
     BaseProvider,
@@ -281,10 +281,12 @@ class OpenRouterProvider(BaseProvider):
             OpenRouter model ID string
         """
         default_model = "anthropic/claude-sonnet-4.6"
-        model = self.tier_mapping.get(
-            tier, self.tier_mapping.get("balanced", default_model)
+        model = str(
+            self.tier_mapping.get(
+                tier, self.tier_mapping.get("balanced", default_model)
+            )
         )
-        return default_model if model in JUDGE_MODEL_SLUGS else str(model)
+        return default_model if is_judge_model(model) else model
 
     def resolve_model_name(
         self, request: ModelRequest, model_name: str | None = None

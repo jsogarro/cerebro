@@ -18,8 +18,8 @@ from structlog import get_logger
 from src.core.config import settings
 from src.core.contracts.generation import (
     GENERATION_POLICY_UNSUPPORTED,
-    JUDGE_MODEL_SLUGS,
     GenerationPolicyUnsupportedError,
+    is_judge_model,
 )
 from src.core.kernel import TypedRegistry
 from src.core.kernel.component_keys import PROVIDER_KEYS
@@ -434,9 +434,7 @@ class ModelRouter:
                     )
                 )
         return [
-            (name, model)
-            for name, model in candidates
-            if model not in JUDGE_MODEL_SLUGS
+            (name, model) for name, model in candidates if not is_judge_model(model)
         ]
 
     async def _make_routing_decision(self, request: ModelRequest) -> dict[str, Any]:
