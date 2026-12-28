@@ -73,6 +73,39 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+def invocation_from_row(row: AgentToolInvocation) -> ToolInvocation:
+    """Reconstruct the public invocation contract from a durable row."""
+
+    schema_version = _validated_schema_version(row.contract_schema_version)
+    return ToolInvocation(
+        schema_version=schema_version,
+        tool_invocation_id=row.tool_invocation_id,
+        run_id=row.run_id,
+        task_id=row.task_id,
+        attempt_id=row.attempt_id,
+        tool_name=row.tool_name,
+        tool_version=row.tool_version,
+        status=ToolInvocationStatus(row.status),
+        capability_scope=row.capability_scope,
+        idempotency_key=row.idempotency_key,
+        input=cast(Mapping[str, Any], row.input),
+        input_trust=TrustClassification(row.input_trust),
+        output=(None if row.output is None else cast(Mapping[str, Any], row.output)),
+        output_trust=(
+            None if row.output_trust is None else TrustClassification(row.output_trust)
+        ),
+        producer_kind=ProducerKind(row.producer_kind),
+        prompt_binding=SessionToolAuditStore._prompt_binding(row),
+        error_code=row.error_code,
+        status_reason=row.status_reason,
+        requested_at=_utc(row.requested_at) or row.requested_at,
+        completed_at=_utc(row.completed_at),
+        lease_owner_id=row.lease_owner_id,
+        lease_expires_at=_utc(row.lease_expires_at),
+        replay_scope_tag=row.replay_scope_tag,
+    )
+
+
 class SessionToolAuditStore:
     """Persist tool audit records through a fresh session per operation."""
 
@@ -597,42 +630,7 @@ class SessionToolAuditStore:
                     f"{prompt_field_name}"
                 )
 
-    @staticmethod
-    def _to_contract(row: AgentToolInvocation) -> ToolInvocation:
-        """Reconstruct the public invocation contract from a durable row."""
-
-        schema_version = _validated_schema_version(row.contract_schema_version)
-        return ToolInvocation(
-            schema_version=schema_version,
-            tool_invocation_id=row.tool_invocation_id,
-            run_id=row.run_id,
-            task_id=row.task_id,
-            attempt_id=row.attempt_id,
-            tool_name=row.tool_name,
-            tool_version=row.tool_version,
-            status=ToolInvocationStatus(row.status),
-            capability_scope=row.capability_scope,
-            idempotency_key=row.idempotency_key,
-            input=cast(Mapping[str, Any], row.input),
-            input_trust=TrustClassification(row.input_trust),
-            output=(
-                None if row.output is None else cast(Mapping[str, Any], row.output)
-            ),
-            output_trust=(
-                None
-                if row.output_trust is None
-                else TrustClassification(row.output_trust)
-            ),
-            producer_kind=ProducerKind(row.producer_kind),
-            prompt_binding=SessionToolAuditStore._prompt_binding(row),
-            error_code=row.error_code,
-            status_reason=row.status_reason,
-            requested_at=_utc(row.requested_at) or row.requested_at,
-            completed_at=_utc(row.completed_at),
-            lease_owner_id=row.lease_owner_id,
-            lease_expires_at=_utc(row.lease_expires_at),
-            replay_scope_tag=row.replay_scope_tag,
-        )
+    _to_contract = staticmethod(invocation_from_row)
 
     @staticmethod
     def _prompt_binding(row: AgentToolInvocation) -> PromptBinding | None:
@@ -826,4 +824,4 @@ async def _find_by_idempotency_key(
     return result.scalars().first()
 
 
-__all__ = ["SessionToolAuditStore"]
+__all__ = ["SessionToolAuditStore", "invocation_from_row"]
