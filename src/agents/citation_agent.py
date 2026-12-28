@@ -42,6 +42,7 @@ from src.core.acquisition.doi import is_valid_doi, titles_match
 from src.core.budget import BudgetExceededError
 from src.core.constants import LONG_TERM_CACHE_TTL
 from src.core.contracts.generation import GenerationPolicyUnsupportedError
+from src.services.prompts import agent_prompts
 
 logger = get_logger()
 
@@ -537,15 +538,7 @@ class CitationAgent(LLMWorkerAgentBase):
         """
         from src.agents.schemas import CitationSchema
 
-        prompt = f"""Format the following academic sources in {style} citation style:
-
-Sources:
-{orjson.dumps(sources, option=orjson.OPT_INDENT_2).decode()}
-
-Format each source as a complete {style} citation with proper formatting.
-Include all available metadata (authors, year, title, journal, DOI).
-
-Return formatted citations as structured JSON."""
+        prompt = agent_prompts.build_citation_worker_prompt(sources, style)
 
         try:
             result = await self._generate_structured_with_routing(

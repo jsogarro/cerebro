@@ -73,8 +73,8 @@ class TestAgentPromptRegistryAndPinsAgree:
         registry = agent_prompts.build_agent_prompt_registry()
         assert registry.digest_of(pin.component_id, pin.version) == pin.content_sha256
 
-    def test_registry_covers_all_five_tracked_types(self) -> None:
-        assert len(agent_prompts.AGENT_PROMPT_TEMPLATE_METADATA) == 5
+    def test_registry_covers_all_tracked_types(self) -> None:
+        assert len(agent_prompts.AGENT_PROMPT_TEMPLATE_METADATA) == 16
         registry = agent_prompts.build_agent_prompt_registry()
         for agent_type in agent_prompts.AGENT_PROMPT_TEMPLATE_METADATA:
             pin = agent_prompts.get_agent_prompt_pin(agent_type)

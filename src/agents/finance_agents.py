@@ -23,10 +23,6 @@ class _FinanceAgentBase(LLMWorkerAgentBase):
     def get_agent_type(self) -> str:
         return self.agent_type
 
-    def _build_prompt(self, query: str, task: AgentTask) -> str:
-        """Return the agent-specific prompt. Overridden by each agent."""
-        raise NotImplementedError
-
     def _precompute(self, task: AgentTask) -> dict[str, Any] | None:
         """Optional hook for deterministic precomputation.
 
@@ -59,18 +55,6 @@ class FinancialAnalysisAgent(_FinanceAgentBase):
             # Non-numeric inputs: leave the answer to the model.
             return None
         return {"ratios": result.model_dump()}
-
-    def _build_prompt(self, query: str, task: AgentTask) -> str:
-        return (
-            "You are a financial analyst. Using ONLY the figures and facts "
-            "provided below (do not invent data), analyze the entity's financial "
-            "health. Where the necessary inputs are present, compute and interpret "
-            "key ratios (e.g. current ratio, quick ratio, debt-to-equity, gross/net "
-            "margin, ROE, ROA, interest coverage). Identify strengths, weaknesses, "
-            "and red flags, and give an overall health assessment. If a figure is "
-            "missing, say so rather than guessing.\n\n"
-            f"Request and provided figures:\n{query}"
-        )
 
 
 class ValuationAgent(_FinanceAgentBase):
@@ -108,36 +92,11 @@ class ValuationAgent(_FinanceAgentBase):
 
         return None
 
-    def _build_prompt(self, query: str, task: AgentTask) -> str:
-        return (
-            "You are a valuation analyst. Using ONLY the assumptions provided "
-            "below (do not fabricate inputs), produce a valuation. Prefer a "
-            "discounted-cash-flow approach when cash flows, a growth rate, and a "
-            "discount rate are given (show the mechanics and the resulting present "
-            "value); use a comparables/multiples approach when multiples are "
-            "provided instead. State the method, the key assumptions used, the "
-            "resulting value, and a brief sensitivity note on the most important "
-            "drivers. If required inputs are missing, state what is needed.\n\n"
-            f"Request and provided assumptions:\n{query}"
-        )
-
 
 class RiskAssessmentAgent(_FinanceAgentBase):
     """Qualitatively assesses the risks of a thesis or portfolio in the query."""
 
     agent_type = "risk_assessment"
-
-    def _build_prompt(self, query: str, task: AgentTask) -> str:
-        return (
-            "You are a risk analyst. For the investment thesis, position, or "
-            "portfolio described below, identify the material risks (e.g. market, "
-            "credit, liquidity, concentration, operational, regulatory, and "
-            "key-assumption risks). For each, note likelihood and potential impact "
-            "qualitatively, suggest mitigations, and give an overall risk rating "
-            "(low / moderate / high) with justification. Base the assessment only "
-            "on what is described.\n\n"
-            f"Described thesis/portfolio:\n{query}"
-        )
 
 
 __all__ = [
