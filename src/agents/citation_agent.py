@@ -400,13 +400,7 @@ class CitationAgent(LLMWorkerAgentBase):
         ).hexdigest()
 
     def _build_prompt(self, sources: list[dict[str, Any]], style: str) -> str:  # type: ignore[override]
-        """Build prompt for Gemini."""
-        sources_text = orjson.dumps(sources, option=orjson.OPT_INDENT_2).decode()
-        return f"""Format the following sources according to {style} citation style:
-
-        {sources_text}
-
-        Provide formatted citations and bibliography in JSON format."""
+        return agent_prompts.build_citation_worker_prompt(sources, style)
 
     def _format_author_list(self, source: dict[str, Any]) -> str:
         """Format author list from source data."""
@@ -538,7 +532,7 @@ class CitationAgent(LLMWorkerAgentBase):
         """
         from src.agents.schemas import CitationSchema
 
-        prompt = agent_prompts.build_citation_worker_prompt(sources, style)
+        prompt = self._build_prompt(sources, style)
 
         try:
             result = await self._generate_structured_with_routing(

@@ -4,9 +4,12 @@ Agent-specific prompt templates.
 This module contains prompts for different research agents.
 """
 
+import ast
 import hashlib
 import inspect
-from collections.abc import Callable, Iterable
+import json
+import textwrap
+from collections.abc import Callable, Iterable, Iterator
 from functools import lru_cache
 from typing import Any, Final
 
@@ -42,10 +45,7 @@ call is allowed; after a tool result, provide the final answer as ordinary text.
 
 
 AGENT_PROMPT_TEMPLATE_METADATA: dict[str, dict[str, str]] = {
-    "citation": {
-        "template": "generate_citation_agent_prompt",
-        "worker_template": "build_citation_worker_prompt",
-    },
+    "citation": {"template": "generate_citation_agent_prompt"},
     "comparative_analysis": {"template": "generate_comparative_agent_prompt"},
     "content_planning": {"template": "generate_content_planning_agent_prompt"},
     "data_analysis": {"template": "generate_data_analysis_agent_prompt"},
@@ -54,17 +54,11 @@ AGENT_PROMPT_TEMPLATE_METADATA: dict[str, dict[str, str]] = {
     "financial_analysis": {"template": "generate_financial_analysis_agent_prompt"},
     "insight_synthesis": {"template": "generate_insight_synthesis_agent_prompt"},
     "literature_review": {"template": "generate_literature_agent_prompt"},
-    "methodology": {
-        "template": "generate_methodology_agent_prompt",
-        "worker_template": "build_methodology_worker_prompt",
-    },
+    "methodology": {"template": "generate_methodology_agent_prompt"},
     "optimization": {"template": "generate_optimization_agent_prompt"},
     "risk_assessment": {"template": "generate_risk_assessment_agent_prompt"},
     "statistical_modeling": {"template": "generate_statistical_modeling_agent_prompt"},
-    "synthesis": {
-        "template": "generate_synthesis_agent_prompt",
-        "worker_template": "build_synthesis_worker_prompt",
-    },
+    "synthesis": {"template": "generate_synthesis_agent_prompt"},
     "valuation": {"template": "generate_valuation_agent_prompt"},
     "verification": {"template": "generate_verification_agent_prompt"},
 }
@@ -75,39 +69,100 @@ def get_agent_prompt_version(agent_type: str) -> str:
     return pin.version if pin else "unversioned"
 
 
-def _source_closure(*roots: Callable[..., str]) -> str:
-    """Include transitive Python helpers and instruction constants in the pin."""
+def _reference_paths(node: ast.AST) -> Iterator[list[str]]:
+    """Yield whole name/attribute chains, including those inside call arguments."""
+    if isinstance(node, ast.AnnAssign):
+        if node.value is not None:
+            yield from _reference_paths(node.value)
+        return
+    attrs = []
+    while isinstance(node, ast.Attribute):
+        attrs.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+        yield [node.id, *reversed(attrs)]
+    else:
+        for child in ast.iter_child_nodes(node):
+            yield from _reference_paths(child)
+
+
+def _prompt_dependencies(
+    fn: Callable[..., Any], source: str, owner: type[Any]
+) -> Iterator[tuple[str, Any]]:
+    for param in inspect.signature(fn).parameters.values():
+        if param.default is not inspect.Parameter.empty:
+            yield f"default:{param.name}", param.default
+    definition = ast.parse(textwrap.dedent(source)).body[0]
+    if not isinstance(definition, ast.FunctionDef):
+        raise TypeError(f"Unsupported prompt builder: {fn.__qualname__}")
+    receiver = fn.__self__ if inspect.ismethod(fn) else owner
+    bindings = {
+        **fn.__globals__,
+        **inspect.getclosurevars(fn).nonlocals,
+        "self": receiver,
+        "cls": receiver,
+    }
+    local_names = set(fn.__code__.co_varnames) - {"self", "cls"}
+    for statement in definition.body:
+        for path in _reference_paths(statement):
+            name, *attrs = path
+            if name in local_names or name not in bindings:
+                continue
+            value = bindings[name]
+            for attr in attrs:
+                if isinstance(value, (str, int, float, bool, bytes, list, tuple, dict)):
+                    break  # e.g. INSTRUCTIONS.strip() depends on the string
+                value = getattr(value, attr)
+            yield ".".join(path), value
+
+
+def _source_closure(root: Callable[..., str], *, owner: type[Any]) -> str:
     parts: dict[str, str] = {}
 
-    def visit(fn: Callable[..., str]) -> None:
-        key = f"{fn.__module__}.{fn.__qualname__}"
-        if key in parts:
-            return
-        parts[key] = inspect.getsource(fn)
-        refs = inspect.getclosurevars(fn)
-        for name, value in {**refs.globals, **refs.nonlocals}.items():
-            if inspect.isfunction(value):
-                visit(value)
-            elif isinstance(value, str):
-                parts[f"{key}:{name}"] = value
+    def record(value: Any, key: str, ancestors: tuple[Any, ...]) -> None:
+        if inspect.isfunction(value) or inspect.ismethod(value):
+            if value not in ancestors:
+                visit(value, key, ancestors)
+        elif inspect.isbuiltin(value) or (
+            isinstance(value, type) and value.__module__ == "builtins"
+        ):
+            parts[key] = f"{value.__module__}.{value.__qualname__}"
+        elif isinstance(value, bytes):
+            parts[key] = repr(value)
+        else:
+            parts[key] = json.dumps(value, sort_keys=True)
 
-    for root in roots:
-        visit(root)
-    return orjson.dumps(parts, option=orjson.OPT_SORT_KEYS).decode()
+    def visit(fn: Callable[..., Any], key: str, ancestors: tuple[Any, ...]) -> None:
+        source = inspect.getsource(fn)
+        parts[key] = source
+        ancestors = (*ancestors, fn)
+        for name, dependency in _prompt_dependencies(fn, source, owner):
+            record(dependency, f"{key}:{name}", ancestors)
+
+    visit(root, f"{root.__module__}.{root.__qualname__}", ())
+    return json.dumps(parts, sort_keys=True, separators=(",", ":"))
 
 
 def _resolve_agent_prompt_spec(
     agent_type: str,
+    builder: Callable[..., str] | None = None,
 ) -> tuple[str, str, Callable[..., str], str] | None:
     metadata = AGENT_PROMPT_TEMPLATE_METADATA.get(agent_type)
     if metadata is None:
         return None
     name = metadata["template"]
-    template_fn = globals()[name]
-    roots = [template_fn]
-    if "worker_template" in metadata:
-        roots.append(globals()[metadata["worker_template"]])
-    source = _source_closure(*roots)
+    # Resolve the same implementation as the application without constructing a worker.
+    from src.agents.llm_worker_base import LLMWorkerAgentBase
+    from src.api.services.component_catalog import (
+        AGENT_KEYS,
+        build_application_component_registry,
+    )
+
+    worker = build_application_component_registry().resolve(AGENT_KEYS[agent_type])
+    if not issubclass(worker, LLMWorkerAgentBase):
+        raise TypeError(f"Not a prompt-driven worker: {agent_type}")
+    template_fn = worker._build_prompt if builder is None else builder
+    source = _source_closure(template_fn, owner=worker)
     version = hashlib.sha256(source.encode()).hexdigest()[:12]
     return f"{agent_type}:{name}", version, template_fn, source
 
@@ -174,11 +229,16 @@ def render_agent_prompt(agent_type: str, *args: Any, **kwargs: Any) -> str:
 
 
 def render_agent_prompt_with_source(
-    agent_type: str, *args: Any, **kwargs: Any
+    agent_type: str,
+    *args: Any,
+    builder: Callable[..., str] | None = None,
+    **kwargs: Any,
 ) -> tuple[str, PromptTemplate]:
     """Render ``agent_type``'s live template callable alongside its live source."""
     try:
-        spec = _resolve_agent_prompt_spec(agent_type)
+        if builder is None and agent_type in AGENT_PROMPT_TEMPLATE_METADATA:
+            builder = globals()[AGENT_PROMPT_TEMPLATE_METADATA[agent_type]["template"]]
+        spec = _resolve_agent_prompt_spec(agent_type, builder)
     except (OSError, TypeError) as exc:
         raise PromptBindingRefusedError(
             f"cannot inspect live prompt template source for {agent_type!r}: {exc}"

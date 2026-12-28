@@ -738,7 +738,7 @@ class LLMWorkerAgentBase(BaseAgent):
         """Render, assemble, bind, verify, and send a tracked worker prompt."""
         agent_type = self.get_agent_type()
         raw_prompt, rendered_template = render_agent_prompt_with_source(
-            agent_type, *prompt_args
+            agent_type, *prompt_args, builder=self._build_prompt
         )
         assembled = self._with_brief(raw_prompt, task)
         rendered = bind_agent_prompt(

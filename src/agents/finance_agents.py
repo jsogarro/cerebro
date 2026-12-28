@@ -11,6 +11,7 @@ from structlog import get_logger
 
 from src.agents.llm_worker_base import LLMWorkerAgentBase
 from src.agents.models import AgentTask
+from src.services.prompts import agent_prompts
 
 logger = get_logger()
 
@@ -40,6 +41,9 @@ class FinancialAnalysisAgent(_FinanceAgentBase):
 
     agent_type = "financial_analysis"
 
+    def _build_prompt(self, query: str, task: AgentTask) -> str:
+        return agent_prompts.generate_financial_analysis_agent_prompt(query, task)
+
     def _precompute(self, task: AgentTask) -> dict[str, Any] | None:
         """Compute exact financial ratios when structured parameters provided."""
         params = task.input_data.get("parameters", {})
@@ -61,6 +65,9 @@ class ValuationAgent(_FinanceAgentBase):
     """Produces a valuation from assumptions supplied in the query."""
 
     agent_type = "valuation"
+
+    def _build_prompt(self, query: str, task: AgentTask) -> str:
+        return agent_prompts.generate_valuation_agent_prompt(query, task)
 
     def _precompute(self, task: AgentTask) -> dict[str, Any] | None:
         """Compute exact DCF when structured parameters provided."""
@@ -97,6 +104,9 @@ class RiskAssessmentAgent(_FinanceAgentBase):
     """Qualitatively assesses the risks of a thesis or portfolio in the query."""
 
     agent_type = "risk_assessment"
+
+    def _build_prompt(self, query: str, task: AgentTask) -> str:
+        return agent_prompts.generate_risk_assessment_agent_prompt(query, task)
 
 
 __all__ = [

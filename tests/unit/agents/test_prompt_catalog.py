@@ -1,6 +1,7 @@
 import hashlib
 import inspect
 import json
+import runpy
 from unittest.mock import AsyncMock
 
 import pytest
@@ -75,22 +76,119 @@ def test_digest_includes_transitive_template_helpers(monkeypatch):
 
 
 @pytest.mark.parametrize("name", ["data_analysis", "financial_analysis"])
-def test_editing_a_prompt_changes_its_pin(name, monkeypatch):
+async def test_editing_a_prompt_changes_its_pin(name, monkeypatch, tmp_path):
     pin = agent_prompts.get_agent_prompt_pin(name)
     assert pin is not None
     worker = build_application_component_registry().resolve(AGENT_KEYS[name])()
-    task = AgentTask("probe", name, {})
-    assert worker._build_prompt("probe", task) == agent_prompts.render_agent_prompt(
-        name, "probe", task
+    task = AgentTask("probe", name, {"query": "probe"})
+    send = AsyncMock(return_value=("response", 0.9))
+    monkeypatch.setattr(worker, "_generate_with_routing", send)
+    await worker.execute(task)
+    original_text = send.await_args.args[0]
+
+    template_name = pin.component_id.split(":")[1]
+    original = getattr(agent_prompts, template_name)
+    source = inspect.getsource(original)
+    path = tmp_path / "agent_prompts.py"
+    path.write_text(
+        source.replace("    return ", '    return "Edited instructions. " + ', 1)
     )
-
-    def edited_prompt(query, task):
-        return f"Edited instructions for {query}"
-
-    monkeypatch.setattr(agent_prompts, pin.component_id.split(":")[1], edited_prompt)
+    edited_prompt = runpy.run_path(
+        str(path), init_globals=vars(agent_prompts), run_name=original.__module__
+    )[template_name]
+    monkeypatch.setattr(agent_prompts, template_name, edited_prompt)
     agent_prompts.get_agent_prompt_pin.cache_clear()
-    assert worker._build_prompt("probe", task) == "Edited instructions for probe"
+    await worker.execute(task)
+    edited_text = send.await_args.args[0]
+    assert edited_text == "Edited instructions. " + original_text
     assert agent_prompts.get_agent_prompt_pin(name).content_sha256 != pin.content_sha256
+
+
+async def test_execute_pins_the_worker_override(monkeypatch):
+    worker = build_application_component_registry().resolve(
+        AGENT_KEYS["data_analysis"]
+    )()
+    task = AgentTask("probe", "data_analysis", {"query": "probe"})
+    original = agent_prompts.get_agent_prompt_pin("data_analysis")
+
+    def override(self, query, task):
+        return f"Override {query}"
+
+    monkeypatch.setattr(type(worker), "_build_prompt", override)
+    send = AsyncMock(return_value=("response", 0.9))
+    monkeypatch.setattr(worker, "_generate_with_routing", send)
+    await worker.execute(task)
+    assert send.await_args.args[0].startswith("Override probe")
+    agent_prompts.get_agent_prompt_pin.cache_clear()
+    assert agent_prompts.get_agent_prompt_pin("data_analysis") != original
+
+
+@pytest.mark.parametrize("name", ["methodology", "citation", "synthesis"])
+async def test_unused_template_does_not_change_worker_pin(name, monkeypatch):
+    worker = build_application_component_registry().resolve(AGENT_KEYS[name])()
+    send = AsyncMock(return_value=CitationSchema())
+    monkeypatch.setattr(worker, "_generate_structured_with_routing", send)
+
+    async def render():
+        if name == "citation":
+            await worker._format_citations_with_gemini([], "APA")
+            return send.await_args.args[0]
+        return worker._build_prompt({})
+
+    original_text = await render()
+    original_pin = agent_prompts.get_agent_prompt_pin(name)
+
+    def unused(*args):
+        return "unused"
+
+    monkeypatch.setattr(agent_prompts, original_pin.component_id.split(":")[1], unused)
+    agent_prompts.get_agent_prompt_pin.cache_clear()
+    assert await render() == original_text
+    assert agent_prompts.get_agent_prompt_pin(name) == original_pin
+
+
+@pytest.mark.parametrize("dependency", ["OPT_INDENT_2", "dumps"])
+async def test_pin_tracks_attribute_used_by_worker(dependency, monkeypatch):
+    worker = build_application_component_registry().resolve(AGENT_KEYS["citation"])()
+    send = AsyncMock(return_value=CitationSchema())
+    monkeypatch.setattr(worker, "_generate_structured_with_routing", send)
+    sources = [{"title": "Probe"}]
+    await worker._format_citations_with_gemini(sources, "APA")
+    original_text = send.await_args.args[0]
+
+    original_pin = agent_prompts.get_agent_prompt_pin("citation")
+
+    def formatter(*args, **kwargs):
+        return b"edited formatter"
+
+    unrelated = agent_prompts.get_agent_prompt_pin("valuation")
+    monkeypatch.setattr(
+        agent_prompts.orjson,
+        dependency,
+        0 if dependency == "OPT_INDENT_2" else formatter,
+    )
+    agent_prompts.get_agent_prompt_pin.cache_clear()
+    await worker._format_citations_with_gemini(sources, "APA")
+    assert send.await_args.args[0] != original_text
+    assert agent_prompts.get_agent_prompt_pin("citation") != original_pin
+    assert agent_prompts.get_agent_prompt_pin("valuation") == unrelated
+
+
+def test_pin_tracks_helper_defaults(monkeypatch):
+    def helper(query, task, instruction="First"):
+        return f"{instruction}: {query}"
+
+    worker = build_application_component_registry().resolve(
+        AGENT_KEYS["data_analysis"]
+    )()
+    monkeypatch.setattr(agent_prompts, "generate_data_analysis_agent_prompt", helper)
+    task = AgentTask("probe", "data_analysis", {})
+    original = agent_prompts.get_agent_prompt_pin("data_analysis")
+    assert worker._build_prompt("probe", task) == "First: probe"
+    helper.__defaults__ = ("Second",)
+    agent_prompts.get_agent_prompt_pin.cache_clear()
+    assert worker._build_prompt("probe", task) == "Second: probe"
+    assert agent_prompts.get_agent_prompt_pin("data_analysis") != original
 
 
 def test_registry_refuses_same_version_different_body():
