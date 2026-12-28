@@ -52,6 +52,11 @@ llm_cost_drift_events_total = Counter(
     ["method", "route", "direction"],
 )
 
+run_pins_failed_total = Counter(
+    "cerebro_run_pins_failed_total",
+    "Admission attempts where component pin collection failed",
+)
+
 run_ownership_expired_total = Counter(
     "cerebro_run_ownership_expired_total",
     "Runs whose owner's lease expired and that reconciliation took over",

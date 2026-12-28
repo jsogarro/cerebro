@@ -7,7 +7,7 @@ import re
 import shutil
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -22,10 +22,11 @@ from src.ai_brain.config.model_config_manager import (
     compute_catalog_hash,
 )
 from src.ai_brain.config.model_schemas import ModelConfiguration
-from src.ai_brain.router.cost_optimizer import CostOptimizer
+from src.ai_brain.router.cost_optimizer import CostOptimizer, ModelTier
 from src.ai_brain.router.factory import MASRRuntime
 from src.ai_brain.router.masr import MASRouter
 from src.ai_brain.router.routing_types import RoutingStrategy
+from src.core.config import settings
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
@@ -48,6 +49,128 @@ def _copy_catalog(tmp_path: Path) -> Path:
     dest = tmp_path / "models"
     shutil.copytree(DEFAULT_MODEL_CONFIG_DIR, dest)
     return dest
+
+
+@pytest.mark.usefixtures("forbid_network")
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_nonfinite_custom_model_does_not_interrupt_routing(monkeypatch, enabled):
+    monkeypatch.setattr(settings, "RUN_PINS_ENABLED", enabled)
+    spec = {
+        "name": "custom",
+        "provider": "custom",
+        "tier": ModelTier.STANDARD,
+        "cost_per_1k_tokens": 0.001,
+        "avg_latency_ms": 10,
+        "context_window": 100000,
+        "quality_score": float("nan"),
+    }
+    baseline = MASRouter()
+    router = MASRouter({"cost_optimizer": {"custom_models": {"custom": spec}}})
+    try:
+        expected = await baseline.route(
+            "hello", strategy=RoutingStrategy.COST_EFFICIENT
+        )
+        actual = await router.route("hello", strategy=RoutingStrategy.COST_EFFICIENT)
+        assert (
+            actual.fallback_strategy == expected.fallback_strategy != "error_recovery"
+        )
+        assert (
+            actual.optimization_result.primary_model
+            == expected.optimization_result.primary_model
+        )
+        assert (
+            actual.optimization_result.fallback_models
+            == expected.optimization_result.fallback_models
+        )
+        assert actual.routing_catalog_sha256 is not None
+        assert _HEX64.fullmatch(actual.routing_catalog_sha256)
+        digests = []
+        for value in ("nan", "inf", "-inf", "nan"):
+            spec["quality_score"] = float(value)
+            snapshot = CostOptimizer(
+                {"custom_models": {"custom": spec}}
+            ).active_snapshot
+            digests.append(snapshot.routing_sha256)
+        assert digests[0] == digests[3] == actual.routing_catalog_sha256
+        assert all(_HEX64.fullmatch(digest) for digest in digests)
+        assert len(set(digests)) == 3
+    finally:
+        await router.close()
+        await baseline.close()
+
+
+@pytest.mark.usefixtures("forbid_network")
+@pytest.mark.parametrize("analyzer_fails", [False, True])
+async def test_fingerprint_failure_preserves_routing(monkeypatch, analyzer_fails):
+    router = MASRouter({"enable_caching": False})
+    baseline = MASRouter({"enable_caching": False})
+    try:
+        if analyzer_fails:
+            for instance in (router, baseline):
+                monkeypatch.setattr(
+                    instance.complexity_analyzer,
+                    "analyze",
+                    AsyncMock(side_effect=RuntimeError("analyzer offline")),
+                )
+        expected = await baseline.route("hello")
+        monkeypatch.setattr(
+            "src.ai_brain.router.cost_optimizer.canonical_sha256",
+            Mock(side_effect=RuntimeError("fingerprint unavailable")),
+        )
+        actual = await router.route("hello")
+        assert actual.fallback_strategy == expected.fallback_strategy
+        assert (
+            actual.optimization_result.primary_model
+            == expected.optimization_result.primary_model
+        )
+        assert (
+            actual.optimization_result.fallback_models
+            == expected.optimization_result.fallback_models
+        )
+        assert actual.routing_catalog_sha256 is None
+    finally:
+        await router.close()
+        await baseline.close()
+
+
+@pytest.mark.usefixtures("forbid_network")
+async def test_catalog_comparison_tracks_routable_inputs_across_decisions():
+    manager = ModelConfigManager({"environment": "development"})
+    await manager.initialize()
+    router = MASRouter(model_config_manager=manager)
+    try:
+        config = manager.current_config.model_dump(mode="json")
+        first = await router.route(query="compare routing models")
+        config["metadata"]["maintainer"] = "another maintainer"
+        await router.reload_configuration(config)
+        edited = await router.route(query="compare routing models")
+        assert first.catalog_hash != edited.catalog_hash
+
+        assert first.routing_catalog_sha256 == edited.routing_catalog_sha256
+        strengths = config["models"]["llama3.3:70b"]["strengths"]
+        strengths[strengths.index("fast")] = "quick"
+        await router.reload_configuration(config)
+        relabeled = await router.route(query="compare routing models")
+        assert (
+            relabeled.optimization_result.primary_model
+            == edited.optimization_result.primary_model
+        )
+        assert (
+            relabeled.optimization_result.fallback_models
+            == edited.optimization_result.fallback_models
+        )
+        assert relabeled.routing_catalog_sha256 == edited.routing_catalog_sha256
+        config["models"]["deepseek-v3"]["quality_score"] = 0.11
+        await router.reload_configuration(config)
+        changed = await router.route(query="compare routing models")
+        assert changed.routing_catalog_sha256 != edited.routing_catalog_sha256
+        config["models"]["deepseek-v3"]["strengths"].append("vision")
+        await router.reload_configuration(config)
+        multimodal = await router.route(query="compare routing models")
+        assert multimodal.routing_catalog_sha256 != changed.routing_catalog_sha256
+    finally:
+        await router.close()
+        await manager.close()
 
 
 @pytest.mark.asyncio
@@ -666,6 +789,7 @@ async def test_inflight_fallback_decision_uses_pinned_snapshot_hash(
     await manager.initialize()
     router = MASRouter(config={"enable_caching": False}, model_config_manager=manager)
     old_hash = router.catalog_hash
+    old_routing_digest = router.get_catalog_snapshot().routing_sha256
 
     entered = asyncio.Event()
     release = asyncio.Event()
@@ -694,6 +818,11 @@ async def test_inflight_fallback_decision_uses_pinned_snapshot_hash(
     fallback_decision = await task
     assert fallback_decision.fallback_strategy == "error_recovery"
     assert fallback_decision.catalog_hash == old_hash
+    assert fallback_decision.routing_catalog_sha256 == old_routing_digest
+    assert (
+        fallback_decision.routing_catalog_sha256
+        != router.get_catalog_snapshot().routing_sha256
+    )
     assert fallback_decision.optimization_result.catalog_hash == old_hash
 
     await router.close()

@@ -28,6 +28,7 @@ from src.agents.llm_worker_base import (
 from src.agents.models import AgentResult, AgentTask
 from src.agents.supervisors.verification_loop import (
     MAX_VERIFICATION_REVISION_ROUNDS,
+    VERIFICATION_LOOP_EVALUATOR,
     VerificationLoop,
     extract_verifiable_text,
 )
@@ -38,12 +39,14 @@ from src.core.budget import (
     BudgetLedger,
     check_plan_fits,
 )
+from src.core.capabilities import PINNED_VERSIONS_CONTEXT_KEY
 from src.core.contracts import (
     CollaborationMode,
     ExecutionPlan,
     FallbackMode,
     WorkerAssignment,
 )
+from src.core.contracts.pinning import PinnedVersions
 from src.core.otel import trace_run_span, trace_worker_span
 from src.core.tools.trajectory import dependencies_from_edges
 from src.services.model_invocation import (
@@ -78,7 +81,6 @@ CapabilityChecker = Callable[[str], bool]
 UpstreamChecker = Callable[[str, int], bool]
 """``(worker_type, direct_parent_count)`` -> can that consumer use the data."""
 
-VERIFICATION_LOOP_EVALUATOR = "verification_loop"
 SUPPORTED_EVALUATOR_REQUIREMENTS = frozenset({VERIFICATION_LOOP_EVALUATOR})
 
 # Workflow definitions at an earlier major version ordered workers by edges
@@ -297,11 +299,16 @@ class ExecutionPlanTopologyExecutor:
         self._upstream_checker = upstream_checker
         self._verifier = verifier
 
-    def admit(self, plan: ExecutionPlan) -> None:
+    def admit(self, plan: ExecutionPlan, *, pins: PinnedVersions | None = None) -> None:
         """Reject unsupported authority synchronously, before any dispatch."""
 
         decision = plan.routing_decision
         unsupported = self._unsupported_reason(plan)
+        if unsupported is None and len(decision.domains) > 1:
+            try:
+                resolve_multi_domain_merge_config(pins)
+            except ValueError as exc:
+                unsupported = str(exc)
         if unsupported is not None:
             error = ExecutionTopologyUnsupportedError(unsupported)
             record_topology_rejected(plan, error.code, unsupported)
@@ -356,7 +363,7 @@ class ExecutionPlanTopologyExecutor:
     ) -> PlanExecutionResult:
         """Execute plan-local worker instances without consulting MASR or supervisors."""
 
-        self.admit(plan)
+        self.admit(plan, pins=task.context.get(PINNED_VERSIONS_CONTEXT_KEY))
         run_id = str(
             task.context.get("run_id") or plan.run_id or plan.execution_plan_id
         )
@@ -449,7 +456,9 @@ class ExecutionPlanTopologyExecutor:
             merge_per_domain_outputs: dict[str, str] = {}
             merge_truncated_domains: list[str] = []
             if is_multi_domain_merge:
-                merge_strategy, merge_char_limit = resolve_multi_domain_merge_config()
+                merge_strategy, merge_char_limit = resolve_multi_domain_merge_config(
+                    task.context.get(PINNED_VERSIONS_CONTEXT_KEY)
+                )
                 (
                     upstream,
                     merge_per_domain_outputs,
@@ -842,10 +851,6 @@ class ExecutionPlanTopologyExecutor:
                 return "multi-domain plans require hierarchical or parallel mode"
             if len(decision.workers) < len(decision.domains):
                 return "multi-domain plans require at least one worker per domain"
-            try:
-                resolve_multi_domain_merge_config()
-            except ValueError as exc:
-                return str(exc)
         unsupported_evaluators = (
             set(decision.evaluator_requirements) - SUPPORTED_EVALUATOR_REQUIREMENTS
         )

@@ -5,6 +5,7 @@ experiment tooling from ``src.evals``.
 """
 
 import uuid
+from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -14,6 +15,8 @@ from typing import Protocol
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.contracts import EvaluationResult
+from src.core.contracts.base import canonical_sha256
+from src.core.contracts.pinning import PinnedComponentKind, PinnedComponentVersion
 from src.core.evaluation.events import derive_evaluation_result_id
 
 NOT_ATTEMPTED = "not_attempted"
@@ -87,12 +90,38 @@ class Evaluator(Protocol):
 class EvaluatorRegistry:
     def __init__(self) -> None:
         self._evaluators: dict[tuple[str, str], Evaluator] = {}
+        self._input_digests: dict[tuple[str, str], str] = {}
 
-    def register(self, evaluator: Evaluator) -> None:
+    def register(
+        self, evaluator: Evaluator, *, input_sha256: str | None = None
+    ) -> None:
         key = (evaluator.evaluator_id, evaluator.evaluator_version)
         if key in self._evaluators:
             raise ValueError(f"evaluator {key!r} is already registered")
         self._evaluators[key] = evaluator
+        if input_sha256 is not None:
+            self._input_digests[key] = input_sha256
+
+    def pins(self) -> tuple[PinnedComponentVersion, ...]:
+        versions_by_id: dict[str, list[str]] = defaultdict(list)
+        for name, version in sorted(self._evaluators):
+            versions_by_id[name].append(version)
+
+        pins = []
+        for name, versions in versions_by_id.items():
+            digests = [self._input_digests.get((name, version)) for version in versions]
+            digest = digests[0]
+            if len(digests) > 1 and any(digests):
+                digest = canonical_sha256(digests)
+            pins.append(
+                PinnedComponentVersion(
+                    kind=PinnedComponentKind.EVALUATOR,
+                    component_id=name,
+                    version=",".join(versions),
+                    content_sha256=digest,
+                )
+            )
+        return tuple(pins)
 
     def evaluators(self) -> tuple[Evaluator, ...]:
         return tuple(self._evaluators[key] for key in sorted(self._evaluators))
@@ -128,7 +157,8 @@ def build_default_registry() -> EvaluatorRegistry:
             ClaimSupportEvaluationService(
                 manifest,
                 FilesystemSnapshotStore(root=Path(settings.SOURCE_SNAPSHOT_DIR)),
-            )
+            ),
+            input_sha256=manifest.sha256,
         )
 
     if settings.CITATION_CORPUS:
@@ -142,7 +172,15 @@ def build_default_registry() -> EvaluatorRegistry:
         for evaluator in citation_check_evaluators(
             corpus, manifest.metadata_candidates if manifest else None
         ):
-            registry.register(evaluator)
+            registry.register(
+                evaluator,
+                input_sha256=canonical_sha256(
+                    {
+                        "corpus": settings.CITATION_CORPUS_SHA256,
+                        "manifest": manifest.sha256 if manifest else None,
+                    }
+                ),
+            )
     return registry
 
 

@@ -7,19 +7,30 @@ from typing import Any
 from src.agents.models import AgentResult
 from src.agents.supervisors.verification_loop import extract_verifiable_text
 from src.core.config import settings
+from src.core.contracts.pinning import PinnedComponentKind, PinnedVersions
 
 VALID_MULTI_DOMAIN_MERGE_STRATEGIES = frozenset({"concat", "llm"})
+MERGE_POLICY_ID = "multi-domain-merge"
 
 
-def resolve_multi_domain_merge_config() -> tuple[str, int]:
-    """Read and validate ``MULTI_DOMAIN_MERGE_STRATEGY`` and char limit."""
-    strategy = str(settings.MULTI_DOMAIN_MERGE_STRATEGY).strip().lower()
+def resolve_multi_domain_merge_config(
+    pins: PinnedVersions | None = None,
+) -> tuple[str, int]:
+    """Use the admitted strategy and character limit when available."""
+    version = (
+        pins.version_of(PinnedComponentKind.POLICY, MERGE_POLICY_ID) if pins else None
+    )
+    if version is None:
+        strategy = str(settings.MULTI_DOMAIN_MERGE_STRATEGY).strip().lower()
+        char_limit = int(settings.MULTI_DOMAIN_MERGE_PER_DOMAIN_CHAR_LIMIT)
+    else:
+        strategy, raw_limit = version.split(":")
+        char_limit = int(raw_limit)
     if strategy not in VALID_MULTI_DOMAIN_MERGE_STRATEGIES:
         raise ValueError(
             f"MULTI_DOMAIN_MERGE_STRATEGY must be one of "
             f"{sorted(VALID_MULTI_DOMAIN_MERGE_STRATEGIES)}; got {strategy!r}"
         )
-    char_limit = int(settings.MULTI_DOMAIN_MERGE_PER_DOMAIN_CHAR_LIMIT)
     if char_limit < 1:
         raise ValueError(
             f"MULTI_DOMAIN_MERGE_PER_DOMAIN_CHAR_LIMIT must be >= 1; got {char_limit}"

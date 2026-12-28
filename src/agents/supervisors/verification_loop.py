@@ -14,6 +14,7 @@ from src.qa.mast import MASTLabeler, format_mast_labels_for_metadata
 logger = get_logger()
 
 MAX_VERIFICATION_REVISION_ROUNDS = 2
+VERIFICATION_LOOP_EVALUATOR = "verification_loop"
 
 _VERDICT_RE = re.compile(
     r"^[\s>#*_`-]*verdict[\s*_`]*[:=][\s*_`]*([a-z]+)", re.IGNORECASE | re.MULTILINE
