@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import stat
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -116,9 +117,53 @@ class VerifiedDataset(_Record):
     cases: list[dict[str, Any]]
 
 
+def _within(path: Path, directory: Path) -> bool:
+    if path.is_relative_to(directory):
+        return True
+    return directory.exists() and any(
+        p.exists() and p.samefile(directory) for p in (path, *path.parents)
+    )
+
+
+def _custody_root() -> Path:
+    return (
+        Path(os.getenv("CEREBRO_EVAL_HOLDOUT_DIR", "~/.cerebro/holdout"))
+        .expanduser()
+        .resolve()
+    )
+
+
+def _public_path(path: Path) -> Path:
+    resolved = path.resolve()
+    if _within(resolved, _custody_root()):
+        raise ManifestError("I1", "public input inside custody")
+    return resolved
+
+
+def _open_resolved(path: Path, flags: int) -> int:
+    # Pin each resolved directory so a renamed ancestor cannot redirect the open.
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(path.anchor, directory_flags)
+    try:
+        for component in path.parts[1:-1]:
+            child = os.open(component, directory_flags, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        return os.open(path.name, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    finally:
+        os.close(parent)
+
+
+def _checkout(path: Path) -> Path | None:
+    return next((p for p in path.parents if (p / ".git").exists()), None)
+
+
 def _read_manifest(manifest_path: Path) -> DatasetManifest:
     try:
-        return DatasetManifest.model_validate_json(manifest_path.read_bytes())
+        with os.fdopen(
+            _open_resolved(_public_path(manifest_path), os.O_RDONLY), "rb"
+        ) as stream:
+            return DatasetManifest.model_validate_json(stream.read())
     except ValidationError as exc:
         error = exc.errors(include_input=False)[0]
         code = "I1" if error["loc"][:1] == ("files",) else "schema"
@@ -148,20 +193,26 @@ def _case_index(raw: bytes, path: Path) -> dict[str, dict[str, Any]]:
     return indexed
 
 
+def _read_public_file(directory: Path, file: DatasetFile) -> bytes:
+    path = _public_path(directory / file.path)
+    if ".." in Path(file.path).parts or not _within(path, directory):
+        raise ManifestError("I1", f"path outside dataset: {file.path}")
+    try:
+        with os.fdopen(_open_resolved(path, os.O_RDONLY), "rb") as stream:
+            raw = stream.read()
+    except OSError as exc:
+        raise ManifestError("I1", file.path) from exc
+    if len(raw) != file.bytes or hashlib.sha256(raw).hexdigest() != file.sha256:
+        raise ManifestError("I1", file.path)
+    return raw
+
+
 def _public_cases(
     directory: Path, manifest: DatasetManifest
 ) -> dict[str, dict[str, Any]]:
     cases: dict[str, dict[str, Any]] = {}
     for file in manifest.files:
-        path = (directory / file.path).resolve()
-        if ".." in Path(file.path).parts or not path.is_relative_to(directory):
-            raise ManifestError("I1", f"path outside dataset: {file.path}")
-        try:
-            raw = path.read_bytes()
-        except OSError as exc:
-            raise ManifestError("I1", file.path) from exc
-        if len(raw) != file.bytes or hashlib.sha256(raw).hexdigest() != file.sha256:
-            raise ManifestError("I1", file.path)
+        raw = _read_public_file(directory, file)
         indexed = _case_index(raw, Path(file.path))
         if cases.keys() & indexed.keys():
             raise ManifestError("I2", "duplicate id across dataset files")
@@ -203,25 +254,35 @@ def _verified_contents(
             public.append(case)
     _verify_cases(public, cases)
     _verify_splits(manifest, ordered, by_id)
-    token = manifest.canary.encode()
-    for path in (REPO_ROOT / "src").rglob("*"):
-        if (
-            "__pycache__" not in path.parts
-            and path.is_file()
-            and not path.is_symlink()
-            and token in path.read_bytes()
-        ):
-            raise ManifestError(
-                "I8", f"dataset canary in {path.relative_to(REPO_ROOT)}"
-            )
+    _verify_canary(
+        _checkout(manifest_path.resolve()) or REPO_ROOT, manifest.canary.encode()
+    )
     return manifest, cases
+
+
+def _verify_canary(checkout: Path, token: bytes) -> None:
+    src = checkout / "src"
+    if src.is_symlink():
+        raise ManifestError("I8", "symlinked source directory")
+    custody = _custody_root()
+    if _within(custody, src) or _within(src, custody):
+        raise ManifestError("I1", "source scan overlaps custody")
+    for path in src.rglob("*"):
+        if "__pycache__" in path.parts:
+            continue
+        if path.is_symlink():
+            raise ManifestError(
+                "I8", f"symlink in source: {path.relative_to(checkout)}"
+            )
+        if path.is_file() and token in path.read_bytes():
+            raise ManifestError("I8", f"dataset canary in {path.relative_to(checkout)}")
 
 
 def _verify_splits(
     manifest: DatasetManifest, ordered: list[CaseDigest], by_id: dict[str, CaseDigest]
 ) -> None:
     for name, split in manifest.splits.items():
-        lines = [f"{c.id}:{c.sha256}" for c in ordered if c.split == name]
+        lines = sorted(f"{c.id}:{c.sha256}" for c in ordered if c.split == name)
         if split.case_count != len(lines) or split.split_sha256 != _digest_lines(lines):
             raise ManifestError("I3", name)
     if manifest.content_sha256 != _digest_lines(
@@ -243,13 +304,13 @@ def _digest_lines(lines: list[str]) -> str:
 
 
 def verify_manifest(manifest_path: Path) -> DatasetManifest:
-    manifest, _ = _verified_contents(manifest_path)
+    manifest, _ = _verified_contents(manifest_path.resolve())
     return manifest
 
 
 def ensure_outside_repo(path: Path, repo_root: Path) -> Path:
     resolved = path.resolve()
-    if resolved.is_relative_to(repo_root.resolve()):
+    if _within(resolved, repo_root.resolve()):
         raise HoldoutAccessError(
             "holdout_in_repo", "holdout resolves inside the repository"
         )
@@ -264,7 +325,7 @@ def _read_external_split(
     allow_sealed: bool,
     purpose: SealedPurpose | None,
 ) -> dict[str, dict[str, Any]]:
-    if not allow_sealed:
+    if allow_sealed is not True:
         raise HoldoutAccessError("holdout_access", "explicit sealed access required")
     if purpose not in ("calibration_certification", "release_candidate"):
         raise HoldoutAccessError("holdout_purpose", "a sign-off purpose is required")
@@ -272,10 +333,14 @@ def _read_external_split(
         raise HoldoutAccessError("holdout_ci", "scheduled access is forbidden")
     if os.getenv("CI", "") not in ("", "false"):
         raise HoldoutAccessError("holdout_ci", "CI access is forbidden")
-    directory = _holdout_directory(manifest_path)
+    checkout = _checkout(manifest_path)
+    directory = ensure_outside_repo(_custody_root(), REPO_ROOT)
+    if checkout:
+        directory = ensure_outside_repo(directory, checkout)
+    _check_ledger_location(manifest_path, manifest.name, checkout)
     path = directory / f"{manifest.name}-{split}.jsonl"
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = _open_resolved(path, os.O_RDONLY)
         with os.fdopen(fd, "rb") as stream:
             _check_holdout_mode(fd)
             return _case_index(stream.read(), path)
@@ -285,13 +350,34 @@ def _read_external_split(
         raise HoldoutAccessError("holdout_file", path.name) from exc
 
 
-def _holdout_directory(manifest_path: Path) -> Path:
-    configured = Path(os.environ.get("CEREBRO_EVAL_HOLDOUT_DIR", "~/.cerebro/holdout"))
-    directory = ensure_outside_repo(configured.expanduser(), REPO_ROOT)
-    for parent in manifest_path.resolve().parents:
-        if (parent / ".git").exists():
-            return ensure_outside_repo(directory, parent)
-    return directory
+def _check_ledger_location(
+    manifest_path: Path, name: str, checkout: Path | None
+) -> None:
+    dataset = Path("datasets") / name
+    if checkout is None or manifest_path != checkout / dataset / "manifest.json":
+        raise HoldoutAccessError(
+            "holdout_ledger", "expected the checkout dataset manifest"
+        )
+    paths = [
+        str(dataset / filename) for filename in ("manifest.json", "holdout_access.log")
+    ]
+    try:
+        result = subprocess.run(
+            ["git", "ls-tree", "--format=%(objectmode)", "HEAD", "--", *paths],
+            cwd=checkout,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise HoldoutAccessError(
+            "holdout_ledger", "could not verify committed ledger"
+        ) from exc
+    modes = result.stdout.splitlines()
+    if len(modes) != len(paths) or not set(modes) <= {"100644", "100755"}:
+        raise HoldoutAccessError(
+            "holdout_ledger", "expected a committed manifest and ledger"
+        )
 
 
 def _check_holdout_mode(fd: int) -> None:
@@ -308,7 +394,7 @@ def _append_access(path: Path, ref: DatasetRef, purpose: SealedPurpose | None) -
             "label": ref.label,
             "caller": getpass.getuser(),
         }
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = _open_resolved(path, os.O_WRONLY | os.O_APPEND)
         with os.fdopen(fd, "a", encoding="utf-8") as ledger:
             if stat.S_ISREG(os.fstat(fd).st_mode):
                 ledger.write(json.dumps(entry) + "\n")
@@ -327,6 +413,7 @@ def load_split(
     allow_sealed: bool = False,
     purpose: SealedPurpose | None = None,
 ) -> VerifiedDataset:
+    manifest_path = manifest_path.resolve()
     manifest, cases = _verified_contents(manifest_path)
     if split not in manifest.splits:
         raise ManifestError("split", f"unknown split: {split}")
@@ -349,7 +436,7 @@ def load_split(
     return result
 
 
-def verify_ledger_append_only(head_text: str, base_text: str) -> None:
+def verify_ledger_append_only(head_text: str | bytes, base_text: str | bytes) -> None:
     base = base_text.splitlines(keepends=True)
     if head_text.splitlines(keepends=True)[: len(base)] != base:
         raise ManifestError("ledger_rewritten", "ledger history changed")

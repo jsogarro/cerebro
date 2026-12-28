@@ -1,6 +1,9 @@
 import hashlib
 import inspect
 import json
+import os
+import shutil
+import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
@@ -72,7 +75,7 @@ def sample(tmp_path, monkeypatch):
     custody = tmp_path / "custody"
     monkeypatch.setenv("CEREBRO_EVAL_HOLDOUT_DIR", str(custody))
     custody.mkdir()
-    directory = tmp_path / "datasets" / "sample"
+    directory = tmp_path / "checkout" / "datasets" / "sample"
     directory.mkdir(parents=True)
     public = {"id": "alpha", "text": "open"}
     private = {"id": "beta", "text": "synthetic"}
@@ -206,11 +209,18 @@ def test_load_split_returns_a_ref_with_label(sample):
     assert not (sample.parent / "holdout_access.log").read_bytes()
 
 
-def test_verifier_rejects_a_canary_in_source(sample, tmp_path, monkeypatch):
-    src = tmp_path / "src"
+@pytest.mark.parametrize("source", ["template", "linked_file", "linked_directory"])
+def test_verifier_rejects_a_canary_in_source(sample, tmp_path, source):
+    checkout = sample.parents[2]
+    (checkout / ".git").write_text("gitdir: ../linked-worktree")
+    src = checkout / "src"
     src.mkdir()
-    (src / "template.j2").write_text(json.loads(sample.read_text())["canary"])
-    monkeypatch.setattr(datasets, "REPO_ROOT", tmp_path)
+    if source == "template":
+        (src / "template.j2").write_text(json.loads(sample.read_text())["canary"])
+    elif source == "linked_file":
+        (src / "template.j2").symlink_to(sample)
+    else:
+        (src / "templates").symlink_to(sample.parent)
     with pytest.raises(datasets.ManifestError) as exc:
         datasets.verify_manifest(sample)
     assert exc.value.code == "I8"
@@ -225,9 +235,29 @@ def test_a_split_named_canary_is_accepted_by_the_schema(sample):
         assert "^[a-z][a-z0-9_]{0,31}$" in properties[field]["patternProperties"]
 
 
+def _commit_fixture(checkout, path):
+    for args in [
+        ["init", "-q"],
+        ["add", str(path)],
+        [
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgSign=false",
+            "commit",
+            "-qm",
+            "fixtures",
+        ],
+    ]:
+        subprocess.run(["git", *args], cwd=checkout, check=True)
+
+
 @pytest.fixture
 def synthetic_read(sample):
     # Only this fixture enables reads, and sample points custody into tmp_path.
+    _commit_fixture(sample.parents[2], sample.parent)
     return lambda **kwargs: inspect.unwrap(datasets.load_split)(
         sample,
         "holdout",
@@ -236,11 +266,139 @@ def synthetic_read(sample):
 
 
 @pytest.mark.parametrize(
-    "options", [{"allow_sealed": False}, {"purpose": None}, {"purpose": "nightly"}]
+    "options",
+    [
+        {"allow_sealed": False},
+        {"allow_sealed": "false"},
+        {"purpose": None},
+        {"purpose": "nightly"},
+    ],
 )
 def test_sealed_read_requires_allow_and_purpose(synthetic_read, options):
     with pytest.raises(HoldoutAccessError):
         synthetic_read(**options)
+
+
+def test_omitting_sealed_opt_in_is_refused(sample):
+    with pytest.raises(HoldoutAccessError, match="holdout_access"):
+        load_split(sample, "holdout", purpose="release_candidate")
+
+
+@pytest.mark.parametrize(
+    "copy_location",
+    ["detached", "elsewhere_in_checkout", "untracked_ledger", "untracked_manifest"],
+)
+def test_sealed_read_requires_the_checkout_ledger(
+    sample, synthetic_read, tmp_path, copy_location
+):
+    target = tmp_path / "copy"
+    if copy_location == "elsewhere_in_checkout":
+        target = sample.parents[2] / "copy"
+    if copy_location.startswith("untracked"):
+        target = tmp_path / "other/datasets/sample"
+    shutil.copytree(sample.parent, target)
+    if copy_location.startswith("untracked"):
+        tracked = (
+            "manifest.json"
+            if copy_location == "untracked_ledger"
+            else "holdout_access.log"
+        )
+        _commit_fixture(target.parents[1], target / tracked)
+    with pytest.raises(HoldoutAccessError, match="holdout_ledger"):
+        inspect.unwrap(load_split)(
+            target / "manifest.json",
+            "holdout",
+            allow_sealed=True,
+            purpose="release_candidate",
+        )
+    assert not (target / "holdout_access.log").read_bytes()
+
+
+def test_outside_repo_honors_the_filesystems_case_rules(tmp_path):
+    repo = tmp_path / "Checkout"
+    alias = tmp_path / "checkout"
+    repo.mkdir()
+    if not alias.exists():
+        alias.mkdir()
+        assert ensure_outside_repo(alias, repo) == alias.resolve()
+    else:
+        assert alias.samefile(repo)
+        with pytest.raises(HoldoutAccessError, match="holdout_in_repo"):
+            ensure_outside_repo(alias / "data", repo)
+
+
+@pytest.mark.parametrize("filename", ["cases.json", "sample-holdout.jsonl"])
+def test_dataset_inputs_open_from_their_directory_descriptor(
+    sample, synthetic_read, tmp_path, monkeypatch, filename
+):
+    directory = sample.parent if filename == "cases.json" else tmp_path / "custody"
+    opens = []
+    pinned_directories = set()
+    original = os.open
+
+    def record_open(path, flags, *args, dir_fd=None):
+        fd = original(path, flags, *args, dir_fd=dir_fd)
+        pinned = bool(flags & os.O_NOFOLLOW) and (
+            path == os.sep
+            or (dir_fd in pinned_directories and not Path(path).is_absolute())
+        )
+        pinned_directories.discard(fd)
+        if pinned and flags & os.O_DIRECTORY:
+            pinned_directories.add(fd)
+        if Path(path).name == filename:
+            opens.append(
+                pinned and os.path.samestat(os.fstat(dir_fd), directory.stat())
+            )
+        return fd
+
+    monkeypatch.setattr(os, "open", record_open)
+    synthetic_read()
+    assert opens == [True]
+
+
+@pytest.mark.parametrize("location", ["manifest", "listed_file"])
+def test_public_verification_excludes_custody_before_reading(
+    sample, monkeypatch, location
+):
+    if location == "manifest":
+        custody = sample.parent
+        sample.write_bytes(b"invalid manifest")
+    else:
+        custody = sample.parent / "private"
+        custody.mkdir()
+        (sample.parent / "cases.json").rename(custody / "cases.json")
+        (sample.parent / "cases.json").symlink_to(custody / "cases.json")
+    monkeypatch.setenv("CEREBRO_EVAL_HOLDOUT_DIR", str(custody))
+    original = datasets._open_resolved
+
+    def public_open(path, flags):
+        assert not path.is_relative_to(custody.resolve()), "read custody"
+        return original(path, flags)
+
+    monkeypatch.setattr(datasets, "_open_resolved", public_open)
+    _assert_invalid(sample, "I1")
+
+
+def test_split_digest_sorts_formatted_lines_and_content_sorts_ids(sample):
+    manifest = json.loads(sample.read_text())
+    public = [{"id": "a"}, {"id": "a0"}]
+    file = sample.parent / "cases.json"
+    file.write_text(json.dumps(public))
+    manifest["files"] = [_file_record(file)]
+    cases = [
+        {"id": row["id"], "sha256": canonical_sha256(row), "split": "canary"}
+        for row in public
+    ]
+    manifest["cases"] = [*cases, manifest["cases"][1]]
+    lines = sorted(f"{c['id']}:{c['sha256']}" for c in cases)
+    manifest["splits"]["canary"].update(
+        case_count=2, split_sha256=_digest("\n".join(lines))
+    )
+    manifest["content_sha256"] = _digest(
+        "\n".join(f"{c['split']}:{c['id']}:{c['sha256']}" for c in manifest["cases"])
+    )
+    sample.write_text(json.dumps(manifest))
+    assert load_split(sample, "canary").cases == public
 
 
 @pytest.mark.parametrize(
@@ -334,10 +492,12 @@ def test_load_split_uses_ensure_outside_repo(synthetic_read):
         synthetic_read()
 
 
-def test_holdout_cannot_live_in_the_manifest_checkout(sample, synthetic_read):
+def test_holdout_cannot_live_in_the_manifest_checkout(
+    sample, synthetic_read, monkeypatch
+):
     # A CLI installation can verify manifests in another linked worktree.
     checkout = sample.parents[2]
-    (checkout / ".git").write_text("gitdir: ../linked-worktree")
+    monkeypatch.setenv("CEREBRO_EVAL_HOLDOUT_DIR", str(checkout / "private"))
     with pytest.raises(HoldoutAccessError) as exc:
         synthetic_read()
     assert exc.value.code == "holdout_in_repo"

@@ -2,6 +2,7 @@ import json
 import shutil
 from pathlib import Path
 
+import pytest
 from click.testing import CliRunner
 
 from src.cli.main import cli
@@ -16,12 +17,13 @@ def test_verify_golden_manifest() -> None:
     assert result.exit_code == 0, result.output
 
 
-def test_verify_corrupt_dataset(tmp_path: Path) -> None:
+@pytest.mark.parametrize("command", ["verify", "show"])
+def test_verify_corrupt_dataset(tmp_path: Path, command: str) -> None:
     shutil.copytree(GOLDEN, tmp_path, dirs_exist_ok=True)
     with (tmp_path / "cases.json").open("ab") as stream:
         stream.write(b" ")
     result = CliRunner().invoke(
-        cli, ["evals", "dataset", "verify", str(tmp_path / "manifest.json")]
+        cli, ["evals", "dataset", command, str(tmp_path / "manifest.json")]
     )
     assert result.exit_code == 1
     assert "I1" in result.output
