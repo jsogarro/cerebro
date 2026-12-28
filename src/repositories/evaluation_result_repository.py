@@ -9,12 +9,17 @@ Nothing here commits; rows land in the caller's transaction.
 """
 
 import uuid
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.core.contracts import EvaluationResult, redact
+from src.core.contracts import EvaluationResult, EvaluationStatus, redact
+from src.core.contracts.outcomes import (
+    DATASET_VERSION_LIMIT,
+    RATIONALE_LIMIT,
+    TRIGGER_LIMIT,
+)
 from src.models.db.evaluation_result import AgentEvaluationResult
 from src.repositories.tenant_scope import (
     TenantMismatchError,
@@ -26,6 +31,10 @@ from src.repositories.tenant_scope import (
 OrganizationId = uuid.UUID | str | None
 
 _ORG = AgentEvaluationResult.organization_id
+
+
+def redacted_text(value: str, limit: int) -> str:
+    return cast(str, redact(value))[:limit]
 
 
 class EvaluationResultRepository:
@@ -87,13 +96,17 @@ class EvaluationResultRepository:
             score=result.score,
             error_code=result.error_code,
             details=redact(result.details),
-            rationale=redact(result.rationale),
+            rationale=redacted_text(result.rationale, RATIONALE_LIMIT)
+            if result.rationale
+            else None,
             rubric_sha256=result.rubric_sha256,
             judge_model_id=result.judge_model_id,
-            dataset_version=redact(result.dataset_version),
+            dataset_version=redacted_text(result.dataset_version, DATASET_VERSION_LIMIT)
+            if result.dataset_version
+            else None,
             subject_id=result.subject_id,
             input_sha256=result.input_sha256,
-            trigger=redact(result.trigger),
+            trigger=redacted_text(result.trigger, TRIGGER_LIMIT),
             completed_at=result.completed_at,
         )
         self.session.add(row)
@@ -111,6 +124,34 @@ class EvaluationResultRepository:
             query, _ORG, normalize_organization_id(organization_id)
         )
         return (await self.session.execute(query)).scalar_one_or_none()
+
+    async def completed_evaluators(
+        self,
+        run_id: str,
+        *,
+        organization_id: OrganizationId,
+        trigger: str,
+        request_id: str | None,
+    ) -> set[tuple[str, str]]:
+        row = AgentEvaluationResult
+        query = (
+            select(row.evaluator_id, row.evaluator_version)
+            .distinct()
+            .where(
+                row.run_id == run_id,
+                row.trigger == redacted_text(trigger, TRIGGER_LIMIT),
+                row.status != EvaluationStatus.ERROR.value,
+                row.evaluation_result_id.startswith(
+                    f"request:{request_id}:", autoescape=True
+                )
+                if request_id is not None
+                else ~row.evaluation_result_id.startswith("request:"),
+            )
+        )
+        query = scope_to_organization(
+            query, _ORG, normalize_organization_id(organization_id)
+        )
+        return {(name, version) for name, version in await self.session.execute(query)}
 
     async def list_evaluations_for_run(
         self,
@@ -131,7 +172,9 @@ class EvaluationResultRepository:
         """
         conditions: list[Any] = [AgentEvaluationResult.run_id == run_id]
         if trigger is not None:
-            conditions.append(AgentEvaluationResult.trigger == redact(trigger))
+            conditions.append(
+                AgentEvaluationResult.trigger == redacted_text(trigger, TRIGGER_LIMIT)
+            )
         if dimension is not None:
             conditions.append(AgentEvaluationResult.dimension == dimension)
 

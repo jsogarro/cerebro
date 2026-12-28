@@ -10,15 +10,16 @@ cannot affect the run: the run, its events and its report were committed before
 this row was ever claimed, and nothing here writes to them.
 """
 
+import uuid
 from collections.abc import Callable, Sequence
 from contextlib import AbstractAsyncContextManager
 
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog import get_logger
 
-from src.core.contracts import EvaluationStatus
 from src.core.evaluation.dispatcher import EvaluationDispatcher, RecordedHook
 from src.core.evaluation.events import (
+    _NAMESPACE,
     EVALUATION_REQUESTED_EVENT,
     EVALUATION_TRIGGER_EVENT,
 )
@@ -51,9 +52,15 @@ class EvaluationOutboxHandler:
         event_type = envelope.get("event_type")
         trigger = EVALUATION_TRIGGER_EVENT
         evaluator_ids = None
+        request_id = None
         if event_type == EVALUATION_REQUESTED_EVENT:
             payload = envelope["payload"]
             trigger = payload["trigger"]
+            # A legacy event can have lost its raw trigger to redaction.
+            # Its immutable event ID still identifies that particular pass.
+            request_id = payload.get("request_id") or str(
+                uuid.uuid5(_NAMESPACE, row.event_id)
+            )
             evaluator_ids = payload.get("evaluator_ids")
         elif event_type != EVALUATION_TRIGGER_EVENT:
             return True
@@ -79,23 +86,19 @@ class EvaluationOutboxHandler:
             organization_id=organization,
             trigger=trigger,
             evaluator_ids=evaluator_ids,
+            request_id=request_id,
             artifact_id=reports[-1].artifact_id if reports else None,
         )
         # The dispatcher records an evaluator failure as an ``error`` row rather
         # than raising, so delivery succeeds only once every evaluator has a
         # non-error row; otherwise the relay retries, then dead-letters.
         async with tenant_session(self._session_factory, organization) as session:
-            rows = await EvaluationResultRepository(session).list_evaluations_for_run(
+            done = await EvaluationResultRepository(session).completed_evaluators(
                 row.run_id,
                 organization_id=organization,
                 trigger=trigger,
-                limit=10_000,
+                request_id=request_id,
             )
-        done = {
-            (r.evaluator_id, r.evaluator_version)
-            for r in rows
-            if r.status != EvaluationStatus.ERROR.value
-        }
         return all(
             (e.evaluator_id, e.evaluator_version) in done
             for e in self._registry.evaluators()

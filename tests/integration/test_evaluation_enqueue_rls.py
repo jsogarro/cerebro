@@ -149,3 +149,42 @@ async def test_concurrent_requests_with_one_key_enqueue_once_and_keep_the_losers
             )
         ).all()
         assert deliveries == [(event_id, "evaluation")]
+
+
+async def test_concurrent_runs_with_one_legacy_id_keep_both_deliveries(app, admin):
+    from src.core.evaluation.dispatcher import request_evaluation
+
+    org = uuid.uuid4()
+    requests = [
+        ("collision", "judge", "a|evaluation|b"),
+        ("collision|judge|a", "evaluation", "b"),
+    ]
+    for run, _, _ in requests:
+        await _seed(admin, org, run)
+
+    async def enqueue(run, destination, key):
+        async with tenant_session(app, org) as session:
+            inserted = await request_evaluation(
+                session,
+                organization_id=org,
+                run_id=run,
+                destination=destination,
+                routable_destinations={destination},
+                trigger="rerun",
+                dedup_key=key,
+            )
+            await session.commit()
+            return inserted
+
+    for expected in (True, False):
+        assert await asyncio.gather(*(enqueue(*args) for args in requests)) == [
+            expected,
+            expected,
+        ]
+    async with admin() as session:
+        deliveries = await session.execute(
+            select(AgentRunEventOutbox.run_id, AgentRunEventOutbox.destination).where(
+                AgentRunEventOutbox.organization_id == org
+            )
+        )
+        assert set(deliveries) == {(run, dest) for run, dest, _ in requests}

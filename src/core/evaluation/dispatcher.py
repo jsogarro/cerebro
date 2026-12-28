@@ -11,6 +11,7 @@ here can authorize tools, edit the report, or change the run's state.
 """
 
 import asyncio
+import hmac
 import inspect
 import json
 import uuid
@@ -19,11 +20,12 @@ from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog import get_logger
 
-from src.core.contracts import EvaluationResult, EvaluationStatus, redact
+from src.core.contracts import EvaluationResult, EvaluationStatus
+from src.core.contracts.outcomes import TRIGGER_LIMIT
 from src.core.evaluation.events import (
     _NAMESPACE,
     BUILTIN_OUTBOX_DESTINATIONS,
@@ -41,7 +43,10 @@ from src.models.db.evaluation_result import AgentEvaluationResult
 from src.models.db.run_event import AgentRunEvent
 from src.models.db.run_lifecycle import AgentRun
 from src.repositories.claim_support_repository import ClaimSupportRepository
-from src.repositories.evaluation_result_repository import EvaluationResultRepository
+from src.repositories.evaluation_result_repository import (
+    EvaluationResultRepository,
+    redacted_text,
+)
 from src.repositories.run_event_repository import RunEventRepository
 from src.repositories.tenant_scope import (
     TenantMismatchError,
@@ -93,24 +98,42 @@ async def _call_hook(hook: RecordedHook, item: RecordedEvaluation) -> None:
         await outcome
 
 
+async def _isolate_notification(notification: Awaitable[None], name: str) -> None:
+    # A hook can cancel its own task. Gather returns that cancellation
+    # as a result while propagating cancellation of the caller.
+    (failure,) = await asyncio.gather(notification, return_exceptions=True)
+    if isinstance(failure, (Exception, asyncio.CancelledError)):
+        logger.warning(
+            "evaluation_hook_failed", hook=name, exception_class=type(failure).__name__
+        )
+    elif isinstance(failure, BaseException):
+        raise failure
+
+
 async def notify_recorded(
     hooks: Sequence[RecordedHook], recorded: Iterable[RecordedEvaluation]
 ) -> None:
     for item in recorded:
         for hook in hooks:
-            # A hook can cancel its own task. Gather returns that cancellation
-            # as a result while propagating cancellation of the caller.
-            (failure,) = await asyncio.gather(
-                _call_hook(hook, item), return_exceptions=True
+            await _isolate_notification(
+                _call_hook(hook, item),
+                getattr(hook, "__qualname__", type(hook).__qualname__),
             )
-            if isinstance(failure, (Exception, asyncio.CancelledError)):
-                logger.warning(
-                    "evaluation_hook_failed",
-                    hook=getattr(hook, "__qualname__", type(hook).__qualname__),
-                    exception_class=type(failure).__name__,
-                )
-            elif isinstance(failure, BaseException):
-                raise failure
+
+
+async def _notify_from_row(
+    hooks: Sequence[RecordedHook], row: AgentEvaluationResult, organization: uuid.UUID
+) -> None:
+    await notify_recorded(hooks, (RecordedEvaluation.from_row(row, organization),))
+
+
+def _request_id(event_id: str, trigger: str) -> str:
+    from src.core.config import settings
+
+    message = json.dumps(
+        ("evaluation.requested", event_id, trigger), separators=(",", ":")
+    )
+    return hmac.digest(settings.SECRET_KEY.encode(), message.encode(), "sha256").hex()
 
 
 async def request_evaluation(
@@ -141,18 +164,32 @@ async def request_evaluation(
     if await session.scalar(lock) is None:
         raise ValueError("run unavailable")
     identity = (str(organization), run_id, destination, dedup_key)
-    event_id = str(uuid.uuid5(_NAMESPACE, json.dumps(identity, separators=(",", ":"))))
+    tuple_id = str(uuid.uuid5(_NAMESPACE, json.dumps(identity, separators=(",", ":"))))
     legacy_id = str(uuid.uuid5(_NAMESPACE, "|".join(identity)))
+    # Delimiters can give different runs the same legacy ID. Their individual
+    # run locks cannot serialize the choice of which one gets that ID.
+    if (
+        any("|" in part for part in identity)
+        and session.get_bind().dialect.name == "postgresql"
+    ):
+        await session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:key))"), {"key": legacy_id}
+        )
     # A separate READ COMMITTED statement sees the previous holder's commit.
-    existing = await session.scalar(
-        select(AgentRunEvent.event_id).where(
-            AgentRunEvent.run_id == run_id,
+    existing = await session.execute(
+        select(
+            AgentRunEvent.run_id, AgentRunEvent.payload["destination"].as_string()
+        ).where(
             AgentRunEvent.organization_id == organization,
-            AgentRunEvent.event_id.in_((event_id, legacy_id)),
+            AgentRunEvent.event_id.in_((tuple_id, legacy_id)),
         )
     )
-    if existing is not None:
+    matches = existing.all()
+    if (run_id, destination) in matches:
         return False
+    # A rollback writer knows only legacy_id. Use the tuple encoding only
+    # when the legacy ID is already occupied and cannot be inserted again.
+    event_id = tuple_id if matches else legacy_id
     await RunEventRepository(session).append_event(
         run_id=run_id,
         organization_id=organization,
@@ -167,7 +204,8 @@ async def request_evaluation(
         destinations=(destination,),
         payload={
             "destination": destination,
-            "trigger": redact(trigger),
+            "trigger": redacted_text(trigger, TRIGGER_LIMIT),
+            "request_id": _request_id(event_id, trigger),
             "evaluator_ids": sorted(evaluator_ids)
             if evaluator_ids is not None
             else None,
@@ -198,6 +236,7 @@ class EvaluationDispatcher:
         trigger: str,
         artifact_id: str | None = None,
         evaluator_ids: Collection[str] | None = None,
+        request_id: str | None = None,
     ) -> int:
         """Evaluate ``run_id`` and return how many rows this call recorded.
 
@@ -209,6 +248,8 @@ class EvaluationDispatcher:
             TenantMismatchError: ``organization_id`` is not the run's owner.
         """
         organization = normalize_organization_id(organization_id)
+        if request_id is None and redacted_text(trigger, TRIGGER_LIMIT) != trigger:
+            request_id = _request_id("", trigger)
         async with self.session_factory() as session:
             owner = await get_run_organization_id(session, run_id)
             if owner is None:
@@ -226,15 +267,15 @@ class EvaluationDispatcher:
                 trigger=trigger,
                 completed_at=self._clock(),
                 session=session,
+                request_id=request_id,
             )
             repository = EvaluationResultRepository(session)
-            done = {
-                (row.evaluator_id, row.evaluator_version)
-                for row in await repository.list_evaluations_for_run(
-                    run_id, organization_id=organization, trigger=trigger, limit=10_000
-                )
-                if row.status != EvaluationStatus.ERROR.value
-            }
+            done = await repository.completed_evaluators(
+                run_id,
+                organization_id=organization,
+                trigger=trigger,
+                request_id=request_id,
+            )
             recorded = 0
             claims_stale = False
             # Evaluators that read claim support run last, on a fresh read, so a
@@ -311,19 +352,35 @@ class EvaluationDispatcher:
             ]
         try:
             recorded = []
-            for result in results:
+            for outcome in results:
+                result = outcome
+                if ctx.request_id is not None:
+                    suffix = uuid.uuid5(_NAMESPACE, outcome.evaluation_result_id)
+                    result = outcome.model_copy(
+                        update={
+                            "evaluation_result_id": f"request:{ctx.request_id}:{suffix}"
+                        }
+                    )
                 row, is_new = await repository.append_evaluation(
                     result, organization_id=ctx.organization_id
                 )
                 if is_new:
-                    recorded.append(
-                        RecordedEvaluation.from_row(row, ctx.organization_id)
-                    )
+                    if (
+                        self.recorded_hooks
+                        and ctx.session.sync_session.expire_on_commit
+                    ):
+                        ctx.session.expunge(row)
+                    recorded.append(row)
             await ctx.session.commit()
         except Exception:
             await ctx.session.rollback()
             raise
-        await notify_recorded(self.recorded_hooks, recorded)
+        if self.recorded_hooks:
+            for row in recorded:
+                await _isolate_notification(
+                    _notify_from_row(self.recorded_hooks, row, ctx.organization_id),
+                    "RecordedEvaluation.from_row",
+                )
         return len(recorded)
 
     @staticmethod

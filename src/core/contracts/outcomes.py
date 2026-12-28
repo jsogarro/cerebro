@@ -14,6 +14,10 @@ from .base import (
     Version,
 )
 
+RATIONALE_LIMIT = 8000
+DATASET_VERSION_LIMIT = 160
+TRIGGER_LIMIT = 255
+
 
 class EvaluationStatus(StrEnum):
     PASSED = "passed"
@@ -37,16 +41,20 @@ class EvaluationResult(ContractModel):
     score: float | None = Field(default=None, ge=0.0, le=1.0)
     error_code: ContractId | None = None
     details: JsonObject = Field(default_factory=dict)
-    rationale: str | None = Field(default=None, min_length=1, max_length=8000)
+    rationale: str | None = Field(
+        default=None, min_length=1, max_length=RATIONALE_LIMIT
+    )
     rubric_sha256: ContentSha256 | None = None
     judge_model_id: ContractId | None = None
     # Longer than Version: carries a dataset label of the form name@version:sha12.
-    dataset_version: str | None = Field(default=None, min_length=1, max_length=160)
+    dataset_version: str | None = Field(
+        default=None, min_length=1, max_length=DATASET_VERSION_LIMIT
+    )
     # The claim or sub-artifact one row judges, when an evaluator emits one per subject.
     subject_id: ContractId | None = None
     input_sha256: ContentSha256 | None = None
     # What caused this evaluation pass; free-form, unique per pass, never parsed.
-    trigger: str | None = Field(default=None, min_length=1, max_length=255)
+    trigger: str | None = Field(default=None, min_length=1, max_length=TRIGGER_LIMIT)
     completed_at: AwareDatetime
 
     @model_validator(mode="after")
