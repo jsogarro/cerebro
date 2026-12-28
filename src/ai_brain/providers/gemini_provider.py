@@ -22,6 +22,7 @@ from .base_provider import (
     ProviderHttpError,
     log_sanitized_provider_error,
     resolve_reported_usage,
+    track_provider_dispatch,
 )
 
 if TYPE_CHECKING:
@@ -153,6 +154,7 @@ class GeminiProvider(BaseProvider):
             return float(cost)
         return 0.001
 
+    @track_provider_dispatch
     async def generate(
         self, request: ModelRequest, model_name: str | None = None
     ) -> ModelResponse:

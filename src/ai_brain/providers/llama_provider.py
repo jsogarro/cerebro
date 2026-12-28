@@ -22,8 +22,10 @@ from .base_provider import (
     ProviderHealthStatus,
     ProviderHttpError,
     log_sanitized_provider_error,
+    post_provider_json,
     resolve_reported_usage,
     sanitize_provider_error,
+    track_provider_dispatch,
 )
 
 if TYPE_CHECKING:
@@ -143,6 +145,7 @@ class LlamaProvider(BaseProvider):
         cost: Any = spec.get("cost_per_1k_tokens", 0.0008)
         return float(cost)
 
+    @track_provider_dispatch
     async def generate(
         self, request: ModelRequest, model_name: str | None = None
     ) -> ModelResponse:
@@ -358,10 +361,12 @@ class LlamaProvider(BaseProvider):
         if not self.client:
             raise RuntimeError("HTTP client not initialized")
 
-        response = await self.client.post(
+        response = await post_provider_json(
+            self.client,
             f"{self.ollama_endpoint}/api/generate",
-            headers=self._get_headers(),
-            json=payload,
+            self._get_headers(),
+            payload,
+            payload.get("options", {}).get("seed"),
         )
 
         if response.status_code != 200:

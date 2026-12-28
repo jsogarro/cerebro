@@ -16,6 +16,8 @@ Every governed external model call passes through `invoke_model` in `src/service
 | `attempt_ref` | Opaque owning attempt, trigger or worker reference recorded on the row. |
 | `max_attempts` | Attempts per call; default 1. A retry follows only an `UnbilledTransportError`, and each attempt has its own reservation and row. |
 | `trace_parent` | A Langfuse trace id, or `None`. |
+| `observer` | Optional run-scoped `GenerationObserver` shared across workflow attempts. |
+| `workflow_attempt` | Workflow attempt assigned to a worker when its owner creates the context. |
 
 A job-scoped owner builds its own context and `JournalOwner` and never reuses a research run's deadline or ledger. Document jobs (`DocumentJobJournalOwner`, `owner_id` `critique:<id>` or `revision:<id>`) pass a journal-only `ModelInvocationContext` (no `BudgetLedger`, no `trace_parent`), derive per-job token and cost ceilings from `reserved_units` and the job type's call bound, and enforce their deadline and deletion fence outside `invoke_model`.
 
@@ -43,6 +45,29 @@ Journal write failures after the call (`SQLAlchemyError`, `OSError`) are logged 
 `reconcile_owner` closes every open row of an interrupted owner: unmarked rows release as not sent, marked rows settle unknown and keep their reservation as an uncertain bound. It is idempotent. Uncertain spend is reported separately from known spend (`JournalTotals`) and is never recorded as provider-billed cost.
 
 ## Telemetry
+
+For routed research calls and direct Gemini text and structured calls, the observer
+records the assembled prompt’s SHA-256, strictness, cache bypass, sampling
+parameters, reasoning effort and requested model. The seed comes from the provider
+payload and is null when omitted. OpenRouter rejects seeds outside the integer
+range from 0 through 2³¹ − 1 before dispatch. Recording shares the cancellation
+shield with settlement and uses the journal’s `call_id`. Missing or malformed optional
+metadata stays null. The terminal record stores the lowercase SHA-256 hex digest
+of the provider generation ID’s UTF-8 bytes in `generation_id_sha256`. A missing,
+empty or invalid ID yields null. Model and upstream provider identifiers that
+contain the assembled prompt are recorded as null.
+An unrecognized finish-reason token is recorded as `unknown`.
+Calls that raise or are refused before dispatch produce no generation record.
+Governed structured Gemini calls require a complete result before schema parsing.
+
+The terminal event’s optional `generation` object holds the final workflow
+`attempt` (starting at 1), `records` and `truncated`. Each record carries its
+worker’s assigned workflow attempt, including calls that start after a retry.
+The observer retains the first 200 records across retries and
+sets `truncated` on overflow. Prompt and response text are excluded. Token counts
+and cost remain in the usage and journal data. Observer failures preserve the call
+and workflow outcomes. If generation payload export fails, the terminal event omits
+`generation`.
 
 For durable research runs, `DirectExecutionService._invocation_context_entry` sets `trace_parent` with `run_trace_id(run_id)` (the first 32 hex characters of the SHA-256 of the run id when `LANGFUSE_ENABLED=true`, else `None`); in-memory runs have no journal and leave `trace_parent` as `None`. With a `trace_parent` and a Langfuse client, each real attempt opens one `model_call` generation observation under that trace and ends it on every exit, including cancellation. The observation carries the call id, attempt number, estimated tokens, outcome, provider, model, finish reason, usage certainty, request id and, when reported, token usage and cost. It never carries prompts, response text or provider error text. A missing parent, a disabled client or a failing backend (an HTTP, OS, value, attribute or runtime error from the span call) yields no span and changes no result, usage or journal write; any other exception from a span call propagates. See [security, audit and observability](12-security-audit-observability.md#tracing).
 

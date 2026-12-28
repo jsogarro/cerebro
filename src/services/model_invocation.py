@@ -18,11 +18,11 @@ own reservation and journal row.
 import asyncio
 import hashlib
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from sqlalchemy.exc import SQLAlchemyError
 from structlog import get_logger
@@ -33,8 +33,20 @@ from src.core.budget import (
     BudgetLedger,
     ReportedUsage,
 )
+from src.core.generation_record import (
+    COMPLETE_REASONS,
+    FILTERED_REASONS,
+    TRUNCATED_REASONS,
+    GenerationObserver,
+    GenerationRecord,
+    ObserverFailureBoundary,
+    exported_finish_reason,
+)
 from src.core.otel import record_provider_span_outcome, trace_provider_span
 from src.core.tracing import end_model_attempt, start_model_attempt
+
+if TYPE_CHECKING:
+    from src.ai_brain.providers.base_provider import ModelRequest
 
 logger = get_logger()
 
@@ -62,20 +74,6 @@ class UnbilledTransportError(RuntimeError):
 
 class DeadlineExceededError(RuntimeError):
     """No time is left to start another external call."""
-
-
-_COMPLETE = {"completed", "complete", "stop", "end_turn", "STOP"}
-_TRUNCATED = {"length", "max_tokens", "MAX_TOKENS"}
-_FILTERED = {
-    "content_filter",
-    "filtered",
-    "SAFETY",
-    "RECITATION",
-    "BLOCKLIST",
-    "PROHIBITED_CONTENT",
-    "SPII",
-}
-_RECOGNIZED_FINISH_REASONS = _COMPLETE | _TRUNCATED | _FILTERED
 
 
 @dataclass(frozen=True)
@@ -251,13 +249,30 @@ class ModelInvocationContext:
     attempt_ref: str | None = None
     max_attempts: int = 1
     trace_parent: str | None = None
+    observer: GenerationObserver | None = None
+    workflow_attempt: int | None = None
+
+    @property
+    def governed(self) -> bool:
+        return (
+            self.ledger is not None
+            or self.journal is not None
+            or self.guard is not _no_guard
+            or self.remaining_seconds is not _no_deadline
+        )
 
     @classmethod
-    def for_ledger(cls, ledger: BudgetLedger) -> "ModelInvocationContext":
-        """A run's ledger alone, with the configured attempt cap."""
+    def for_ledger(
+        cls, ledger: BudgetLedger, *, observer: GenerationObserver | None = None
+    ) -> "ModelInvocationContext":
+        """Build the in-memory call context with the configured attempt cap."""
         from src.core.config import settings
 
-        return cls(ledger=ledger, max_attempts=settings.MODEL_ROUTER_MAX_RETRIES)
+        return cls(
+            ledger=ledger,
+            observer=observer,
+            max_attempts=settings.MODEL_ROUTER_MAX_RETRIES,
+        )
 
 
 def price_digest(*parts: object) -> str:
@@ -280,12 +295,12 @@ def normalize_response(response: Any, *, attempts: int = 1) -> ModelCallResult:
     error = getattr(response, "error_message", None)
     if not getattr(response, "success", False):
         status = CallStatus.FAILED
-    elif finish in _TRUNCATED:
+    elif finish in TRUNCATED_REASONS:
         status, error = CallStatus.TRUNCATED, f"finish reason {finish!r}"
-    elif finish in _FILTERED:
+    elif finish in FILTERED_REASONS:
         status, error = CallStatus.FILTERED, f"finish reason {finish!r}"
-    elif finish is not None and finish not in _COMPLETE:
-        status, error = CallStatus.FAILED, f"unrecognized finish reason {finish!r}"
+    elif finish is not None and finish not in COMPLETE_REASONS:
+        status, error = CallStatus.FAILED, "unrecognized finish reason"
     elif not isinstance(content, str) or not content.strip():
         status, error = CallStatus.EMPTY, "response had no content"
     else:
@@ -344,16 +359,29 @@ async def invoke_model(
     *,
     estimated_tokens: int,
     price: CallPrice | None,
+    request: "ModelRequest | None" = None,
+    model_requested: str | None = None,
 ) -> ModelCallResult:
     """Run one governed model call; ``call`` receives the seconds left, if bounded."""
     if (ctx.ledger is not None or ctx.journal is not None) and price is None:
         raise _unpriced()
+    workflow_attempt = ctx.workflow_attempt
+    if workflow_attempt is None and ctx.observer is not None:
+        with ObserverFailureBoundary():
+            workflow_attempt = ctx.observer.attempt
     attempts = 0
     while True:
         attempts += 1
         try:
             return await _attempt(
-                ctx, call, estimated_tokens=estimated_tokens, price=price, n=attempts
+                ctx,
+                call,
+                estimated_tokens=estimated_tokens,
+                price=price,
+                n=attempts,
+                workflow_attempt=workflow_attempt,
+                request=request,
+                model_requested=model_requested,
             )
         except UnbilledTransportError:
             if attempts >= ctx.max_attempts:
@@ -367,6 +395,9 @@ async def _attempt(
     estimated_tokens: int,
     price: CallPrice | None,
     n: int,
+    workflow_attempt: int | None,
+    request: "ModelRequest | None",
+    model_requested: str | None,
 ) -> ModelCallResult:
     ledger, journal = ctx.ledger, ctx.journal
     remaining = _check_live(ctx)
@@ -404,6 +435,27 @@ async def _attempt(
         raise
 
     usage: ReportedUsage | None = ReportedUsage(0, Decimal(0))
+    result = None
+
+    async def settle_and_observe() -> None:
+        await _settle(ctx, call_id, reservation, usage, marked)
+        if (
+            ctx.observer is not None
+            and workflow_attempt is not None
+            and request is not None
+            and result is not None
+            and result.usage_certainty is not UsageCertainty.UNSENT
+        ):
+            with ObserverFailureBoundary():
+                _observe(
+                    ctx.observer,
+                    workflow_attempt,
+                    call_id,
+                    request,
+                    model_requested,
+                    result,
+                )
+
     try:
         span = start_model_attempt(
             ctx.trace_parent,
@@ -437,21 +489,62 @@ async def _attempt(
                 provider=result.provider,
                 model=result.model,
                 response_id=result.request_id,
-                finish_reason=_exported_finish_reason(result.finish_reason),
+                finish_reason=exported_finish_reason(result.finish_reason),
                 input_tokens=result.prompt_tokens,
                 output_tokens=result.completion_tokens,
                 outcome=result.status.value,
                 usage_certainty=result.usage_certainty.value,
             )
     finally:
-        await asyncio.shield(_settle(ctx, call_id, reservation, usage, marked))
+        await asyncio.shield(settle_and_observe())
     return result
 
 
-def _exported_finish_reason(finish_reason: str | None) -> str | None:
-    if finish_reason is None:
+def _generation_id_sha256(value: object) -> str | None:
+    if not isinstance(value, str) or not value:
         return None
-    return finish_reason if finish_reason in _RECOGNIZED_FINISH_REASONS else "unknown"
+    try:
+        return hashlib.sha256(value.encode("utf-8")).hexdigest()
+    except UnicodeEncodeError:
+        return None
+
+
+def _observe(
+    observer: GenerationObserver,
+    attempt: int,
+    call_id: str,
+    request: "ModelRequest",
+    model_requested: str | None,
+    result: ModelCallResult,
+) -> None:
+    metadata = getattr(result.response, "metadata", None)
+    if not isinstance(metadata, Mapping):
+        metadata = {}
+
+    def identifier(value: object) -> str | None:
+        if not isinstance(value, str) or (request.prompt and request.prompt in value):
+            return None
+        return value
+
+    observer.record(
+        GenerationRecord(
+            call_id=call_id,
+            attempt=attempt,
+            seed=getattr(result.response, "seed_sent", None),
+            strict=request.generation_strict,
+            cache_bypass=request.cache_bypass,
+            temperature=request.temperature,
+            top_p=request.top_p,
+            reasoning_effort=request.reasoning_effort,
+            model_requested=identifier(model_requested),
+            model_observed=identifier(metadata.get("model_observed")),
+            upstream_provider=identifier(metadata.get("upstream_provider")),
+            generation_id_sha256=_generation_id_sha256(metadata.get("generation_id")),
+            upstream_cache_hit=metadata.get("upstream_cache_hit"),
+            prompt_sha256=hashlib.sha256(request.prompt.encode("utf-8")).hexdigest(),
+            finish_reason=result.finish_reason,
+        )
+    )
 
 
 def _span_update(result: ModelCallResult) -> dict[str, Any]:
@@ -461,7 +554,7 @@ def _span_update(result: ModelCallResult) -> dict[str, Any]:
         "metadata": {
             "outcome": result.status.value,
             "provider": result.provider,
-            "finish_reason": _exported_finish_reason(result.finish_reason),
+            "finish_reason": exported_finish_reason(result.finish_reason),
             "usage_certainty": result.usage_certainty.value,
             "request_id": result.request_id,
         },

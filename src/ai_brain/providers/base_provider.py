@@ -14,12 +14,14 @@ import json
 import re
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable, Coroutine
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
-from typing import TYPE_CHECKING, Any, ClassVar, Optional, TypeGuard
+from functools import wraps
+from typing import TYPE_CHECKING, Any, ClassVar, Optional, ParamSpec, TypeGuard
 
 import httpx
 import yaml  # type: ignore[import-untyped]
@@ -290,6 +292,76 @@ class ModelResponse:
     metadata: dict[str, Any] = field(default_factory=dict)
     # The router refused every candidate before dispatch.
     request_unsent: bool = False
+    seed_sent: int | None = None
+
+
+@dataclass
+class _Dispatch:
+    sent: bool = False
+    seed: int | None = None
+
+
+_dispatch: ContextVar[_Dispatch | None] = ContextVar("provider_dispatch", default=None)
+_Params = ParamSpec("_Params")
+
+
+def mark_provider_dispatch(seed: int | None = None) -> None:
+    dispatch = _dispatch.get()
+    if dispatch is not None:
+        dispatch.sent = True
+        dispatch.seed = seed
+
+
+@dataclass
+class _GenerationBody(httpx.AsyncByteStream):
+    content: bytes
+    seed: int | None
+
+    async def __aiter__(self) -> AsyncGenerator[bytes]:
+        # The transport pulls the body after client-side admission and before
+        # a lost response can obscure that the request may have been billed.
+        mark_provider_dispatch(self.seed)
+        yield self.content
+
+
+async def post_provider_json(
+    client: httpx.AsyncClient,
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    seed: int | None,
+) -> httpx.Response:
+    content = httpx.Request("POST", url, json=payload).content
+    response = await client.post(
+        url,
+        headers={**headers, "Content-Length": str(len(content))},
+        content=_GenerationBody(content, seed),
+    )
+    # A transport can return a response without consuming the request body.
+    mark_provider_dispatch(seed)
+    return response
+
+
+def track_provider_dispatch(
+    generate: Callable[_Params, Coroutine[Any, Any, ModelResponse]],
+) -> Callable[_Params, Coroutine[Any, Any, ModelResponse]]:
+    """Carry transport evidence through local refusals and adapter error responses."""
+
+    @wraps(generate)
+    async def tracked(*args: _Params.args, **kwargs: _Params.kwargs) -> ModelResponse:
+        dispatch = _Dispatch()
+        token = _dispatch.set(dispatch)
+        try:
+            response = await generate(*args, **kwargs)
+            response.request_unsent = not dispatch.sent
+            response.seed_sent = dispatch.seed
+            return response
+        finally:
+            _dispatch.reset(token)
+            if dispatch.sent:
+                mark_provider_dispatch(dispatch.seed)
+
+    return tracked
 
 
 @dataclass
