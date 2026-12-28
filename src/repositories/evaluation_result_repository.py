@@ -131,7 +131,7 @@ class EvaluationResultRepository:
         """
         conditions: list[Any] = [AgentEvaluationResult.run_id == run_id]
         if trigger is not None:
-            conditions.append(AgentEvaluationResult.trigger == trigger)
+            conditions.append(AgentEvaluationResult.trigger == redact(trigger))
         if dimension is not None:
             conditions.append(AgentEvaluationResult.dimension == dimension)
 

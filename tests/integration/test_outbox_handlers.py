@@ -19,7 +19,11 @@ from src.core.evaluation.registry import (
     evaluation_states,
 )
 from src.models.db.evaluation_result import AgentEvaluationResult
-from src.models.db.run_event import AgentRunEventOutbox, EventDeliveryStatus
+from src.models.db.run_event import (
+    AgentRunEvent,
+    AgentRunEventOutbox,
+    EventDeliveryStatus,
+)
 from src.models.db.run_lifecycle import AgentRun
 from src.repositories.evaluation_result_repository import EvaluationResultRepository
 from src.repositories.run_event_repository import RunEventRepository
@@ -445,6 +449,53 @@ async def _expired(factory, event_id, attempts):
         )
 
 
+@pytest.mark.parametrize("self_cancel", [False, True], ids=["future", "task"])
+async def test_cancelled_hook_allows_next_hook_and_next_poll(factory, self_cancel):
+    from structlog.testing import capture_logs
+
+    events = [await _seed(factory, run_id=name) for name in ("first", "next")]
+    seen = []
+
+    async def cancel_task():
+        asyncio.current_task().cancel()
+        await asyncio.sleep(0)
+
+    def cancel_first(item):
+        if item.result.run_id != "first":
+            return None
+        if self_cancel:
+            return cancel_task()
+        cancelled = asyncio.get_running_loop().create_future()
+        cancelled.cancel()
+        return cancelled
+
+    def observe(item):
+        seen.append(item.result.run_id)
+        if item.result.run_id == "next":
+            relay._stopped.set()
+
+    handler = EvaluationOutboxHandler(
+        session_factory=factory,
+        registry=build_default_registry(),
+        recorded_hooks=[cancel_first, observe],
+    )
+    relay = _relay(
+        factory,
+        {"evaluation": handler},
+        batch_size=1,
+        destinations=frozenset({"evaluation"}),
+    )
+    with capture_logs() as logs:
+        await asyncio.wait_for(relay._run_forever(), timeout=5)
+    assert seen == ["first", "next"]
+    assert [(await _outbox(factory, event)).status for event in events] == [
+        "delivered"
+    ] * 2
+    assert [
+        e["exception_class"] for e in logs if e["event"] == "evaluation_hook_failed"
+    ] == ["CancelledError"]
+
+
 async def _judge_row(factory, run_id):
     return await _seed(
         factory,
@@ -638,7 +689,43 @@ async def test_finalize_after_losing_the_claim_changes_nothing(
     assert outbox_dead_lettered_total._value.get() == metric
 
 
-async def _deliver_requested(factory, ids):
+async def test_stale_attempt_cannot_finalize_same_worker_reclaim(factory):
+    from unittest.mock import AsyncMock
+
+    from src.api.services.outbox_relay import build_outbox_relays
+
+    event = await _judge_row(factory, "reclaimed")
+    _, relay = build_outbox_relays(
+        session_factory=factory,
+        event_publisher=_Publisher(),
+        handlers={},
+        long_handlers={"judge": AsyncMock(side_effect=OSError)},
+        handler_timeout_seconds=5,
+    )
+    async with factory.begin() as session:
+        (first,) = await relay._claim_batch(session)
+        await session.execute(
+            update(AgentRunEventOutbox)
+            .where(AgentRunEventOutbox.id == first.id)
+            .values(claimed_at=datetime.now(UTC) - timedelta(hours=1))
+        )
+    async with factory.begin() as session:
+        (second,) = await relay._claim_batch(session)
+    assert first.claimed_by == second.claimed_by == relay.worker_id
+    assert (first.attempts, second.attempts) == (1, 2)
+    assert not await relay._deliver(second)
+    async with factory.begin() as session:
+        await relay._finalize(session, first, delivered=True)
+    assert (await _outbox(factory, event, destination="judge")).status == "in_flight"
+    async with factory.begin() as session:
+        await relay._finalize(session, second, delivered=False)
+    row = await _outbox(factory, event, destination="judge")
+    assert (row.status, row.last_error) == ("failed", "handler raised OSError")
+
+
+async def _deliver_requested(
+    factory, ids, trigger="claim-support:k1", stored_trigger="claim-support:k1"
+):
     from src.core.evaluation.dispatcher import request_evaluation
 
     registry = build_default_registry()
@@ -646,7 +733,6 @@ async def _deliver_requested(factory, ids):
         evaluator = _Flaky(fails=0)
         evaluator.evaluator_id = name
         registry.register(evaluator)
-    trigger = "claim-support:k1"
     async with factory.begin() as session:
         await seed_run_task_attempt(session, organization_id=ORG)
         assert await request_evaluation(
@@ -660,12 +746,19 @@ async def _deliver_requested(factory, ids):
             evaluator_ids=ids,
         )
         event_id = (await session.scalars(select(AgentRunEventOutbox.event_id))).one()
+    async with factory() as session:
+        event = (await session.scalars(select(AgentRunEvent))).one()
+    row = await _outbox(factory, event_id)
+    assert (event.payload["trigger"], row.payload["payload"]["trigger"]) == (
+        stored_trigger,
+        stored_trigger,
+    )
     handler = EvaluationOutboxHandler(session_factory=factory, registry=registry)
     await _relay(factory, {"evaluation": handler}).run_once()
     assert (await _outbox(factory, event_id)).status == "delivered"
     async with factory() as session:
         results = (await session.scalars(select(AgentEvaluationResult))).all()
-    assert all(row.trigger == trigger for row in results)
+    assert all(row.trigger == stored_trigger for row in results)
     return {row.evaluator_id for row in results}
 
 
@@ -681,3 +774,39 @@ async def test_a_requested_row_with_no_evaluator_ids_runs_all(factory):
         "first",
         "second",
     }
+
+
+async def test_requested_trigger_is_redacted_before_enqueue_and_delivered(factory):
+    assert await _deliver_requested(
+        factory, {"claims.coverage"}, "AKIAIOSFODNN7EXAMPLE", "[REDACTED]"
+    ) == {"claims.coverage"}
+
+
+async def test_legacy_requested_row_completes_under_its_stored_evaluation_trigger(
+    factory,
+):
+    async with factory.begin() as session:
+        await seed_run_task_attempt(session, organization_id=ORG)
+        await RunEventRepository(session).append_event(
+            run_id="run-1",
+            organization_id=ORG,
+            event_id="legacy",
+            aggregate_type="run",
+            aggregate_id="run-1",
+            event_type="evaluation.requested",
+            event_type_version="1",
+            occurred_at=NOW,
+            producer="evaluation",
+            deduplication_key="legacy",
+            destinations=("evaluation",),
+            payload={
+                "destination": "evaluation",
+                "trigger": "AKIAIOSFODNN7EXAMPLE",
+                "evaluator_ids": ["claims.coverage"],
+            },
+        )
+    handler = EvaluationOutboxHandler(
+        session_factory=factory, registry=build_default_registry()
+    )
+    await _relay(factory, {"evaluation": handler}).run_once()
+    assert (await _outbox(factory, "legacy")).status == "delivered"

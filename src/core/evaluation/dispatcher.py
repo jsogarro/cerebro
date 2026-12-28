@@ -10,7 +10,9 @@ Delivery is the outbox handler's job (``EvaluationOutboxHandler``); nothing
 here can authorize tools, edit the report, or change the run's state.
 """
 
+import asyncio
 import inspect
+import json
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from contextlib import AbstractAsyncContextManager
@@ -21,7 +23,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog import get_logger
 
-from src.core.contracts import EvaluationResult, EvaluationStatus
+from src.core.contracts import EvaluationResult, EvaluationStatus, redact
 from src.core.evaluation.events import (
     _NAMESPACE,
     BUILTIN_OUTBOX_DESTINATIONS,
@@ -35,6 +37,7 @@ from src.core.evaluation.registry import (
     Evaluator,
     EvaluatorRegistry,
 )
+from src.models.db.evaluation_result import AgentEvaluationResult
 from src.models.db.run_event import AgentRunEvent
 from src.models.db.run_lifecycle import AgentRun
 from src.repositories.claim_support_repository import ClaimSupportRepository
@@ -55,8 +58,39 @@ class RecordedEvaluation:
     organization_id: uuid.UUID
     recorded_at: datetime
 
+    @classmethod
+    def from_row(
+        cls, row: AgentEvaluationResult, organization_id: uuid.UUID
+    ) -> "RecordedEvaluation":
+        fields = {
+            name: getattr(row, name)
+            for name in EvaluationResult.model_fields
+            if name != "schema_version"
+        }
+        fields.update(
+            schema_version=row.contract_schema_version,
+            completed_at=_utc(row.completed_at),
+        )
+        return cls(
+            EvaluationResult.model_validate(fields),
+            organization_id,
+            _utc(row.recorded_at),
+        )
+
+
+def _utc(timestamp: datetime) -> datetime:
+    return (
+        timestamp.astimezone(UTC) if timestamp.tzinfo else timestamp.replace(tzinfo=UTC)
+    )
+
 
 RecordedHook = Callable[[RecordedEvaluation], Awaitable[None] | None]
+
+
+async def _call_hook(hook: RecordedHook, item: RecordedEvaluation) -> None:
+    outcome = hook(item)
+    if inspect.isawaitable(outcome):
+        await outcome
 
 
 async def notify_recorded(
@@ -64,16 +98,19 @@ async def notify_recorded(
 ) -> None:
     for item in recorded:
         for hook in hooks:
-            try:
-                outcome = hook(item)
-                if inspect.isawaitable(outcome):
-                    await outcome
-            except Exception as exc:  # slop-ok: swallowed-exception A failed mirror must not suppress sibling hooks after commit.
+            # A hook can cancel its own task. Gather returns that cancellation
+            # as a result while propagating cancellation of the caller.
+            (failure,) = await asyncio.gather(
+                _call_hook(hook, item), return_exceptions=True
+            )
+            if isinstance(failure, (Exception, asyncio.CancelledError)):
                 logger.warning(
                     "evaluation_hook_failed",
                     hook=getattr(hook, "__qualname__", type(hook).__qualname__),
-                    exception_class=type(exc).__name__,
+                    exception_class=type(failure).__name__,
                 )
+            elif isinstance(failure, BaseException):
+                raise failure
 
 
 async def request_evaluation(
@@ -103,15 +140,15 @@ async def request_evaluation(
     )
     if await session.scalar(lock) is None:
         raise ValueError("run unavailable")
-    event_id = str(
-        uuid.uuid5(_NAMESPACE, f"{organization}|{run_id}|{destination}|{dedup_key}")
-    )
+    identity = (str(organization), run_id, destination, dedup_key)
+    event_id = str(uuid.uuid5(_NAMESPACE, json.dumps(identity, separators=(",", ":"))))
+    legacy_id = str(uuid.uuid5(_NAMESPACE, "|".join(identity)))
     # A separate READ COMMITTED statement sees the previous holder's commit.
     existing = await session.scalar(
         select(AgentRunEvent.event_id).where(
             AgentRunEvent.run_id == run_id,
             AgentRunEvent.organization_id == organization,
-            AgentRunEvent.event_id == event_id,
+            AgentRunEvent.event_id.in_((event_id, legacy_id)),
         )
     )
     if existing is not None:
@@ -130,7 +167,7 @@ async def request_evaluation(
         destinations=(destination,),
         payload={
             "destination": destination,
-            "trigger": trigger,
+            "trigger": redact(trigger),
             "evaluator_ids": sorted(evaluator_ids)
             if evaluator_ids is not None
             else None,
@@ -279,15 +316,8 @@ class EvaluationDispatcher:
                     result, organization_id=ctx.organization_id
                 )
                 if is_new:
-                    timestamp = row.recorded_at
                     recorded.append(
-                        RecordedEvaluation(
-                            result,
-                            ctx.organization_id,
-                            timestamp.astimezone(UTC)
-                            if timestamp.tzinfo
-                            else timestamp.replace(tzinfo=UTC),
-                        )
+                        RecordedEvaluation.from_row(row, ctx.organization_id)
                     )
             await ctx.session.commit()
         except Exception:

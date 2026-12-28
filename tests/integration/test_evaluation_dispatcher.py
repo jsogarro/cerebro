@@ -467,6 +467,55 @@ async def test_hook_payload_carries_organization_and_persisted_recorded_at(facto
     assert item.recorded_at == row.recorded_at.replace(tzinfo=UTC)
 
 
+async def test_recorded_hook_receives_the_redacted_persisted_result(factory):
+    secret = "AKIAIOSFODNN7EXAMPLE"
+    probe = _Probe(
+        behaviour=lambda evaluator, ctx: [
+            evaluator.result(
+                ctx,
+                details={"password": "example", "nested": [secret]},
+                rationale=secret,
+                dataset_version=secret,
+                score=0.75,
+            )
+        ]
+    )
+    seen = []
+
+    async def observe(item):
+        (row,) = await _rows(factory)
+        seen.append((item.result, row))
+
+    assert (
+        await _run(_dispatcher(factory, probe, recorded_hooks=[observe]), secret) == 1
+    )
+    ((result, row),) = seen
+    assert row.trigger == row.rationale == row.dataset_version == "[REDACTED]"
+    assert row.details == {"password": "[REDACTED]", "nested": ["[REDACTED]"]}
+    persisted = EvaluationResult.model_validate(row, from_attributes=True)
+    assert result.model_dump() == persisted.model_dump()
+
+
+async def test_cancelling_dispatcher_during_hook_propagates(factory):
+    started = asyncio.Event()
+    seen = []
+
+    async def block(_item):
+        started.set()
+        await asyncio.Future()
+
+    dispatcher = _dispatcher(factory, _Probe(), recorded_hooks=[block, seen.append])
+    async with asyncio.timeout(5):
+        task = asyncio.create_task(_run(dispatcher))
+        try:
+            await started.wait()
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    assert not seen
+
+
 async def test_error_and_abstained_rows_reach_hooks(factory):
     seen = []
     abstain = _Probe(
@@ -557,6 +606,63 @@ async def test_a_repeated_dedup_key_returns_false_and_inserts_nothing(
     async with factory.begin() as session:
         assert await _enqueue(session) is False
     assert not any(sql.lstrip().upper().startswith("INSERT") for sql in statements)
+
+
+async def test_delimiters_in_distinct_requests_do_not_collide(factory):
+    requests = [("a", "judge", "b|evaluation|c"), ("a|judge|b", "evaluation", "c")]
+    for run, destination, key in requests:
+        async with factory.begin() as session:
+            await seed_run_task_attempt(
+                session,
+                organization_id=ORG,
+                run_id=run,
+                task_id=f"task-{run}",
+                attempt_id=f"attempt-{run}",
+            )
+            assert await _enqueue(
+                session,
+                run_id=run,
+                destination=destination,
+                routable_destinations={destination},
+                dedup_key=key,
+            )
+    async with factory() as session:
+        events, deliveries = await _requests(session)
+    assert len({event.event_id for event in events}) == 2
+    assert {(row.run_id, row.destination) for row in deliveries} == {
+        (run, dest) for run, dest, _ in requests
+    }
+
+
+async def test_retry_recognizes_an_event_with_the_original_request_id(factory):
+    from src.core.evaluation.events import _NAMESPACE
+    from src.repositories.run_event_repository import RunEventRepository
+
+    legacy_id = str(uuid.uuid5(_NAMESPACE, f"{ORG}|run-1|evaluation|k1"))
+    async with factory.begin() as session:
+        await RunEventRepository(session).append_event(
+            run_id="run-1",
+            organization_id=ORG,
+            event_id=legacy_id,
+            aggregate_type="run",
+            aggregate_id="run-1",
+            event_type="evaluation.requested",
+            event_type_version="1",
+            occurred_at=NOW,
+            producer="evaluation",
+            deduplication_key=legacy_id,
+            destinations=("evaluation",),
+            payload={
+                "destination": "evaluation",
+                "trigger": "claim-support:k1",
+                "evaluator_ids": None,
+            },
+        )
+    async with factory.begin() as session:
+        assert await _enqueue(session) is False
+    async with factory() as session:
+        (event,), (row,) = await _requests(session)
+    assert event.event_id == row.event_id == legacy_id
 
 
 async def test_request_evaluation_is_enqueued_only_by_the_callers_commit(factory):

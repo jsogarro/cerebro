@@ -130,7 +130,7 @@ class OutboxRelay:
         self.destinations = destinations
         self.excluded_destinations = excluded_destinations
         self.handler_timeout_seconds = handler_timeout_seconds
-        self._handler_errors: dict[int, str] = {}
+        self._handler_errors: dict[tuple[int, int], str] = {}
         self.session_factory = session_factory
         self.event_publisher = event_publisher
         self.stream_hub = stream_hub if stream_hub is not None else run_stream_hub
@@ -374,7 +374,7 @@ class OutboxRelay:
                 )
             except _HANDLER_FAILURES as exc:
                 # Class name only: the message may carry payload or credentials.
-                self._handler_errors[row.id] = type(exc).__name__
+                self._handler_errors[row.id, row.attempts] = type(exc).__name__
                 logger.warning(
                     "outbox_relay_handler_failed",
                     destination=row.destination,
@@ -482,11 +482,12 @@ class OutboxRelay:
         self, session: AsyncSession, row: AgentRunEventOutbox, *, delivered: bool
     ) -> None:
         now = datetime.now(UTC)
-        raised = self._handler_errors.pop(row.id, None)
+        raised = self._handler_errors.pop((row.id, row.attempts), None)
         dead_letter = not delivered and row.attempts >= self.max_attempts
         statement = update(AgentRunEventOutbox).where(
             AgentRunEventOutbox.id == row.id,
             AgentRunEventOutbox.claimed_by == self.worker_id,
+            AgentRunEventOutbox.attempts == row.attempts,
             AgentRunEventOutbox.status == EventDeliveryStatus.IN_FLIGHT.value,
         )
         if delivered:

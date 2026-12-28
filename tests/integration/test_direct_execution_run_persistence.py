@@ -1259,7 +1259,9 @@ async def contributor_run(test_engine):
     factory = sessionmaker(test_engine, class_=AsyncSession, expire_on_commit=False)
     services = []
 
-    async def run(run_id, *contributors, organization=ORG_ID, parked=False):
+    async def run(
+        run_id, *contributors, organization=ORG_ID, parked=False, fixture=True
+    ):
         binding = _make_binding(run_id, organization)
         resolver = MappingExecutionAuthorityResolver(
             {("persistence-authority", "1"): binding}
@@ -1270,12 +1272,14 @@ async def contributor_run(test_engine):
         service.routable_destinations = frozenset({"judge"})
         service.durable_write_max_attempts = 1
         service.durable_reconcile_interval_seconds = 60
+        report = {"report": "The protocol reduces median latency by twenty percent."}
+        service.supervisor_bridge.execute_execution_plan.return_value = SimpleNamespace(
+            output=report, workers_used=1, succeeded=True
+        )
         execution = await service.start_research_execution(
             _project(),
-            execution_policy=RoutingExecutionPolicy.fixture(),
-            fixture_result={
-                "report": "The protocol reduces median latency by twenty percent."
-            },
+            execution_policy=RoutingExecutionPolicy.fixture() if fixture else None,
+            fixture_result=report if fixture else None,
             authority_reference=ExecutionAuthorityReference(
                 authority_id="persistence-authority", authority_version="1"
             ),
@@ -1339,7 +1343,9 @@ async def test_a_contributor_sees_the_organization_and_adds_its_destination_for_
         assert "judge" not in await _destinations(factory, name, "run.started")
 
 
-async def test_a_fixture_run_gets_no_contributor_destination(contributor_run):
+async def test_judge_contributor_excludes_fixture_and_delivers_for_production(
+    contributor_run,
+):
     factory, run = contributor_run
 
     def exclude_fixture(request):
@@ -1352,7 +1358,9 @@ async def test_a_fixture_run_gets_no_contributor_destination(contributor_run):
         return ()
 
     await run("fixture", exclude_fixture)
-    assert "judge" not in await _destinations(factory, "fixture")
+    await run("production", exclude_fixture, fixture=False)
+    assert (await _destinations(factory, "fixture")).count("judge") == 0
+    assert (await _destinations(factory, "production")).count("judge") == 1
 
 
 @pytest.mark.parametrize(
