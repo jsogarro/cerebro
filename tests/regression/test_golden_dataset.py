@@ -1,6 +1,6 @@
 """Golden research dataset fixture contract and test-only lexical negative controls.
 
-These tests validate the checked-in ``tests/fixtures/golden_dataset.json``
+These tests validate the checked-in ``datasets/golden/cases.json``
 schema and retain a test-only lexical matcher solely to document its negative
 control: lexical token overlap accepts negated insights and therefore cannot
 establish agent or evidential quality. End-to-end runtime qualification lives
@@ -11,20 +11,35 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 from collections.abc import Mapping
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
-DATASET_PATH = Path(__file__).resolve().parents[1] / "fixtures" / "golden_dataset.json"
+import pytest
+
+from src.evals.datasets import (
+    ManifestError,
+    _read_manifest,
+    _read_public_file,
+    load_split,
+)
+
+DATASET_PATH = Path(__file__).resolve().parents[2] / "datasets/golden/cases.json"
+
+
+def test_golden_dataset_envelope() -> None:
+    manifest = _read_manifest(DATASET_PATH.with_name("manifest.json"))
+    file = next(f for f in manifest.files if f.path == DATASET_PATH.name)
+    raw = json.loads(_read_public_file(DATASET_PATH.parent, file))
+    assert isinstance(raw, dict)
+    assert raw.get("version") == "2026-05-03"
+    assert isinstance(raw.get("description"), str) and str(raw["description"]).strip()
+    assert isinstance(raw.get("cases"), list)
 
 
 def test_golden_dataset_fixture_has_expected_contract() -> None:
-    raw = _load_raw_dataset()
-    assert raw.get("version") == "2026-05-03"
-    assert isinstance(raw.get("description"), str) and str(raw["description"]).strip()
-
-    cases = raw.get("cases")
-    assert isinstance(cases, list)
+    cases = _load_cases()
     assert len(cases) >= 50
 
     case_ids: set[str] = set()
@@ -57,7 +72,7 @@ def test_golden_dataset_fixture_has_expected_contract() -> None:
 
 
 def test_golden_dataset_citations_and_sources_have_required_fields() -> None:
-    cases = cast(list[Mapping[str, object]], _load_raw_dataset()["cases"])
+    cases = _load_cases()
     for case in cases:
         for citation in cast(list[Mapping[str, object]], case["expected_citations"]):
             assert isinstance(citation.get("title"), str) and citation["title"].strip()
@@ -79,7 +94,7 @@ def test_negated_insight_negative_control_exposes_lexical_scorer_blindness() -> 
     This counterexample is retained intentionally without a regex workaround to
     prove why lexical matching is unsuitable as an agent acceptance gate.
     """
-    cases = cast(list[Mapping[str, object]], _load_raw_dataset()["cases"])
+    cases = _load_cases()
     first = cases[0]
     insights = cast(list[str], first["expected_insights"])
     negated = " ".join(f"It is false that {insight}" for insight in insights)
@@ -107,10 +122,26 @@ def _normalize(value: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", value.lower())).strip()
 
 
-def _load_raw_dataset() -> Mapping[str, object]:
-    loaded = json.loads(DATASET_PATH.read_text(encoding="utf-8"))
-    assert isinstance(loaded, dict)
-    return cast(Mapping[str, object], loaded)
+def _load_cases() -> list[dict[str, Any]]:
+    return load_split(DATASET_PATH.with_name("manifest.json"), "all").cases
+
+
+@pytest.mark.parametrize(
+    "reader",
+    [
+        test_golden_dataset_fixture_has_expected_contract,
+        test_golden_dataset_citations_and_sources_have_required_fields,
+        test_negated_insight_negative_control_exposes_lexical_scorer_blindness,
+    ],
+)
+def test_golden_readers_refuse_stale_manifest(tmp_path, monkeypatch, reader):
+    shutil.copytree(DATASET_PATH.parent, tmp_path, dirs_exist_ok=True)
+    path = tmp_path / "cases.json"
+    with path.open("ab") as stream:
+        stream.write(b" ")
+    monkeypatch.setitem(globals(), "DATASET_PATH", path)
+    with pytest.raises(ManifestError, match="I1"):
+        reader()
 
 
 def _non_empty_list(value: object) -> bool:

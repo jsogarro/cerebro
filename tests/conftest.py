@@ -8,6 +8,7 @@ import os
 import socket
 import sys
 from collections.abc import AsyncGenerator, Generator
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
@@ -116,6 +117,23 @@ def pytest_terminal_summary(terminalreporter: Any) -> None:
             terminalreporter.line(f"skipped module: {nodeid}")
         for nodeid in _missing_modules():
             terminalreporter.line(f"not collected: {nodeid}")
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    from src.evals import datasets
+
+    original = datasets.load_split
+
+    @wraps(original)
+    def guarded(*args: Any, **kwargs: Any) -> datasets.VerifiedDataset:
+        if kwargs.get("allow_sealed"):
+            pytest.fail("default tests may not read a sealed split")
+        return original(*args, **kwargs)
+
+    # Install before collection so direct imports get the same custody guard.
+    patch = pytest.MonkeyPatch()
+    patch.setattr(datasets, "load_split", guarded)
+    config.add_cleanup(patch.undo)
 
 
 @pytest.fixture(autouse=True)
