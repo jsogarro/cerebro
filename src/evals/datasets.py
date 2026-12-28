@@ -350,15 +350,29 @@ def _read_external_split(
         raise HoldoutAccessError("holdout_file", path.name) from exc
 
 
+def checkout_git_env(checkout: Path) -> dict[str, str]:
+    """Preserve caller settings except Git's repository-local overrides."""
+    env = os.environ.copy()
+    local_vars = subprocess.check_output(
+        ["git", "-C", checkout, "rev-parse", "--local-env-vars"],
+        env={"PATH": env.get("PATH", os.defpath)},
+        text=True,
+    )
+    for name in local_vars.splitlines():
+        env.pop(name, None)
+    return env
+
+
 def _tracked_regular_files(checkout: Path, paths: list[str]) -> bool:
+    env = checkout_git_env(checkout)
     # Compare HEAD with stage-zero index entries; conflict stages cannot be committed.
     for command in (
         ["ls-tree", "--format=0 %(objectmode) %(path)", "HEAD"],
         ["ls-files", "--format=%(stage) %(objectmode) %(path)"],
     ):
         entries = subprocess.check_output(
-            ["git", *command, "--", *paths],
-            cwd=checkout,
+            ["git", "-C", checkout, *command, "--", *paths],
+            env=env,
             stderr=subprocess.PIPE,
             text=True,
         ).splitlines()

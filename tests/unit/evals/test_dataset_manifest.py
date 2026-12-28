@@ -16,6 +16,7 @@ from src.evals.datasets import (
     DatasetManifest,
     HoldoutAccessError,
     ManifestError,
+    checkout_git_env,
     ensure_outside_repo,
     load_split,
     verify_ledger_append_only,
@@ -69,7 +70,7 @@ def _file_record(path):
 
 
 @pytest.fixture
-def sample(tmp_path, monkeypatch, _isolated_git_env):
+def sample(tmp_path, monkeypatch):
     monkeypatch.delenv("CI", raising=False)
     monkeypatch.delenv("GITHUB_EVENT_NAME", raising=False)
     custody = tmp_path / "custody"
@@ -235,6 +236,12 @@ def test_a_split_named_canary_is_accepted_by_the_schema(sample):
         assert "^[a-z][a-z0-9_]{0,31}$" in properties[field]["patternProperties"]
 
 
+def _git(checkout, *args):
+    subprocess.run(
+        ["git", "-C", checkout, *args], env=checkout_git_env(checkout), check=True
+    )
+
+
 def _commit_fixture(checkout, path):
     for args in [
         ["init", "-q"],
@@ -251,16 +258,17 @@ def _commit_fixture(checkout, path):
             "fixtures",
         ],
     ]:
-        subprocess.run(["git", *args], cwd=checkout, check=True)
+        _git(checkout, *args)
 
 
-@pytest.mark.parametrize("variable", ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"])
+@pytest.mark.parametrize(
+    "variable", ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY"]
+)
 def test_fixture_commit_ignores_caller_git_paths(
-    request, tmp_path, monkeypatch, variable
+    sample, tmp_path, monkeypatch, variable
 ):
     caller = tmp_path / "caller"
     monkeypatch.setenv(variable, str(caller))
-    sample = request.getfixturevalue("sample")
     checkout = sample.parents[2]
     _commit_fixture(checkout, sample.parent)
     assert (checkout / ".git/index").is_file()
@@ -350,7 +358,7 @@ def test_sealed_read_requires_regular_ledger_in_index(sample, synthetic_read, st
         ledger.unlink()
         ledger.symlink_to(sample)
         args = ["add", str(ledger)]
-    subprocess.run(["git", *args], cwd=checkout, check=True)
+    _git(checkout, *args)
     if staged == "symlink":
         ledger.unlink()
         ledger.touch()
@@ -358,6 +366,26 @@ def test_sealed_read_requires_regular_ledger_in_index(sample, synthetic_read, st
     with pytest.raises(HoldoutAccessError, match="holdout_ledger"):
         synthetic_read()
     assert ledger.read_bytes() == b""
+
+
+def test_caller_index_cannot_mask_staged_ledger_removal(
+    sample, synthetic_read, tmp_path, monkeypatch
+):
+    checkout = sample.parents[2]
+    ledger = sample.with_name("holdout_access.log")
+    caller_index = tmp_path / "caller-index"
+    shutil.copyfile(checkout / ".git/index", caller_index)
+    _git(checkout, "rm", "--cached", str(ledger))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(caller_index))
+
+    with pytest.raises(HoldoutAccessError, match="holdout_ledger"):
+        synthetic_read()
+    assert ledger.read_bytes() == b""
+
+
+def test_sealed_read_uses_manifest_checkout_head(synthetic_read, tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "absent.git"))
+    assert synthetic_read().cases[0]["id"] == "beta"
 
 
 def test_sealed_read_honors_manifest_case_on_disk(sample, synthetic_read):
