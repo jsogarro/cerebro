@@ -53,6 +53,13 @@ def test_a_contained_emitter_failure_is_logged(monkeypatch):
     )
     log = Mock()
     monkeypatch.setattr(evaluation_telemetry, "logger", log)
-    evaluation_telemetry.evaluation_result_hook(RecordedEvaluation(result, uuid4(), now))
+    evaluation_telemetry.evaluation_result_hook(
+        RecordedEvaluation(result, uuid4(), now)
+    )
     log.warning.assert_called_once()
-    assert log.warning.call_args.kwargs["evaluation_result_id"] == "result-1"
+    kwargs = log.warning.call_args.kwargs
+    assert kwargs["evaluation_result_id"] == "result-1"
+    # The exception and its traceback can carry the rationale; log its type only.
+    assert kwargs["error_type"] == "RuntimeError"
+    assert "exc_info" not in kwargs
+    assert "export failed" not in repr(log.warning.call_args)
