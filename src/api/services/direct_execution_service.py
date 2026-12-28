@@ -3709,7 +3709,7 @@ class DirectExecutionService:
         shape = self._workflow_shape_for_binding(binding)
         run_id = binding.run.run_id
         with run_trace_scope(run_id), trace_plan_span(run_id):
-            if execution_policy is not None and execution_policy.fixture_mode:
+            if execution_policy is not None and execution_policy.restricts_routing:
                 return await self.masr_router.route(
                     query=project.query.text,
                     context=routing_context,

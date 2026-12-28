@@ -71,6 +71,21 @@ and workflow outcomes. If generation payload export fails, the terminal event om
 
 For durable research runs, `DirectExecutionService._invocation_context_entry` sets `trace_parent` with `run_trace_id(run_id)` (the first 32 hex characters of the SHA-256 of the run id when `LANGFUSE_ENABLED=true`, else `None`); in-memory runs have no journal and leave `trace_parent` as `None`. With a `trace_parent` and a Langfuse client, each real attempt opens one `model_call` generation observation under that trace and ends it on every exit, including cancellation. The observation carries the call id, attempt number, estimated tokens, outcome, provider, model, finish reason, usage certainty, request id and, when reported, token usage and cost. It never carries prompts, response text or provider error text. A missing parent, a disabled client or a failing backend (an HTTP, OS, value, attribute or runtime error from the span call) yields no span and changes no result, usage or journal write; any other exception from a span call propagates. See [security, audit and observability](12-security-audit-observability.md#tracing).
 
+## Independent evaluation trials
+
+For each trial, build a fresh authority with `build_trial_authority` and an
+OpenRouter model route. Pass the authority reference and
+`execution_policy=independent_trial_policy(run_key, trial_index)` to the
+in-process research kernel. The policy requires a strict, seeded worker call,
+disables adaptive and memory routing, and refuses a run when memory-informed
+routing is enabled. Durable plan workers have no agent result cache.
+
+`trial_record_from_payload` reads the final attempt in the `run.succeeded`
+event. Every call must report the derived seed and a known upstream cache state.
+The record reports `cache_bypassed=True` only when every call requested bypass
+and the upstream reported a miss. Missing calls, truncated evidence or an
+ambiguous sampling temperature prevent the reader from producing a trial record.
+
 ## Source map
 
 - `src/services/model_invocation.py`: the wrapper, `ModelInvocationContext`, `ModelCallResult`

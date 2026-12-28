@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -11,8 +11,16 @@ from uuid import UUID
 
 from fastapi import Depends, Request
 
+from src.ai_brain.router.routing_types import RoutingExecutionPolicy
 from src.api.services.agent_execution_service import (
     get_application_agent_execution_service,
+)
+from src.api.services.component_catalog import (
+    ResearchWorkflow as RoutedResearchWorkflow,
+)
+from src.api.services.component_catalog import (
+    ResearchWorkflowBackend,
+    execute_routed_research,
 )
 from src.api.services.direct_execution_service import (
     RunAdmissionError,
@@ -63,17 +71,8 @@ from src.models.research_project import ResearchProject
 from src.repositories.run_lifecycle_repository import RunCapExceededError
 
 
-class ResearchExecutionBackend(Protocol):
+class ResearchExecutionBackend(ResearchWorkflowBackend, Protocol):
     """Legacy operations implemented by the direct-execution backend."""
-
-    async def start_research_execution(
-        self,
-        project: ResearchProject,
-        context: dict[str, Any] | None = None,
-        *,
-        authority_reference: ExecutionAuthorityReference | None = None,
-        organization_id: str | None = None,
-    ) -> str: ...
 
     async def get_execution_status(
         self, execution_id: str, *, organization_id: str | None = None
@@ -142,18 +141,6 @@ class AgentKernelOperations(AgentExecutionBackend, Protocol):
     """Stateless agent calls exposed by the application kernel adapter."""
 
 
-RoutedResearchWorkflow: TypeAlias = Callable[
-    [
-        ResearchExecutionBackend,
-        ResearchProject,
-        dict[str, Any] | None,
-        ExecutionAuthorityReference | None,
-        str | None,
-    ],
-    Awaitable[str],
-]
-
-
 class DirectAgentWorkflow(Protocol):
     async def __call__(
         self,
@@ -200,6 +187,7 @@ class _ApplicationKernelAdapter:
         *,
         authority_reference: ExecutionAuthorityReference | None = None,
         organization_id: str | None = None,
+        execution_policy: RoutingExecutionPolicy | None = None,
     ) -> str:
         try:
             workflow = cast(
@@ -207,13 +195,10 @@ class _ApplicationKernelAdapter:
                 self.component_registry.resolve(ROUTED_RESEARCH_WORKFLOW_KEY),
             )
         except UnknownRegistryKeyError:
-            if authority_reference is None:
-                return await self.backend.start_research_execution(project, context)
-            return await self.backend.start_research_execution(
-                project,
-                context,
-                authority_reference=authority_reference,
-                organization_id=organization_id,
+            workflow = execute_routed_research
+        if execution_policy is None:
+            return await workflow(
+                self.backend, project, context, authority_reference, organization_id
             )
         return await workflow(
             self.backend,
@@ -221,6 +206,7 @@ class _ApplicationKernelAdapter:
             context,
             authority_reference,
             organization_id,
+            execution_policy=execution_policy,
         )
 
     async def get_execution_status(
