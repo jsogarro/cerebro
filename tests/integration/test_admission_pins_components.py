@@ -1,6 +1,7 @@
 """Component identities captured by durable admission and delivered to plan workers."""
 
 import asyncio
+import json
 from dataclasses import replace
 from unittest.mock import AsyncMock, Mock
 
@@ -126,7 +127,7 @@ async def test_snapshot_lists_prompt_model_policy_schema_and_evaluator_pins(
         == RESOLVER_EVALUATOR_VERSION
     )
     assert pins.content_hash_of(Kind.EVALUATOR, "claim-support-resolver") is None
-    assert pins.version_of(Kind.EVALUATOR, "claims.coverage") == "1.0.0"
+    assert pins.version_of(Kind.EVALUATOR, '["claims.coverage","1.0.0"]') == "1.0.0"
     assert all(p.component_id != "model-catalog" for p in pins.components)
 
 
@@ -149,21 +150,46 @@ async def test_gate_pin_tracks_verification_requirement(session_factory):
     )
 
 
-async def test_active_registry_can_record_two_versions_of_an_evaluator(session_factory):
+@pytest.mark.parametrize(
+    "keys",
+    [
+        [("custom.score", "1"), ("custom.score", "2"), ("custom.score@1", "3")],
+        [
+            ("claim-support-resolver", "1"),
+            ("verification-gate", "2"),
+            ('custom.雪@"', 'v"1'),
+            ("x" * 255, "1" * 100),
+        ],
+    ],
+    ids=["reviewer-collision", "reserved-and-long"],
+)
+async def test_registry_pin_ids_preserve_all_snapshot_components(session_factory, keys):
     registry = EvaluatorRegistry()
-    for version in ("1", "2"):
+    for name, version in keys:
         evaluator = ClaimsCoverageEvaluator()
+        evaluator.evaluator_id = name
         evaluator.evaluator_version = version
-        registry.register(evaluator)
+        registry.register(evaluator, input_sha256=canonical_sha256([name, version]))
     _, pins = await _snapshot(
         session_factory, make_binding("registry"), registry=registry
     )
-    versions = {
-        p.version
-        for p in pins.components
-        if p.kind == Kind.EVALUATOR and p.component_id.startswith("claims.coverage")
+    assert {p.kind for p in pins.components} >= {
+        Kind.EVALUATOR,
+        Kind.MODEL,
+        Kind.ARTIFACT_SCHEMA,
+        Kind.POLICY,
     }
-    assert versions == {"1", "2"}
+    registered = {
+        p.content_sha256: p
+        for p in pins.components
+        if p.kind == Kind.EVALUATOR and p.component_id != "claim-support-resolver"
+    }
+    assert len(registered) == len(keys)
+    for name, version in keys:
+        pin = registered[canonical_sha256([name, version])]
+        assert pin.version == version
+        if len(name) < 255:
+            assert json.loads(pin.component_id) == [name, version]
 
 
 @pytest.mark.parametrize("long_field", ["model", "worker_id"])
@@ -335,23 +361,34 @@ async def test_admitted_tracked_worker_reaches_first_send(
                 "tracked", organization_id=ORG_ID
             )
             stored = PinnedVersions.model_validate(row.pinned_versions)
-            assert row.configuration["prompt_pins"] == [
-                p.model_dump(mode="json") for p in status.pinned_versions.components
-            ]
-            assert stored.components == (
-                () if enabled else status.pinned_versions.components
+            assert stored.components == ()
+            if enabled:
+                assert row.configuration["prompt_pins"] == [
+                    p.model_dump(mode="json") for p in status.pinned_versions.components
+                ]
+            else:
+                assert "prompt_pins" not in row.configuration
+            assert status.pinned_versions.components == (
+                agent_prompts.get_agent_prompt_pin("literature_review"),
+                agent_prompts.get_agent_prompt_pin("verification"),
+                agent_prompts.get_tool_call_instructions_pin(),
             )
-            assert {p.kind for p in status.pinned_versions.components} == {Kind.PROMPT}
     finally:
         await service.close()
 
 
-async def test_task_context_carries_pins_override_and_observer(session_factory):
+@pytest.mark.parametrize("fingerprint", ["available", "failed", "missing"])
+async def test_task_context_carries_pins_override_and_observer(
+    session_factory, fingerprint
+):
     binding = make_binding("context")
     resolver = MappingExecutionAuthorityResolver({(binding.authority_id, "1"): binding})
     service = _service(session_factory, resolver)
     proposal = service.masr_router.route.return_value
     proposal.catalog_hash = "a" * 64
+    routing_hash = "c" * 64 if fingerprint == "available" else None
+    if fingerprint != "missing":
+        proposal.routing_catalog_sha256 = routing_hash
     service.masr_router.catalog_hash = "b" * 64
     service.supervisor_bridge.execute_execution_plan.return_value = Mock(
         output={}, workers_used=0
@@ -373,9 +410,12 @@ async def test_task_context_carries_pins_override_and_observer(session_factory):
         task = service.supervisor_bridge.execute_execution_plan.await_args.args[1]
         pins = service.active_executions[execution_id].pinned_versions
         assert pins.version_of(Kind.MODEL, "route:primary") == "gemini/gemini-2.5-pro"
-        assert (
-            pins.content_hash_of(Kind.POLICY, "model-catalog") == proposal.catalog_hash
-        )
+        assert pins.content_hash_of(Kind.POLICY, "model-catalog") == routing_hash
+        async with session_factory() as session:
+            row = await RunConfigSnapshotRepository(session).get_by_run(
+                binding.run.run_id, organization_id=ORG_ID
+            )
+            assert row.configuration["model_catalog_hash"] == proposal.catalog_hash
         assert task.context[PINNED_VERSIONS_CONTEXT_KEY] == pins
         assert task.context[GENERATION_OVERRIDE_CONTEXT_KEY] == override
     finally:

@@ -4,6 +4,7 @@ Production code registers evaluators here; nothing in this package imports
 experiment tooling from ``src.evals``.
 """
 
+import json
 import uuid
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
@@ -103,16 +104,19 @@ class EvaluatorRegistry:
             self._input_digests[key] = input_sha256
 
     def pins(self) -> tuple[PinnedComponentVersion, ...]:
-        counts = Counter(name for name, _ in self._evaluators)
+        digest_counts: Counter[str] = Counter()
         pins = []
         for name, version in sorted(self._evaluators):
-            component_id = name if counts[name] == 1 else f"{name}@{version}"
+            component_id = json.dumps([name, version], separators=(",", ":"))
+            if len(component_id) > 255:
+                digest = canonical_sha256(component_id)
+                # Keep bounded IDs unique even if two encoded pairs hash alike.
+                component_id = f"{digest}:{digest_counts[digest]}"
+                digest_counts[digest] += 1
             pins.append(
                 PinnedComponentVersion(
                     kind=PinnedComponentKind.EVALUATOR,
-                    component_id=component_id
-                    if len(component_id) <= 255
-                    else canonical_sha256([name, version]),
+                    component_id=component_id,
                     version=version,
                     content_sha256=self._input_digests.get((name, version)),
                 )

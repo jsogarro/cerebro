@@ -73,15 +73,15 @@ A failure raises `RunAdmissionError` and nothing is started. `agent_runs` is uni
 
 **Configuration snapshot.** Admission writes one append-only `agent_run_config_snapshots` row per run. `PinnedVersions` records the workflow definition and routing policy IDs and versions, plus the event envelope version. Admission collects prompt pins for tracked workers, the verification prompt and shared tool-call instructions for every nonempty worker plan. With `RUN_PINS_ENABLED=true` (the default), admission also records the following components.
 
-- Each requested provider/model pair in route order and the worker generation policy. The model catalog pin identifies the routing inputs from the proposal’s catalog snapshot. The configuration retains its full catalog hash in `model_catalog_hash`.
+- Each requested provider/model pair in route order and the worker generation policy. The model catalog pin covers candidate order, model and provider names, numeric routing inputs, and domain eligibility. If fingerprinting fails, routing continues and admission omits the catalog pin. The configuration retains the proposal’s full catalog hash in `model_catalog_hash`.
 - Each worker’s output schema, identified by its canonical JSON digest.
 - The claim-support resolver version. Plans requiring verification also pin the gate version, revision limit and verifier prompt digest.
-- The active evaluator registry’s versions when evaluation dispatch is enabled, including the configured manifest and corpus digests used by the evaluators.
+- The active evaluator registry’s versions when evaluation dispatch is enabled, including the configured manifest and corpus digests used by the evaluators. Each registry pin identifies the JSON pair `[evaluator_id,version]`. Pairs exceeding the component ID limit use a digest and a collision index in sorted pair order.
 - The merge strategy and per-domain character limit for multi-domain synthesis with upstream workers. The executor uses the admitted values.
 
 `PinnedVersions.pins_sha256()` identifies the pins across runs. The row’s `content_sha256` hashes the serialized execution authority binding, additive `prompt_pins`, and any launch metadata. Prompt versions use the first 12 hex characters of the source digest. If the authority resolver provides `register`, it writes the snapshot and caches non-minted operator bindings after commit.
 
-When collection or component validation fails, admission keeps the core versions, stores an empty component list, logs `run_pins_collection_failed` and increments `cerebro_run_pins_failed_total`. Prompt pins collected and validated before an optional component failure remain in the hashed configuration and reach the worker. With `RUN_PINS_ENABLED=false`, admission stores only worker prompt pins in the component list. Plan tasks receive the admitted pins and any generation override supplied through the execution policy.
+When collection or component validation fails, admission keeps the core versions, stores an empty component list, logs `run_pins_collection_failed` and increments `cerebro_run_pins_failed_total`. Prompt pins collected and validated before an optional component failure remain in the hashed configuration and reach the worker. With `RUN_PINS_ENABLED=false`, admission stores an empty component list and omits `prompt_pins` from the configuration. Plan tasks still receive their prompt digests and any generation override supplied through the execution policy.
 
 **Transitions** (`_persist_transition`) plan the new `Run`, `Task` and `Attempt` with the contract's `transition_to`, then write all rows and the event in one transaction through `_commit_transition`. Writes performed by the workflow:
 

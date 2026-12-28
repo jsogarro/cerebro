@@ -1252,7 +1252,7 @@ class DirectExecutionService:
             validated_prompts = PinnedVersions.model_validate(
                 {**core, "components": prompts}
             )
-            if prompts:
+            if settings.RUN_PINS_ENABLED and prompts:
                 snapshot_extra["prompt_pins"] = [
                     p.model_dump(mode="json") for p in prompts
                 ]
@@ -1262,7 +1262,7 @@ class DirectExecutionService:
                 routing_hash = getattr(routing_decision, "routing_catalog_sha256", None)
                 components = collect_run_pins(
                     binding,
-                    catalog_hash=routing_hash or catalog_hash,
+                    catalog_hash=routing_hash,
                     registry=self.evaluation_registry,
                 )
                 candidate = PinnedVersions.model_validate(
@@ -1272,9 +1272,6 @@ class DirectExecutionService:
                 pinned_versions = worker_versions = candidate
                 if catalog_hash is not None:
                     snapshot_extra["model_catalog_hash"] = catalog_hash
-            else:
-                worker_versions.model_dump(mode="json")
-                pinned_versions = worker_versions
         except Exception:  # slop-ok: swallowed-exception Optional evidence must not abort durable admission.
             run_pins_failed_total.inc()
             logger.error(

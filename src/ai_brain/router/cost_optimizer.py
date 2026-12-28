@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+import math
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from functools import cached_property
@@ -29,11 +30,27 @@ from structlog import get_logger
 from src.core.contracts.base import canonical_sha256
 from src.core.contracts.generation import is_judge_model
 
+from .query_analyzer import QueryDomain
+
 if TYPE_CHECKING:
     from ..config.model_config_manager import ModelConfigManager
     from ..config.model_schemas import ModelConfiguration, ModelSpecification
 
 logger = get_logger()
+
+_DOMAIN_TRAITS = {
+    "research": ("reasoning", "analysis", "general_purpose"),
+    "content": ("creative_writing", "general_purpose", "text_generation"),
+    "analytics": ("reasoning", "math", "analysis"),
+    "service": ("general_purpose", "concise", "chat"),
+    "multimodal": ("multimodal", "vision"),
+}
+
+
+def _catalog_number(value: float) -> float | str:
+    return (
+        str(value) if isinstance(value, float) and not math.isfinite(value) else value
+    )
 
 
 class OptimizationStrategy(Enum):
@@ -84,6 +101,23 @@ class ModelSpec:
             return NotImplemented
         return self.name == other.name and self.provider == other.provider
 
+    def supports_domains(self, domains: Iterable[QueryDomain | str] | None) -> bool:
+        if (
+            not domains
+            or "general_purpose" in self.strengths
+            or "general" in self.optimal_domains
+        ):
+            return True
+
+        model_traits = set(self.strengths) | set(self.capabilities)
+        for domain in domains:
+            name = domain.value if hasattr(domain, "value") else str(domain)
+            if name not in self.optimal_domains and model_traits.isdisjoint(
+                _DOMAIN_TRAITS.get(name, ("general_purpose",))
+            ):
+                return False
+        return True
+
 
 @dataclass(frozen=True)
 class RouterCatalogSnapshot:
@@ -94,25 +128,31 @@ class RouterCatalogSnapshot:
     source: str = "legacy"
 
     @cached_property
-    def routing_sha256(self) -> str:
+    def routing_sha256(self) -> str | None:
         # Candidate order breaks ties in primary and fallback selection.
-        return canonical_sha256(
-            [
-                {
-                    "name": model.name,
-                    "provider": model.provider,
-                    "cost": model.cost_per_1k_tokens,
-                    "latency": model.avg_latency_ms,
-                    "context_window": model.context_window,
-                    "quality": model.quality_score,
-                    "availability": model.availability,
-                    "strengths": sorted(set(model.strengths)),
-                    "capabilities": sorted(set(model.capabilities)),
-                    "domains": sorted(set(model.optimal_domains)),
-                }
-                for model in self.models.values()
-            ]
-        )
+        try:
+            return canonical_sha256(
+                [
+                    {
+                        "name": model.name,
+                        "provider": model.provider,
+                        "cost": _catalog_number(model.cost_per_1k_tokens),
+                        "latency": _catalog_number(model.avg_latency_ms),
+                        "context_window": _catalog_number(model.context_window),
+                        "quality": _catalog_number(model.quality_score),
+                        "availability": _catalog_number(model.availability),
+                        "domains": [
+                            domain.value
+                            for domain in QueryDomain
+                            if model.supports_domains((domain,))
+                        ],
+                    }
+                    for model in self.models.values()
+                ]
+            )
+        except Exception:  # slop-ok: swallowed-exception Optional evidence must not change route selection.
+            logger.warning("routing_catalog_fingerprint_failed", exc_info=True)
+            return None
 
 
 def _compute_models_hash(models: Mapping[str, ModelSpec], source: str) -> str:
@@ -546,43 +586,11 @@ class CostOptimizer:
                 and model.avg_latency_ms <= max_latency
                 and model.quality_score >= min_quality
                 and model.context_window >= required_context
-                and self._is_domain_compatible(model, complexity_analysis.domains)
+                and model.supports_domains(complexity_analysis.domains)
             ):
                 candidates.append(model)
 
         return candidates
-
-    def _is_domain_compatible(self, model: ModelSpec, domains: Any) -> bool:
-        """Check if model is compatible with query domains."""
-        if (
-            not domains
-            or "general_purpose" in model.strengths
-            or "general" in model.optimal_domains
-        ):
-            return True
-
-        domain_compatibility = {
-            "research": ["reasoning", "analysis", "general_purpose"],
-            "content": ["creative_writing", "general_purpose", "text_generation"],
-            "analytics": ["reasoning", "math", "analysis"],
-            "service": ["general_purpose", "concise", "chat"],
-            "multimodal": ["multimodal", "vision"],
-        }
-
-        model_traits = set(model.strengths) | set(model.capabilities)
-
-        for domain in domains:
-            domain_name = domain.value if hasattr(domain, "value") else str(domain)
-            if domain_name in model.optimal_domains:
-                continue
-            required_strengths = domain_compatibility.get(
-                domain_name, ["general_purpose"]
-            )
-            if any(strength in model_traits for strength in required_strengths):
-                continue
-            return False
-
-        return True
 
     async def _calculate_costs(
         self, candidates: list[ModelSpec], complexity_analysis: Any
