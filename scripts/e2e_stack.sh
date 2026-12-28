@@ -416,7 +416,7 @@ cmd_up() {
 
     UP_NONCE="${nonce}"
     UP_PROJECT="${project}"
-    UP_OWNER_FILE="${owner_file:-${WORKTREE}/test-results/e2e-stack/${nonce}.env}"
+    UP_OWNER_FILE="${owner_file:-${WORKTREE}/.e2e-run/e2e-stack/${nonce}.env}"
     UP_OWNER_WRITTEN=0
     UP_HANDED_OFF=0
     UP_ROLLBACK_DONE=0

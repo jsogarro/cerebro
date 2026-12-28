@@ -873,6 +873,18 @@ def test_up_prints_one_owner_record_path_and_the_record_is_private(h: _Harness) 
     assert stat.S_IMODE(record.stat().st_mode) == 0o600
 
 
+def test_the_default_owner_record_survives_playwright_clearing_test_results(
+    h: _Harness,
+) -> None:
+    # pytest-playwright empties `test-results/` at session start; a record
+    # there would be gone before `down` or `recover` needs it.
+    res = h.run("up")
+    assert res.returncode == 0, res.stderr
+    record = Path(res.stdout.strip())
+    shutil.rmtree(h.worktree / "test-results", ignore_errors=True)
+    assert record.is_file()
+
+
 def test_down_removes_only_its_own_project_and_releases_the_lock(h: _Harness) -> None:
     up_a = h.run("up")
     assert up_a.returncode == 0, up_a.stderr

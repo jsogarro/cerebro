@@ -98,7 +98,7 @@ Subcommands:
 
 The machine-wide lock lives at `${E2E_STACK_LOCK_DIR:-${TMPDIR:-/tmp}/cerebro-e2e-stack.lock}` guarded by `fcntl.flock` on `${E2E_STACK_MUTEX:-${TMPDIR:-/tmp}/cerebro-e2e-stack.mutex}`. Lock states are `starting`, `ready`, and `stopping`; stale locks with no running containers are recovered automatically on `up`. Wait contention exits `75` on `--no-wait` or after `--wait-seconds` (default 1800 s); an interrupted start with remaining containers exits `76` and prints the `recover --nonce` command.
 
-The owner file (default `<worktree>/test-results/e2e-stack/<nonce>.env`, mode `0600`) is written only after startup and gates pass and holds shell-quoted assignments for `COMPOSE_PROJECT_NAME`, `E2E_COMPOSE`, `E2E_COMPOSE_FILES`, `E2E_COMPOSE_FILE_BASE`, `E2E_COMPOSE_FILE_E2E`, `E2E_STACK_NONCE`, `BASE_URL`, `E2E_DATABASE_URL`, `E2E_APP_DATABASE_URL`, `E2E_REDIS_URL`, `E2E_QDRANT_URL`, `E2E_OTLP_SINK_URL`, `E2E_CONTROL_TOKEN`, `E2E_STACK_ID`, `PLAYWRIGHT_BACKEND_URL`, `VITE_API_URL`, `PLAYWRIGHT_PORT`, and `PLAYWRIGHT_ISOLATED=1`.
+The owner file (default `<worktree>/.e2e-run/e2e-stack/<nonce>.env`, mode `0600`) is written only after startup and gates pass and holds shell-quoted assignments for `COMPOSE_PROJECT_NAME`, `E2E_COMPOSE`, `E2E_COMPOSE_FILES`, `E2E_COMPOSE_FILE_BASE`, `E2E_COMPOSE_FILE_E2E`, `E2E_STACK_NONCE`, `BASE_URL`, `E2E_DATABASE_URL`, `E2E_APP_DATABASE_URL`, `E2E_REDIS_URL`, `E2E_QDRANT_URL`, `E2E_OTLP_SINK_URL`, `E2E_CONTROL_TOKEN`, `E2E_STACK_ID`, `PLAYWRIGHT_BACKEND_URL`, `VITE_API_URL`, `PLAYWRIGHT_PORT`, and `PLAYWRIGHT_ISOLATED=1`.
 
 ```bash
 owner="$(scripts/e2e_stack.sh up)"
