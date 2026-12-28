@@ -25,6 +25,8 @@ from fastapi.testclient import TestClient
 from opentelemetry import context as otel_context
 from opentelemetry import trace
 from opentelemetry.context import _SUPPRESS_INSTRUMENTATION_KEY
+from opentelemetry.exporter.otlp.proto.common.log_encoder import encode_logs
+from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
 from opentelemetry.sdk.logs.export import InMemoryLogRecordExporter
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
@@ -62,6 +64,7 @@ from src.core.otel import (
     normalize_otlp_traces_endpoint,
     reset_otel_state,
     shutdown_otel,
+    trace_plan_span,
     trace_provider_span,
     trace_run_span,
     trace_tool_span,
@@ -122,15 +125,7 @@ def _clean_otel_state():
 
 
 def _serialized_spans(spans: Sequence[ReadableSpan]) -> str:
-    parts: list[str] = []
-    for span in spans:
-        parts.append(span.name)
-        parts.append(repr(dict(span.attributes or {})))
-        parts.append(repr(span.status.description))
-        for event in span.events:
-            parts.append(event.name)
-            parts.append(repr(dict(event.attributes or {})))
-    return "\n".join(parts)
+    return str(encode_spans(spans))
 
 
 class TestConfigurationAndPrecedence:
@@ -319,8 +314,9 @@ class TestPrivateProviderAndInstrumentation:
 
 
 class TestRedactionAndSanitization:
+    @pytest.mark.parametrize("fixture", [False, True], ids=["ordinary", "fixture"])
     async def test_delta_spans_and_records_carry_no_user_text(
-        self, execute_traced_topology
+        self, execute_traced_topology, fixture
     ) -> None:
         from src.ai_brain.router.masr import MASRouter
         from src.ai_brain.router.routing_types import RoutingExecutionPolicy
@@ -350,7 +346,7 @@ class TestRedactionAndSanitization:
             project,
             binding=binding,
             context=None,
-            execution_policy=RoutingExecutionPolicy.fixture(),
+            execution_policy=RoutingExecutionPolicy.fixture() if fixture else None,
         )
         await execute_traced_topology(
             run_id, project.query.text, f"{argument} {SECRET_BEARER}"
@@ -382,17 +378,24 @@ class TestRedactionAndSanitization:
             "invoke_workflow research_workflow",
             "execute_tool echo_tool",
         } <= names
-        (entry,) = logs.get_finished_logs()
+        finished_logs = logs.get_finished_logs()
+        (entry,) = finished_logs
         record = entry.log_record
         assert record.event_name == "gen_ai.evaluation.result"
-        exported = (
-            f"{_serialized_spans(finished)}\n{record.attributes!r}\n{record.body!r}"
-        )
+        exported = f"{_serialized_spans(finished)}\n{encode_logs(finished_logs)}"
         for sentinel in (
             prompt,
+            "Compare the handwritten notes",
+            "two visits",
             argument,
+            "The blue notebook",
+            "second shelf",
             rationale,
+            "Both notes describe",
+            "same afternoon",
             details,
+            "The second note",
+            "missing page",
             email,
             SECRET_API_KEY,
             SECRET_BEARER,
@@ -409,6 +412,21 @@ class TestRedactionAndSanitization:
             "cerebro.evaluator.version": "1",
             "cerebro.evaluation.deterministic": True,
         }
+
+    def test_plan_span_link_keeps_context_and_drops_free_text(self) -> None:
+        exporter = InMemorySpanExporter()
+        assert init_otel(force_enable=True, span_exporter=exporter)
+        linked = trace.SpanContext(trace_id=1, span_id=2, is_remote=True)
+        with trace_plan_span("run-1") as plan:
+            assert plan is not None
+            plan.add_link(
+                linked, {"cerebro.debug_note": "Compare the handwritten notes"}
+            )
+
+        (exported,) = exporter.get_finished_spans()
+        (link,) = exported.links
+        assert link.context == linked
+        assert not link.attributes
 
     def test_sanitizing_processor_strips_secrets_content_and_high_cardinality_labels(
         self,
