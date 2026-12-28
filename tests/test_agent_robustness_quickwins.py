@@ -590,14 +590,9 @@ class TestRetryFailurePaths:
             calls = mock_router.route_and_generate.call_args_list
             assert calls[0].args[0].max_tokens == 150
             assert calls[1].args[0].max_tokens == 300
-            # Retry keeps the same provider but PINS the first attempt's model
             first_rd = calls[0].kwargs["routing_decision"]
             retry_rd = calls[1].kwargs["routing_decision"]
-            assert (
-                retry_rd["primary_model"]["provider"]
-                == first_rd["primary_model"]["provider"]
-            )
-            assert retry_rd["primary_model"]["name"] == first.model_name
+            assert retry_rd["primary_model"] == first_rd["primary_model"]
 
 
 class TestFinanceReparentingParity:
@@ -693,7 +688,7 @@ class TestExternalRoundFixes:
         assert agent.last_structured_truncated is False
 
     @pytest.mark.asyncio
-    async def test_retry_pinned_to_first_attempt_model(self):
+    async def test_retry_pinned_to_first_requested_model(self):
         agent = _TestWorkerForTier()
         task = AgentTask(
             id="pin-001",
@@ -716,12 +711,17 @@ class TestExternalRoundFixes:
                 finish_reason="stop",
             )
             mock_router = MagicMock()
+            provider = MagicMock()
+            provider.resolve_model_name.return_value = "openai/gpt-5.4-mini"
+            mock_router.registry.providers = {"openrouter": provider}
             mock_router.route_and_generate = AsyncMock(side_effect=[first, second])
             agent._model_router = mock_router
             await agent._generate_structured_with_routing(
                 "p", _TestSchema, task=task, max_tokens=100
             )
-            retry_decision = mock_router.route_and_generate.call_args_list[1].kwargs[
-                "routing_decision"
-            ]
-            assert retry_decision["primary_model"]["name"] == "deepseek/deepseek-chat"
+            provider.resolve_model_name.assert_called_once()
+            for call in mock_router.route_and_generate.call_args_list:
+                assert (
+                    call.kwargs["routing_decision"]["primary_model"]["name"]
+                    == "openai/gpt-5.4-mini"
+                )

@@ -524,7 +524,7 @@ def _generation_id_sha256(value: object) -> str | None:
 _IDENTIFIER = TypeAdapter(Identifier)
 
 
-def _reported_identifier(value: object, trusted: Collection[str | None]) -> str | None:
+def _reported_identifier(value: object, trusted: Collection[str]) -> str | None:
     try:
         identifier = _IDENTIFIER.validate_python(value, strict=True)
     except ValidationError:
@@ -556,9 +556,9 @@ def _observe(
             temperature=request.temperature,
             top_p=request.top_p,
             reasoning_effort=request.reasoning_effort,
-            model_requested=model_requested,
+            model_requested=_reported_identifier(model_requested, MODEL_PRICING),
             model_observed=_reported_identifier(
-                metadata.get("model_observed"), (model_requested,)
+                metadata.get("model_observed"), MODEL_PRICING
             ),
             upstream_provider=_reported_identifier(
                 metadata.get("upstream_provider"), PROVIDER_KEYS

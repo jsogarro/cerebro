@@ -1049,8 +1049,11 @@ class LLMWorkerAgentBase(BaseAgent):
                 enhanced_prompt, task, policy, max_tokens, metadata
             )
 
+            routing_decision = self._resolve_routing_decision(
+                route, request, route.routing_decision
+            )
             response = await self._metered_route_and_generate(
-                route, request, task, route.routing_decision
+                route, request, task, routing_decision
             )
 
             if response.success:
@@ -1108,19 +1111,12 @@ class LLMWorkerAgentBase(BaseAgent):
                         enhanced_prompt, task, policy, retry_max_tokens, metadata
                     )
 
-                    # Pin the retry to the model that produced the first
-                    # attempt so the retry is a continuation, not a re-roll.
                     retry_response = await self._metered_route_and_generate(
                         route,
                         retry_request,
                         task,
                         {
-                            "primary_model": {
-                                "provider": route.routing_decision["primary_model"][
-                                    "provider"
-                                ],
-                                "name": getattr(response, "model_name", None),
-                            },
+                            "primary_model": routing_decision["primary_model"],
                             "fallback_models": [],
                         },
                     )

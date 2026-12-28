@@ -54,13 +54,14 @@ range from 0 through 2³¹ − 1 before dispatch. Recording shares the cancellat
 shield with settlement and uses the journal’s `call_id`. Missing or malformed optional
 metadata stays null. The terminal record stores the lowercase SHA-256 hex digest
 of the provider generation ID’s UTF-8 bytes in `generation_id_sha256`. A missing,
-empty or invalid ID yields null. `model_requested` identifies the requested route.
-`model_observed` keeps the model name when it matches that route, and
+empty or invalid ID yields null. `model_requested` and `model_observed` each
+keep a model name in plaintext only if it appears in `MODEL_PRICING`.
 `upstream_provider` keeps a registered provider identifier. For any other valid
-reported identifier, the field contains `sha256:` followed by the lowercase
+identifier, the field contains `sha256:` followed by the lowercase
 SHA-256 hex digest of its UTF-8 bytes. Absent or malformed identifiers yield null.
 An unrecognized finish-reason token is recorded as `unknown`.
 Calls that raise or are refused before dispatch produce no generation record.
+Legacy structured retries reuse the first request’s primary route.
 Governed structured Gemini calls require a complete result before schema parsing.
 
 The terminal event’s optional `generation` object holds the final workflow

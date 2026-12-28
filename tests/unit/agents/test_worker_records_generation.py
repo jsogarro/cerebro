@@ -65,8 +65,9 @@ async def test_record_uses_the_built_request_and_response(metered):
     assert call_id
     if journal is not None:
         assert journal.events[-1] == ("settle_known", call_id)
+    model_fingerprint = "sha256:" + hashlib.sha256(b"m").hexdigest()
     assert record == {
-        "model_observed": metadata["model_observed"],
+        "model_observed": model_fingerprint,
         "upstream_provider": metadata["upstream_provider"],
         "upstream_cache_hit": metadata["upstream_cache_hit"],
         "generation_id_sha256": hashlib.sha256(
@@ -80,7 +81,7 @@ async def test_record_uses_the_built_request_and_response(metered):
         "temperature": None,
         "top_p": None,
         "reasoning_effort": "low",
-        "model_requested": "m",
+        "model_requested": model_fingerprint,
         "finish_reason": "completed",
         "prompt_sha256": hashlib.sha256(sent.prompt.encode()).hexdigest(),
     }
@@ -112,6 +113,40 @@ async def test_legacy_truncation_retry_records_each_assembled_request(monkeypatc
             == hashlib.sha256(call.args[0].prompt.encode()).hexdigest()
         )
         assert record["upstream_cache_hit"] is None
+
+
+async def test_legacy_retry_keeps_prompt_derived_model_out_of_route_and_records(
+    monkeypatch,
+):
+    marker = "CASE-PRIVATE-731"
+    observer = GenerationObserver()
+    route = _structured_route(
+        _response(
+            content='{"a": 1}',
+            finish_reason="length",
+            model_name=marker,
+            metadata={"model_observed": marker},
+        ),
+        _response(content='{"a": 2}', metadata={"model_observed": marker}),
+        fail_closed=False,
+    )
+    worker = _Worker()
+    monkeypatch.setattr(worker, "_select_generation_route", lambda _: route)
+    result = await worker._generate_structured_with_routing(
+        f"Summarize case {marker}",
+        _Shape,
+        _task(**{GENERATION_OBSERVER_CONTEXT_KEY: observer}),
+    )
+    assert result.a == 2
+    first, retry = observer.payload()["records"]
+    assert marker not in json.dumps(retry)
+    assert retry["model_requested"] == first["model_requested"]
+    assert (
+        retry["model_observed"]
+        == "sha256:" + hashlib.sha256(marker.encode()).hexdigest()
+    )
+    _, retry_call = route.router.route_and_generate.await_args_list
+    assert retry_call.kwargs["routing_decision"]["primary_model"]["name"] == "m"
 
 
 async def test_ledger_only_task_carries_its_observer():
@@ -279,22 +314,31 @@ async def test_generation_record_hashes_provider_id(prompt, generation_id):
     )
 
 
-async def test_served_model_mismatch_and_upstream_have_stable_fingerprints():
+@pytest.mark.parametrize("served", ["m-2026-11-23", "gemini-2.5-flash"])
+async def test_served_model_mismatch_and_upstream_have_stable_fingerprints(
+    monkeypatch, served
+):
     observer = GenerationObserver()
-    reported = {"model_observed": "m-2026-11-23", "upstream_provider": "DeepInfra"}
+    reported = {"model_observed": served, "upstream_provider": "DeepInfra"}
     route = _structured_route(_response(metadata=reported))
+    monkeypatch.setitem(route.routing_decision["primary_model"], "name", "deepseek-v3")
     await _Worker()._route_call(
         route,
-        ModelRequest(prompt="m"),
+        ModelRequest(prompt="deepseek-v3"),
         _task(**{GENERATION_OBSERVER_CONTEXT_KEY: observer}),
         route.routing_decision,
     )
     [record] = observer.payload()["records"]
-    assert {key: record[key] for key in reported} == {
-        key: "sha256:" + hashlib.sha256(value.encode()).hexdigest()
-        for key, value in reported.items()
-    }
-    assert record["model_requested"] == "m"
+    assert record["model_observed"] == (
+        served
+        if served == "gemini-2.5-flash"
+        else "sha256:" + hashlib.sha256(served.encode()).hexdigest()
+    )
+    assert (
+        record["upstream_provider"]
+        == "sha256:" + hashlib.sha256(b"DeepInfra").hexdigest()
+    )
+    assert record["model_requested"] == "deepseek-v3"
 
 
 @pytest.mark.parametrize(
