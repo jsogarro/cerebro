@@ -1,5 +1,6 @@
 """Shared primitives for the versioned canonical contracts."""
 
+import hashlib
 import json
 import math
 from collections.abc import Mapping
@@ -79,6 +80,22 @@ JsonObject: TypeAlias = Annotated[
 ]
 
 
+def _canonical_dumps(value: object) -> str:
+    return json.dumps(
+        value,
+        allow_nan=False,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+
+
+def canonical_sha256(value: object) -> str:
+    """Return the sha256 hex digest of ``value``'s canonical JSON form."""
+
+    return hashlib.sha256(_canonical_dumps(value).encode("utf-8")).hexdigest()
+
+
 class ContractModel(BaseModel):
     """Closed, immutable base for contracts serialized across boundaries."""
 
@@ -93,13 +110,7 @@ class ContractModel(BaseModel):
     def canonical_json(self) -> str:
         """Return deterministic JSON suitable for hashing and boundary records."""
 
-        return json.dumps(
-            self.model_dump(mode="json"),
-            allow_nan=False,
-            ensure_ascii=False,
-            separators=(",", ":"),
-            sort_keys=True,
-        )
+        return _canonical_dumps(self.model_dump(mode="json"))
 
 
 def require_unique(values: tuple[str, ...], *, field_name: str) -> tuple[str, ...]:

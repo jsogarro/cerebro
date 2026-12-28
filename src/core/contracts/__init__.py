@@ -1,5 +1,6 @@
 """Canonical, versioned agent-system contract namespace."""
 
+from .base import canonical_sha256
 from .capabilities import (
     APPROVAL_REQUIRED_SENSITIVITIES,
     ApprovalRef,
@@ -27,6 +28,14 @@ from .execution_plan import (
     RoutingEdge,
     WorkerAssignment,
 )
+from .generation import (
+    JUDGE_POLICY,
+    JUDGE_SIDE_FAMILIES,
+    WORKER_POLICY,
+    GenerationOverride,
+    GenerationPolicy,
+    resolve_policy,
+)
 from .lifecycle import Run
 from .locators import (
     LOCATOR_ANNOTATION_SCHEMES,
@@ -36,7 +45,13 @@ from .locators import (
     parse_locator,
 )
 from .outcomes import EvaluationResult, EvaluationStatus, RunEvent
-from .pinning import PinnedComponentKind, PinnedComponentVersion, PinnedVersions
+from .pinning import (
+    ComponentChange,
+    PinnedComponentKind,
+    PinnedComponentVersion,
+    PinnedCoreKind,
+    PinnedVersions,
+)
 from .provenance import (
     EVIDENCE_BEARING_STATUSES,
     AbsentEvidenceReason,
@@ -78,10 +93,13 @@ __all__ = [
     "APPROVAL_REQUIRED_SENSITIVITIES",
     "COLLABORATION_MODE_SUPPORT",
     "EVIDENCE_BEARING_STATUSES",
+    "JUDGE_POLICY",
+    "JUDGE_SIDE_FAMILIES",
     "LOCATOR_ANNOTATION_SCHEMES",
     "LOCATOR_CANONICAL_SCHEMES",
     "MIN_REDACTABLE_SECRET_LENGTH",
     "REDACTION_MARKER",
+    "WORKER_POLICY",
     "AbsentEvidenceReason",
     "AmendmentValidationStatus",
     "ApprovalRef",
@@ -98,16 +116,20 @@ __all__ = [
     "ClaimSupportStatus",
     "CollaborationMode",
     "CollaborationModeSupport",
+    "ComponentChange",
     "EvaluationResult",
     "EvaluationStatus",
     "Evidence",
     "ExecutionBudget",
     "ExecutionPlan",
     "FallbackMode",
+    "GenerationOverride",
+    "GenerationPolicy",
     "InvalidLocatorError",
     "InvalidTransitionError",
     "PinnedComponentKind",
     "PinnedComponentVersion",
+    "PinnedCoreKind",
     "PinnedVersions",
     "PlanAmendment",
     "ProducerKind",
@@ -133,6 +155,7 @@ __all__ = [
     "WorkflowDefinition",
     "at_least_as_trusted",
     "boundary_digest",
+    "canonical_sha256",
     "canonical_span",
     "decide_capability",
     "delivery_idempotency_key",
@@ -140,6 +163,7 @@ __all__ = [
     "parse_locator",
     "propagate_trust",
     "redact",
+    "resolve_policy",
     "snapshot_digest",
     "trust_rank",
 ]

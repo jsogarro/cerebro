@@ -12,8 +12,6 @@ execution authorization reads ``agent_execution_authorities`` instead; a
 snapshot row alone never authorizes execution.
 """
 
-import hashlib
-import json
 import uuid
 from collections.abc import Sequence
 from typing import Any
@@ -22,6 +20,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.contracts import PinnedVersions, Run
+from src.core.contracts.base import canonical_sha256
 from src.models.db.run_config_snapshot import AgentRunConfigSnapshot
 from src.repositories.tenant_scope import (
     enforce_tenant_identity,
@@ -38,14 +37,7 @@ def hash_configuration(configuration: dict[str, Any]) -> str:
     same logical configuration always hashes to the same digest regardless of
     dict construction order.
     """
-    canonical = json.dumps(
-        configuration,
-        allow_nan=False,
-        ensure_ascii=False,
-        separators=(",", ":"),
-        sort_keys=True,
-    )
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return canonical_sha256(configuration)
 
 
 class RunConfigSnapshotRepository:
