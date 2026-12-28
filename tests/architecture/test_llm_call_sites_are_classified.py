@@ -49,7 +49,7 @@ GOVERNED = [
     ),
     (
         "services/gemini_service.py",
-        "GeminiService.generate_structured_content",
+        "GeminiService.generate_structured_content.generate",
         "_generate_content",
     ),
     (
@@ -58,14 +58,9 @@ GOVERNED = [
         "generate_content_result",
     ),
     (
-        "agents/llm_worker_base.py",
-        "LLMWorkerAgentBase._gemini_response",
+        "services/gemini_service.py",
+        "invoke_gemini.call",
         "generate_content_result",
-    ),
-    (
-        "agents/llm_worker_base.py",
-        "LLMWorkerAgentBase._generate_with_gemini",
-        "_gemini_response",
     ),
     (
         "agents/llm_worker_base.py",
@@ -134,18 +129,13 @@ GOVERNED = [
         "generate_content",
     ),
     (
-        "agents/llm_worker_base.py",
-        "LLMWorkerAgentBase._generate_with_gemini",
+        "services/gemini_service.py",
+        "invoke_gemini",
         "invoke_model",
     ),
     (
         "agents/llm_worker_base.py",
-        "LLMWorkerAgentBase._generate_structured_with_routing",
-        "generate_structured_content",
-    ),
-    (
-        "agents/llm_worker_base.py",
-        "LLMWorkerAgentBase._generate_structured_with_routing",
+        "LLMWorkerAgentBase._generate_structured_with_routing.structured_gemini",
         "generate_structured_content",
     ),
     (
