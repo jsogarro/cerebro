@@ -42,6 +42,14 @@ from .secrets import (
     validate_secret_provider,
 )
 from .spec import ToolCallContext, ToolHandler, ToolSpec
+from .trajectory import (
+    OrderedEvent,
+    TrajectoryOrderError,
+    TrajectoryStep,
+    TrajectoryView,
+    build_trajectory,
+    order_from_events,
+)
 
 __all__ = [
     "EVENT_COMPLETED",
@@ -60,6 +68,7 @@ __all__ = [
     "MappingSecretProvider",
     "NullEventPublisher",
     "NullSecretProvider",
+    "OrderedEvent",
     "PendingToolAuditStore",
     "PromptBindingRefusedError",
     "PromptIdentityVerifier",
@@ -84,7 +93,12 @@ __all__ = [
     "ToolOutcomeStatus",
     "ToolSpec",
     "ToolSpecError",
+    "TrajectoryOrderError",
+    "TrajectoryStep",
+    "TrajectoryView",
     "UnknownSecretError",
+    "build_trajectory",
+    "order_from_events",
     "require_rendered_prompt",
     "validate_secret_provider",
 ]
