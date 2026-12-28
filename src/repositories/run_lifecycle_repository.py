@@ -472,10 +472,7 @@ class RunLifecycleRepository:
         self, run_id: str, *, organization_id: OrganizationId = None
     ) -> AgentRun | None:
         query = select(AgentRun).where(AgentRun.run_id == run_id)
-        if organization_id is not None:
-            query = query.where(
-                AgentRun.organization_id == normalize_organization_id(organization_id)
-            )
+        query = scope_to_organization(query, AgentRun.organization_id, organization_id)
         result = await self.session.execute(query)
         return result.scalar_one_or_none()
 
@@ -758,11 +755,9 @@ class RunLifecycleRepository:
         )
         if limit is not None:
             query = query.limit(limit)
-        if organization_id is not None:
-            query = query.where(
-                AgentRunTask.organization_id
-                == normalize_organization_id(organization_id)
-            )
+        query = scope_to_organization(
+            query, AgentRunTask.organization_id, organization_id
+        )
         result = await self.session.execute(query)
         return list(result.scalars().all())
 

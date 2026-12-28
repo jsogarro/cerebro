@@ -45,6 +45,7 @@ from src.core.contracts import (
     WorkerAssignment,
 )
 from src.core.otel import trace_run_span, trace_worker_span
+from src.core.tools.trajectory import dependencies_from_edges
 from src.services.model_invocation import (
     MODEL_INVOCATION_CONTEXT_KEY,
     DeadlineExceededError,
@@ -963,12 +964,6 @@ class ExecutionPlanTopologyExecutor:
     @staticmethod
     def _dependencies(plan: ExecutionPlan) -> dict[str, set[str]]:
         decision = plan.routing_decision
-        worker_ids = {str(worker.worker_id) for worker in decision.workers}
-        dependencies: dict[str, set[str]] = {
-            worker_id: set() for worker_id in worker_ids
-        }
-        for edge in decision.edges:
-            source, target = str(edge.source_node_id), str(edge.target_node_id)
-            if source in worker_ids and target in worker_ids:
-                dependencies[target].add(source)
-        return dependencies
+        return dependencies_from_edges(
+            (worker.worker_id for worker in decision.workers), decision.edges
+        )

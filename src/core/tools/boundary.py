@@ -306,6 +306,12 @@ class _Call:
     literal_replay_scope_tags: tuple[str, ...] = ()
 
 
+def _event_payload(call: _Call, **fields: JsonValue) -> dict[str, JsonValue]:
+    if call.worker_scope is not None:
+        fields["worker_scope"] = call.worker_scope
+    return fields
+
+
 @final
 @dataclass(slots=True)
 class _LeaseMonitor:
@@ -739,14 +745,15 @@ class ToolBoundary:
                 call,
                 invocation=requested_invocation,
                 event_type=EVENT_REQUESTED,
-                payload={
-                    "tool_name": spec.name,
-                    "tool_version": spec.version,
-                    "capability_scope": call.capability_scope,
-                    "grant_id": grant.grant_id,
-                    "input_sha256": prepared.input_sha256,
-                    "input_trust": input_trust.value,
-                },
+                payload=_event_payload(
+                    call,
+                    tool_name=spec.name,
+                    tool_version=spec.version,
+                    capability_scope=call.capability_scope,
+                    grant_id=grant.grant_id,
+                    input_sha256=prepared.input_sha256,
+                    input_trust=input_trust.value,
+                ),
                 decision=decision,
                 wrap_publication_failure=True,
                 lease_monitor=lease_monitor,
@@ -1338,13 +1345,14 @@ class ToolBoundary:
                 call,
                 invocation=invocation,
                 event_type=EVENT_COMPLETED,
-                payload={
-                    "tool_name": call.spec.name,
-                    "tool_version": call.spec.version,
-                    "outcome": status.value,
-                    "error_code": invocation.error_code,
-                    "capability_scope": call.capability_scope,
-                },
+                payload=_event_payload(
+                    call,
+                    tool_name=call.spec.name,
+                    tool_version=call.spec.version,
+                    outcome=status.value,
+                    error_code=invocation.error_code,
+                    capability_scope=call.capability_scope,
+                ),
                 decision=decision,
             )
         )

@@ -13,12 +13,14 @@ from typing import Any
 
 import pytest
 
+from src.agents.integrations.mcp_integration import MCPIntegration
 from src.agents.models import AgentTask
 from src.agents.tools.mediation import (
     WORKER_SCOPE_CONTEXT_KEY,
     InMemoryToolAuditStore,
     ToolCallIdentity,
 )
+from src.core.tools import EVENT_REQUESTED
 from tests.helpers.tool_registry import create_default_registry
 
 PARAMS = {"expression": "2 + 3"}
@@ -101,6 +103,30 @@ async def test_a_worker_id_in_the_arguments_cannot_change_the_scope() -> None:
     # The spoofed fields are not tool parameters; the scope is still worker-a's.
     assert {i.run_id for i in store.invocations} == {"run-1"}
     assert len(_keys(store)) == 1
+
+
+@pytest.mark.asyncio
+async def test_registry_path_writes_worker_scope_from_the_task_context() -> None:
+    store = InMemoryToolAuditStore()
+    registry = create_default_registry(audit_store=store)
+    await registry.execute(
+        "arithmetic", PARAMS, identity=ToolCallIdentity.from_agent_task(_task("p1:w1"))
+    )
+    assert store.events[0].event_type == EVENT_REQUESTED
+    assert store.events[0].payload.get("worker_scope") == "p1:w1"
+
+
+@pytest.mark.asyncio
+async def test_mcp_path_writes_worker_scope_into_the_event() -> None:
+    store = InMemoryToolAuditStore()
+    integration = MCPIntegration(audit_store=store, enable_fallback=False)
+    await integration.analyze_statistics(
+        "descriptive",
+        data=[1, 2, 3],
+        identity=ToolCallIdentity.from_agent_task(_task("p1:w1")),
+    )
+    assert store.events[0].event_type == EVENT_REQUESTED
+    assert store.events[0].payload.get("worker_scope") == "p1:w1"
 
 
 def test_an_unscoped_task_has_no_worker_scope() -> None:
