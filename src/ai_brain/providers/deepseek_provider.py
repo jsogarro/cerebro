@@ -1,10 +1,4 @@
-"""
-DeepSeek Provider Implementation
-
-Provides integration with DeepSeek-V3 models for high-quality reasoning,
-mathematical computation, and analytical tasks. DeepSeek-V3 is particularly
-strong at complex reasoning and analysis tasks.
-"""
+"""DeepSeek chat completions provider."""
 
 import json
 from typing import TYPE_CHECKING, Any
@@ -33,16 +27,7 @@ logger = get_logger(__name__)
 
 
 class DeepSeekProvider(BaseProvider):
-    """
-    DeepSeek-V3 model provider for complex reasoning and analysis tasks.
-
-    DeepSeek-V3 excels at:
-    - Mathematical reasoning and computation
-    - Code analysis and generation
-    - Complex analytical tasks
-    - Multi-step problem solving
-    - Scientific and technical reasoning
-    """
+    """Generate and stream responses from DeepSeek models."""
 
     def __init__(
         self,
@@ -270,7 +255,7 @@ class DeepSeekProvider(BaseProvider):
             max_tokens = min(request.max_tokens, legacy_max)
 
         payload = {
-            "model": model_name,
+            "model": "deepseek-v4-pro" if model_name == "deepseek-v3" else model_name,
             "messages": messages,
             "max_tokens": max_tokens,
             "temperature": request.temperature,
@@ -478,7 +463,7 @@ class DeepSeekProvider(BaseProvider):
 
         # DeepSeek-specific validations
         if request.max_tokens > 8000:
-            return False  # DeepSeek max output limit
+            return False  # Cerebro's output limit
 
         estimated_tokens = len((request.prompt or "").split()) * 1.3
         return estimated_tokens <= 200000  # DeepSeek context limit
