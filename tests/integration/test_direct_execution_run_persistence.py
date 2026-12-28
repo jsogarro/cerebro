@@ -166,7 +166,9 @@ class _RoutingDecisionStub:
     )
 
 
-def _make_binding(run_id: str) -> ExecutionAuthorityBinding:
+def _make_binding(
+    run_id: str, organization_id: str = ORG_ID
+) -> ExecutionAuthorityBinding:
     raw = ExecutionAuthorityBinding.create_for_test(
         authority_id="persistence-authority",
         authority_version="1",
@@ -223,7 +225,7 @@ def _make_binding(run_id: str) -> ExecutionAuthorityBinding:
     return dataclasses.replace(
         raw,
         run=raw.run.model_copy(
-            update={"tenant_id": ORG_ID, "idempotency_key": f"key-{run_id}"}
+            update={"tenant_id": organization_id, "idempotency_key": f"key-{run_id}"}
         ),
     )
 
@@ -1250,3 +1252,219 @@ async def test_fixture_run_event_payload_is_unchanged(
     assert event.event_type == "run.succeeded"
     assert event.payload == {"fixture_mode": True}
     await service.close()
+
+
+@pytest.fixture
+async def contributor_run(test_engine):
+    factory = sessionmaker(test_engine, class_=AsyncSession, expire_on_commit=False)
+    services = []
+
+    async def run(
+        run_id, *contributors, organization=ORG_ID, parked=False, fixture=True
+    ):
+        binding = _make_binding(run_id, organization)
+        resolver = MappingExecutionAuthorityResolver(
+            {("persistence-authority", "1"): binding}
+        )
+        service = _make_service(session_factory=factory, resolver=resolver)
+        services.append(service)
+        service.destination_contributors.extend(contributors)
+        service.routable_destinations = frozenset({"judge"})
+        service.durable_write_max_attempts = 1
+        service.durable_reconcile_interval_seconds = 60
+        report = {"report": "The protocol reduces median latency by twenty percent."}
+        service.supervisor_bridge.execute_execution_plan.return_value = SimpleNamespace(
+            output=report, workers_used=1, succeeded=True
+        )
+        execution = await service.start_research_execution(
+            _project(),
+            execution_policy=RoutingExecutionPolicy.fixture() if fixture else None,
+            fixture_result=report if fixture else None,
+            authority_reference=ExecutionAuthorityReference(
+                authority_id="persistence-authority", authority_version="1"
+            ),
+            organization_id=organization,
+        )
+        async with asyncio.timeout(5):
+            while True:
+                state = service.active_executions[execution]
+                if (
+                    state.unconfirmed_terminal_status if parked else state.status
+                ) == "completed":
+                    break
+                assert state.status != "failed", state.errors
+                await asyncio.sleep(0.02)
+        return service
+
+    try:
+        yield factory, run
+    finally:
+        for service in services:
+            await service.close()
+
+
+async def _destinations(factory, run_id, event_type="run.succeeded"):
+    from src.models.db.run_event import AgentRunEvent, AgentRunEventOutbox
+
+    async with factory() as session:
+        return list(
+            await session.scalars(
+                select(AgentRunEventOutbox.destination)
+                .join(
+                    AgentRunEvent,
+                    AgentRunEvent.event_id == AgentRunEventOutbox.event_id,
+                )
+                .where(
+                    AgentRunEvent.run_id == run_id,
+                    AgentRunEvent.event_type == event_type,
+                )
+            )
+        )
+
+
+async def test_a_contributor_sees_the_organization_and_adds_its_destination_for_allowed_tenants_only(
+    contributor_run,
+):
+    factory, run = contributor_run
+
+    def allowed(request):
+        return (
+            ("judge",)
+            if request.event_type == "run.succeeded"
+            and request.organization_id == ORG_ID
+            else ()
+        )
+
+    await run("allowed", allowed)
+    await run("other", allowed, organization="00000000-0000-0000-0000-0000000000bb")
+    assert "judge" in await _destinations(factory, "allowed")
+    assert "judge" not in await _destinations(factory, "other")
+    for name in ("allowed", "other"):
+        assert "judge" not in await _destinations(factory, name, "run.started")
+
+
+async def test_judge_contributor_excludes_fixture_and_delivers_for_production(
+    contributor_run,
+):
+    factory, run = contributor_run
+
+    def exclude_fixture(request):
+        if (
+            request.event_type == "run.succeeded"
+            and request.organization_id == ORG_ID
+            and not request.payload.get("fixture_mode")
+        ):
+            return ("judge",)
+        return ()
+
+    await run("fixture", exclude_fixture)
+    await run("production", exclude_fixture, fixture=False)
+    assert (await _destinations(factory, "fixture")).count("judge") == 0
+    assert (await _destinations(factory, "production")).count("judge") == 1
+
+
+@pytest.mark.parametrize(
+    ("name", "diagnostic"),
+    [
+        ("redis", "outbox_destination_contributor_failed"),
+        ("archive", "outbox_destination_unrouted"),
+    ],
+)
+async def test_a_builtin_and_an_unrouted_name_have_distinct_diagnostics(
+    contributor_run, name, diagnostic
+):
+    from structlog.testing import capture_logs
+
+    factory, run = contributor_run
+
+    def contribute(request):
+        return (name,) if request.event_type == "run.succeeded" else ()
+
+    with capture_logs() as logs:
+        await run("diagnostic", contribute)
+    events = [e for e in logs if e.get("contributor") == contribute.__qualname__]
+    assert [e["event"] for e in events] == [diagnostic]
+    if name == "archive":
+        assert events[0]["destination"] == "archive"
+    destinations = await _destinations(factory, "diagnostic")
+    assert destinations.count("redis") == 1 and "archive" not in destinations
+
+
+@pytest.mark.parametrize(
+    "case", ["raise", "generator", "string", "empty", "number", "too-long", "duplicate"]
+)
+async def test_a_bad_contributor_cannot_fail_the_terminal_commit(contributor_run, case):
+    from structlog.testing import capture_logs
+
+    factory, run = contributor_run
+
+    def broken_iterator():
+        yield "judge"
+        raise RuntimeError
+
+    def contribute(request):
+        if request.event_type != "run.succeeded":
+            return ()
+        if case == "raise":
+            raise RuntimeError
+        if case == "generator":
+            return broken_iterator()
+        return {
+            "string": "judge",
+            "empty": [""],
+            "number": [42],
+            "too-long": ["x" * 101],
+            "duplicate": ("judge",),
+        }[case]
+
+    contributors = [contribute, contribute] if case == "duplicate" else [contribute]
+    with capture_logs() as logs:
+        await run("terminal", *contributors)
+    failed = [
+        e
+        for e in logs
+        if e["event"] == "outbox_destination_contributor_failed"
+        and e["contributor"] == contribute.__qualname__
+    ]
+    assert len(failed) == int(case != "duplicate")
+    destinations = await _destinations(factory, "terminal")
+    assert destinations.count("judge") == int(case == "duplicate")
+    async with factory() as session:
+        row = await RunLifecycleRepository(session).get_run(
+            "terminal", organization_id=ORG_ID
+        )
+        assert row.status == "succeeded"
+        assert await ArtifactRepository(session).list_artifacts_for_run(
+            "terminal", organization_id=ORG_ID
+        )
+        assert await ClaimSupportRepository(session).list_claim_supports_for_run(
+            "terminal", organization_id=ORG_ID
+        )
+
+
+async def test_contributor_destinations_are_planned_once_and_reused_by_reconcile(
+    contributor_run, monkeypatch
+):
+    factory, run = contributor_run
+    enabled = True
+    calls = []
+
+    def contribute(request):
+        if request.event_type == "run.succeeded":
+            calls.append(request.event_type)
+            return ("judge",) if enabled else ()
+        return ()
+
+    original = ClaimSupportRepository.record_claim_support
+
+    async def record_then_fail(*args, **kwargs):
+        await original(*args, **kwargs)
+        raise RuntimeError("terminal write failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ClaimSupportRepository, "record_claim_support", record_then_fail)
+        service = await run("reconcile", contribute, parked=True)
+    enabled = False
+    assert await service.reconcile_pending_terminal_transitions() == 1
+    assert calls == ["run.succeeded"]
+    assert (await _destinations(factory, "reconcile")).count("judge") == 1

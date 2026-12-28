@@ -49,6 +49,7 @@ class EvaluationContext:
     completed_at: datetime
     # Read-only by convention: results are written by the dispatcher.
     session: AsyncSession
+    request_id: str | None = None
 
     def result_id(
         self,

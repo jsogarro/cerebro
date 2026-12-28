@@ -494,22 +494,22 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
         # Loaded whatever the dispatch flag says, so a manifest or corpus that
         # fails its pinned hash stops startup instead of the first report.
+        from src.core.evaluation.dispatcher import RecordedHook
         from src.core.evaluation.registry import build_default_registry
 
         evaluation_registry = build_default_registry()
+        evaluation_recorded_hooks: list[RecordedHook] = []
+        app.state.evaluation_recorded_hooks = evaluation_recorded_hooks
 
         if (
             durable_session_factory is not None
             and maintenance_session_factory is not None
         ):
-            restored = await direct_execution_service.restore_active_executions()
-            logger.info("Active executions restored from persistence", count=restored)
-            direct_execution_service.start_expired_run_reconciliation()
-
             from src.ai_brain.router.outcome_recorder import (
                 ADAPTIVE_OUTCOME_DESTINATION,
                 RoutingOutcomeRecorder,
             )
+            from src.api.services import outbox_relay
             from src.api.services.adaptive_outcome_outbox_handler import (
                 AdaptiveOutcomeOutboxHandler,
             )
@@ -519,7 +519,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             from src.api.services.library_ingestion_outbox_handler import (
                 LibraryIngestionOutboxHandler,
             )
-            from src.api.services.outbox_relay import OutboxHandler, OutboxRelay
+            from src.api.services.outbox_relay import OutboxHandler
             from src.core.evaluation.events import (
                 EXPERIMENT_OUTCOME_DESTINATION,
                 LIBRARY_INGESTION_DESTINATION,
@@ -539,6 +539,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                     handler_timeout_seconds=settings.OUTBOX_HANDLER_TIMEOUT_SECONDS,
                 ),
             }
+            outbox_long_handlers: dict[str, OutboxHandler] = {}
             if settings.EVALUATION_DISPATCH_ENABLED:
                 from src.api.services.evaluation_outbox_handler import (
                     EvaluationOutboxHandler,
@@ -548,19 +549,29 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 outbox_handlers[EVALUATION_DESTINATION] = EvaluationOutboxHandler(
                     session_factory=durable_session_factory,
                     registry=evaluation_registry,
+                    recorded_hooks=evaluation_recorded_hooks,
                 )
-            outbox_relay = OutboxRelay(
+            relays = outbox_relay.build_outbox_relays(
                 session_factory=maintenance_session_factory,
                 event_publisher=event_publisher,
                 handlers=outbox_handlers,
+                long_handlers=outbox_long_handlers,
                 handler_timeout_seconds=settings.OUTBOX_HANDLER_TIMEOUT_SECONDS,
             )
-            outbox_relay.start()
-            resources.push_async_callback(
-                _close_lifespan_resource,
-                "outbox_relay",
-                outbox_relay.stop,
+            app.state.outbox_routable_destinations = frozenset(
+                outbox_handlers
+            ) | frozenset(outbox_long_handlers)
+            direct_execution_service.routable_destinations = (
+                app.state.outbox_routable_destinations
             )
+            restored = await direct_execution_service.restore_active_executions()
+            logger.info("Active executions restored from persistence", count=restored)
+            direct_execution_service.start_expired_run_reconciliation()
+            for relay in relays:
+                relay.start()
+                resources.push_async_callback(
+                    _close_lifespan_resource, "outbox_relay", relay.stop
+                )
 
             if event_publisher.redis_subscriber is not None:
                 from src.api.services.run_event_wakeup import RunEventWakeupSubscriber

@@ -5,6 +5,8 @@ from typing import Final
 
 EVALUATION_DESTINATION: Final = "evaluation"
 EVALUATION_TRIGGER_EVENT: Final = "run.succeeded"
+EVALUATION_REQUESTED_EVENT: Final = "evaluation.requested"
+BUILTIN_OUTBOX_DESTINATIONS: Final = frozenset({"redis", "websocket"})
 ADAPTIVE_OUTCOME_DESTINATION: Final = "adaptive_outcome"
 EXPERIMENT_OUTCOME_DESTINATION: Final = "experiment_outcome"
 LIBRARY_INGESTION_DESTINATION: Final = "library_ingestion"

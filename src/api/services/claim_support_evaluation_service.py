@@ -104,7 +104,7 @@ class ClaimSupportEvaluationService:
 
         prefix = (
             f"{artifact.artifact_id}:{self.evaluator_id}:{self.evaluator_version}:"
-            f"{hashlib.sha256(ctx.trigger.encode()).hexdigest()[:12]}"
+            f"{hashlib.sha256((ctx.request_id or ctx.trigger).encode()).hexdigest()[:12]}"
         )
         repository = ClaimSupportRepository(ctx.session)
         # One pass per trigger: a second call under it finds its own rows.

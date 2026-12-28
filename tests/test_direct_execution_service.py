@@ -332,8 +332,10 @@ class TestDirectExecutionService:
         )
         identity = ToolCallIdentity.from_agent_task(plan_task)
 
-        # Only the run's budget ledger: no durable identity without a session.
-        assert set(plan_task.context) == {BUDGET_LEDGER_CONTEXT_KEY}
+        # The run's budget ledger and attempt number: no durable identity
+        # without a session.
+        assert set(plan_task.context) == {BUDGET_LEDGER_CONTEXT_KEY, "workflow_attempt"}
+        assert plan_task.context["workflow_attempt"] == 1
         assert identity.bound is True
         assert identity.durable is False
         assert execution_id in execution_service.active_executions
@@ -430,6 +432,7 @@ class TestDirectExecutionService:
                 ORGANIZATION_ID_CONTEXT_KEY: str(run_row.organization_id),
                 "capability_grants": (),
                 BUDGET_LEDGER_CONTEXT_KEY: plan_task.context[BUDGET_LEDGER_CONTEXT_KEY],
+                "workflow_attempt": 1,
             }
             assert isinstance(
                 plan_task.context[BUDGET_LEDGER_CONTEXT_KEY], BudgetLedger

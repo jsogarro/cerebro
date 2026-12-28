@@ -22,7 +22,7 @@ import os
 import socket
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -165,6 +165,7 @@ from .execution_authority_resolver import (
     serialize_execution_authority_binding,
     tenant_owns_authority,
 )
+from .outbox_relay import valid_destination_name
 from .run_read_service import public_execution_errors, public_report_text
 from .workflow_catalog import ExecutableWorkflowCatalog
 
@@ -359,6 +360,16 @@ class _FinalReport:
 
     artifact: Artifact
     text: str
+
+
+@dataclass(frozen=True)
+class DestinationRequest:
+    event_type: str
+    organization_id: str
+    payload: Mapping[str, Any]
+
+
+DestinationContributor = Callable[[DestinationRequest], Iterable[str]]
 
 
 @dataclass
@@ -646,6 +657,8 @@ class DirectExecutionService:
         # write that still has not landed is parked and reconciled in the
         # background for a bounded window rather than being dropped.
         self.durable_write_max_attempts = 3
+        self.destination_contributors: list[DestinationContributor] = []
+        self.routable_destinations: frozenset[str] = frozenset()
         self.durable_write_retry_seconds = 0.1
         self.durable_reconcile_interval_seconds = 1.0
         self.durable_reconcile_max_seconds = 300.0
@@ -1507,6 +1520,45 @@ class DirectExecutionService:
         ]
         return max([datetime.now(UTC), *stamps])
 
+    def _contributed_destinations(
+        self, event_type: str, organization_id: str, payload: Mapping[str, Any]
+    ) -> Iterator[str]:
+        for contributor in self.destination_contributors:
+            name = getattr(contributor, "__qualname__", type(contributor).__qualname__)
+            try:
+                request = DestinationRequest(
+                    event_type, organization_id, copy.deepcopy(payload)
+                )
+                output = contributor(request)
+                if isinstance(output, str):
+                    logger.warning(
+                        "outbox_destination_contributor_failed", contributor=name
+                    )
+                    continue
+                destinations = tuple(output)
+            except Exception as exc:  # slop-ok: swallowed-exception A contributor failure cannot abort a lifecycle write.
+                logger.warning(
+                    "outbox_destination_contributor_failed",
+                    contributor=name,
+                    exception_class=type(exc).__name__,
+                )
+                continue
+            for destination in destinations:
+                if not isinstance(destination, str) or not valid_destination_name(
+                    destination
+                ):
+                    logger.warning(
+                        "outbox_destination_contributor_failed", contributor=name
+                    )
+                elif destination not in self.routable_destinations:
+                    logger.warning(
+                        "outbox_destination_unrouted",
+                        contributor=name,
+                        destination=destination,
+                    )
+                else:
+                    yield destination
+
     async def _persist_transition(
         self,
         execution_status: ExecutionStatus,
@@ -1591,13 +1643,14 @@ class DirectExecutionService:
                 "errors": list(execution_status.errors),
                 "failure_code": execution_status.failure_code,
             }
-        extra_destinations: tuple[str, ...] = (
-            (EXPERIMENT_OUTCOME_DESTINATION,)
-            if (
-                run.status in TERMINAL_RUN_STATUSES
-                and execution_status.experiment_assignment is not None
-            )
-            else ()
+        extra_destinations = []
+        if (
+            run.status in TERMINAL_RUN_STATUSES
+            and execution_status.experiment_assignment is not None
+        ):
+            extra_destinations.append(EXPERIMENT_OUTCOME_DESTINATION)
+        extra_destinations.extend(
+            self._contributed_destinations(event_type, run.tenant_id, payload)
         )
         transition = _DurableTransition(
             run=run,
@@ -1616,7 +1669,7 @@ class DirectExecutionService:
             final_report=final_report,
             fencing_token=execution_status._fencing_token if fenced else None,
             in_transaction=in_transaction,
-            extra_destinations=extra_destinations,
+            extra_destinations=tuple(dict.fromkeys(extra_destinations)),
         )
 
         committed = await self._commit_transition(transition)
@@ -3594,6 +3647,8 @@ class DirectExecutionService:
         execution_policy: RoutingExecutionPolicy | None,
     ) -> MASRRoutingDecision:
         """Ask MASR for a proposal constrained to the authority's workflow shape."""
+        from src.core.otel import trace_plan_span
+        from src.core.tracing import run_trace_scope
 
         routing_context: dict[str, Any] = {
             **(context or {}),
@@ -3603,18 +3658,20 @@ class DirectExecutionService:
             "user_id": str(project.user_id) if project.user_id else None,
         }
         shape = self._workflow_shape_for_binding(binding)
-        if execution_policy is not None and execution_policy.fixture_mode:
+        run_id = binding.run.run_id
+        with run_trace_scope(run_id), trace_plan_span(run_id):
+            if execution_policy is not None and execution_policy.fixture_mode:
+                return await self.masr_router.route(
+                    query=project.query.text,
+                    context=routing_context,
+                    execution_policy=execution_policy,
+                    shape=shape,
+                )
             return await self.masr_router.route(
                 query=project.query.text,
                 context=routing_context,
-                execution_policy=execution_policy,
                 shape=shape,
             )
-        return await self.masr_router.route(
-            query=project.query.text,
-            context=routing_context,
-            shape=shape,
-        )
 
     @staticmethod
     def _terminal_payload(
@@ -3769,6 +3826,7 @@ class DirectExecutionService:
                     **self._durable_agent_task_context(execution_status),
                     BUDGET_LEDGER_CONTEXT_KEY: execution_status._budget_ledger,
                     **self._invocation_context_entry(execution_status),
+                    "workflow_attempt": execution_status.retry_count + 1,
                 },
                 input_data={
                     "query": project.query.text,
