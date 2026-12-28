@@ -16,6 +16,7 @@ Every governed external model call passes through `invoke_model` in `src/service
 | `attempt_ref` | Opaque owning attempt, trigger or worker reference recorded on the row. |
 | `max_attempts` | Attempts per call; default 1. A retry follows only an `UnbilledTransportError`, and each attempt has its own reservation and row. |
 | `trace_parent` | A Langfuse trace id, or `None`. |
+| `observer` | Optional run-scoped `GenerationObserver` shared across workflow attempts. |
 
 A job-scoped owner builds its own context and `JournalOwner` and never reuses a research run's deadline or ledger. Document jobs (`DocumentJobJournalOwner`, `owner_id` `critique:<id>` or `revision:<id>`) pass a journal-only `ModelInvocationContext` (no `BudgetLedger`, no `trace_parent`), derive per-job token and cost ceilings from `reserved_units` and the job type's call bound, and enforce their deadline and deletion fence outside `invoke_model`.
 
@@ -43,6 +44,18 @@ Journal write failures after the call (`SQLAlchemyError`, `OSError`) are logged 
 `reconcile_owner` closes every open row of an interrupted owner: unmarked rows release as not sent, marked rows settle unknown and keep their reservation as an uncertain bound. It is idempotent. Uncertain spend is reported separately from known spend (`JournalTotals`) and is never recorded as provider-billed cost.
 
 ## Telemetry
+
+For routed research calls, the observer records the final request’s prompt SHA-256,
+seed, strictness, cache bypass, sampling parameters, reasoning effort and requested
+model. After settlement it joins these fields to the finish reason and the provider
+metadata using the journal’s `call_id`. Missing upstream metadata stays null.
+Calls that raise or are refused before dispatch produce no generation record.
+
+The terminal event’s optional `generation` object holds the final workflow
+`attempt` (starting at 1), `records` and `truncated`. Each record carries its
+workflow attempt. The observer retains the first 200 records across retries and
+sets `truncated` on overflow. Prompt and response text are excluded. Token counts
+and cost remain in the usage and journal data.
 
 For durable research runs, `DirectExecutionService._invocation_context_entry` sets `trace_parent` with `run_trace_id(run_id)` (the first 32 hex characters of the SHA-256 of the run id when `LANGFUSE_ENABLED=true`, else `None`); in-memory runs have no journal and leave `trace_parent` as `None`. With a `trace_parent` and a Langfuse client, each real attempt opens one `model_call` generation observation under that trace and ends it on every exit, including cancellation. The observation carries the call id, attempt number, estimated tokens, outcome, provider, model, finish reason, usage certainty, request id and, when reported, token usage and cost. It never carries prompts, response text or provider error text. A missing parent, a disabled client or a failing backend (an HTTP, OS, value, attribute or runtime error from the span call) yields no span and changes no result, usage or journal write; any other exception from a span call propagates. See [security, audit and observability](12-security-audit-observability.md#tracing).
 

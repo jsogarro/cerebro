@@ -72,6 +72,10 @@ from src.models.research_project import (
 )
 from src.repositories.capability_repository import CapabilityRepository
 from src.repositories.run_lifecycle_repository import RunLifecycleRepository
+from src.services.model_invocation import (
+    MODEL_INVOCATION_CONTEXT_KEY,
+    ModelInvocationContext,
+)
 
 
 # Lightweight dataclass stand-ins so the SUT's ``asdict(routing_decision)``
@@ -332,9 +336,19 @@ class TestDirectExecutionService:
         )
         identity = ToolCallIdentity.from_agent_task(plan_task)
 
-        # The run's budget ledger and attempt number: no durable identity
-        # without a session.
-        assert set(plan_task.context) == {BUDGET_LEDGER_CONTEXT_KEY, "workflow_attempt"}
+        assert set(plan_task.context) == {
+            BUDGET_LEDGER_CONTEXT_KEY,
+            MODEL_INVOCATION_CONTEXT_KEY,
+            "workflow_attempt",
+        }
+        status = execution_service.active_executions[execution_id]
+        assert status._generation_observer is not None
+        assert plan_task.context[
+            MODEL_INVOCATION_CONTEXT_KEY
+        ] == ModelInvocationContext.for_ledger(
+            plan_task.context[BUDGET_LEDGER_CONTEXT_KEY],
+            observer=status._generation_observer,
+        )
         assert plan_task.context["workflow_attempt"] == 1
         assert identity.bound is True
         assert identity.durable is False
@@ -432,6 +446,12 @@ class TestDirectExecutionService:
                 ORGANIZATION_ID_CONTEXT_KEY: str(run_row.organization_id),
                 "capability_grants": (),
                 BUDGET_LEDGER_CONTEXT_KEY: plan_task.context[BUDGET_LEDGER_CONTEXT_KEY],
+                MODEL_INVOCATION_CONTEXT_KEY: ModelInvocationContext.for_ledger(
+                    plan_task.context[BUDGET_LEDGER_CONTEXT_KEY],
+                    observer=service.active_executions[
+                        execution_id
+                    ]._generation_observer,
+                ),
                 "workflow_attempt": 1,
             }
             assert isinstance(

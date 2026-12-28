@@ -13,6 +13,7 @@ from pydantic import Field, model_validator
 from .base import ContractModel
 
 GENERATION_OVERRIDE_CONTEXT_KEY: Final[str] = "generation_override"
+GENERATION_OBSERVER_CONTEXT_KEY: Final[str] = "generation_observer"
 
 JUDGE_MODEL_SLUGS: Final = frozenset({"openai/gpt-5.4-mini", "x-ai/grok-4.3"})
 # Model-family prefixes (``slug.split("/")[0]``) of every judge-side slug.

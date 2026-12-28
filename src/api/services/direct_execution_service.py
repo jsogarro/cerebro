@@ -51,6 +51,7 @@ from src.core.budget import (
 )
 from src.core.config import settings
 from src.core.evaluation.events import EXPERIMENT_OUTCOME_DESTINATION
+from src.core.generation_record import GenerationObserver
 from src.core.observability import (
     run_cancellation_delay_seconds,
     run_ownership_expired_total,
@@ -493,6 +494,7 @@ class ExecutionStatus:
 
     # The run's spend against its ExecutionBudget, shared by every attempt.
     _budget_ledger: BudgetLedger | None = field(default=None, repr=False)
+    _generation_observer: GenerationObserver | None = field(default=None, repr=False)
 
     # Process-local sequence used to distinguish genuine allocation
     # re-executions from delivery retries of one completed observation. It
@@ -1758,6 +1760,14 @@ class DirectExecutionService:
             or execution_status._fencing_token is None
             or execution_status._attempt is None
         ):
+            if execution_status._generation_observer is not None:
+                return {
+                    MODEL_INVOCATION_CONTEXT_KEY: ModelInvocationContext(
+                        ledger=execution_status._budget_ledger,
+                        max_attempts=settings.MODEL_ROUTER_MAX_RETRIES,
+                        observer=execution_status._generation_observer,
+                    )
+                }
             return {}
 
         return {
@@ -1769,6 +1779,7 @@ class DirectExecutionService:
                 attempt_ref=execution_status._attempt.attempt_id,
                 max_attempts=settings.MODEL_ROUTER_MAX_RETRIES,
                 trace_parent=run_trace_id(run.run_id),
+                observer=execution_status._generation_observer,
             )
         }
 
@@ -3399,6 +3410,11 @@ class DirectExecutionService:
             current_phase="initialization",
             execution_plan=execution_plan,
             organization_id=binding.run.tenant_id,
+            _generation_observer=(
+                None
+                if execution_policy and execution_policy.fixture_mode
+                else GenerationObserver()
+            ),
         )
 
         await self._admit_run(
@@ -3624,9 +3640,11 @@ class DirectExecutionService:
     def _terminal_payload(
         execution_status: ExecutionStatus, **fields: Any
     ) -> dict[str, Any]:
-        """Return a terminal event payload, with the run's spend when it has a ledger."""
+        """Attach the run's observations to its terminal event."""
         ledger = execution_status._budget_ledger
         enriched = dict(fields)
+        if execution_status._generation_observer is not None:
+            enriched["generation"] = execution_status._generation_observer.payload()
         if execution_status.verification_rounds:
             enriched["verification_rounds"] = _journalable_value(
                 redact(execution_status.verification_rounds)
@@ -3665,6 +3683,10 @@ class DirectExecutionService:
         """
 
         try:
+            if execution_status._generation_observer is not None:
+                execution_status._generation_observer.start_attempt(
+                    execution_status.retry_count + 1
+                )
             # Persist the durable transition before flipping the in-memory
             # flag other code (including every caller polling
             # ``active_executions``) treats as observable truth — otherwise a

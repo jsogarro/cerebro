@@ -44,6 +44,7 @@ from src.core.capabilities import (
     PINNED_VERSIONS_CONTEXT_KEY,
 )
 from src.core.contracts.generation import (
+    GENERATION_OBSERVER_CONTEXT_KEY,
     GENERATION_OVERRIDE_CONTEXT_KEY,
     GENERATION_POLICY_UNSUPPORTED,
     WORKER_POLICY,
@@ -593,7 +594,9 @@ class LLMWorkerAgentBase(BaseAgent):
         ledger = task.context.get(BUDGET_LEDGER_CONTEXT_KEY)
         if ledger is None:
             return None
-        return ModelInvocationContext.for_ledger(ledger)
+        return ModelInvocationContext.for_ledger(
+            ledger, observer=task.context.get(GENERATION_OBSERVER_CONTEXT_KEY)
+        )
 
     @staticmethod
     def _resolve_routing_decision(
@@ -647,16 +650,26 @@ class LLMWorkerAgentBase(BaseAgent):
             )
 
         ctx = self._invocation_context(task)
+        price = None
         if ctx is None:
-            return normalize_response(await call(None))
+            observer = (
+                task.context.get(GENERATION_OBSERVER_CONTEXT_KEY) if task else None
+            )
+            if observer is None:
+                return normalize_response(await call(None))
+            ctx = ModelInvocationContext(observer=observer)
         prompt_tokens = len(request.prompt.encode("utf-8"))
+        if ctx.observer is None or ctx.ledger is not None or ctx.journal is not None:
+            price = self._call_price(
+                route, effective_decision, prompt_tokens, request.max_tokens
+            )
         return await invoke_model(
             ctx,
             call,
             estimated_tokens=prompt_tokens + request.max_tokens,
-            price=self._call_price(
-                route, effective_decision, prompt_tokens, request.max_tokens
-            ),
+            price=price,
+            request=request,
+            model_requested=(effective_decision.get("primary_model") or {}).get("name"),
         )
 
     async def _metered_route_and_generate(

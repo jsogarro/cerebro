@@ -22,7 +22,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from sqlalchemy.exc import SQLAlchemyError
 from structlog import get_logger
@@ -33,8 +33,12 @@ from src.core.budget import (
     BudgetLedger,
     ReportedUsage,
 )
+from src.core.generation_record import GenerationObserver, GenerationRecord
 from src.core.otel import record_provider_span_outcome, trace_provider_span
 from src.core.tracing import end_model_attempt, start_model_attempt
+
+if TYPE_CHECKING:
+    from src.ai_brain.providers.base_provider import ModelRequest
 
 logger = get_logger()
 
@@ -251,13 +255,20 @@ class ModelInvocationContext:
     attempt_ref: str | None = None
     max_attempts: int = 1
     trace_parent: str | None = None
+    observer: GenerationObserver | None = None
 
     @classmethod
-    def for_ledger(cls, ledger: BudgetLedger) -> "ModelInvocationContext":
-        """A run's ledger alone, with the configured attempt cap."""
+    def for_ledger(
+        cls, ledger: BudgetLedger, *, observer: GenerationObserver | None = None
+    ) -> "ModelInvocationContext":
+        """Build the in-memory call context with the configured attempt cap."""
         from src.core.config import settings
 
-        return cls(ledger=ledger, max_attempts=settings.MODEL_ROUTER_MAX_RETRIES)
+        return cls(
+            ledger=ledger,
+            observer=observer,
+            max_attempts=settings.MODEL_ROUTER_MAX_RETRIES,
+        )
 
 
 def price_digest(*parts: object) -> str:
@@ -344,6 +355,8 @@ async def invoke_model(
     *,
     estimated_tokens: int,
     price: CallPrice | None,
+    request: "ModelRequest | None" = None,
+    model_requested: str | None = None,
 ) -> ModelCallResult:
     """Run one governed model call; ``call`` receives the seconds left, if bounded."""
     if (ctx.ledger is not None or ctx.journal is not None) and price is None:
@@ -353,7 +366,13 @@ async def invoke_model(
         attempts += 1
         try:
             return await _attempt(
-                ctx, call, estimated_tokens=estimated_tokens, price=price, n=attempts
+                ctx,
+                call,
+                estimated_tokens=estimated_tokens,
+                price=price,
+                n=attempts,
+                request=request,
+                model_requested=model_requested,
             )
         except UnbilledTransportError:
             if attempts >= ctx.max_attempts:
@@ -367,6 +386,8 @@ async def _attempt(
     estimated_tokens: int,
     price: CallPrice | None,
     n: int,
+    request: "ModelRequest | None",
+    model_requested: str | None,
 ) -> ModelCallResult:
     ledger, journal = ctx.ledger, ctx.journal
     remaining = _check_live(ctx)
@@ -445,7 +466,46 @@ async def _attempt(
             )
     finally:
         await asyncio.shield(_settle(ctx, call_id, reservation, usage, marked))
+    if (
+        ctx.observer is not None
+        and request is not None
+        and result.usage_certainty is not UsageCertainty.UNSENT
+    ):
+        _observe(ctx.observer, call_id, request, model_requested, result)
     return result
+
+
+def _observe(
+    observer: GenerationObserver,
+    call_id: str,
+    request: "ModelRequest",
+    model_requested: str | None,
+    result: ModelCallResult,
+) -> None:
+    try:
+        metadata = getattr(result.response, "metadata", {})
+        observer.record(
+            GenerationRecord(
+                call_id=call_id,
+                seed=request.seed,
+                strict=request.generation_strict,
+                cache_bypass=request.cache_bypass,
+                temperature=request.temperature,
+                top_p=request.top_p,
+                reasoning_effort=request.reasoning_effort,
+                model_requested=model_requested,
+                model_observed=metadata.get("model_observed"),
+                upstream_provider=metadata.get("upstream_provider"),
+                generation_id=metadata.get("generation_id"),
+                upstream_cache_hit=metadata.get("upstream_cache_hit"),
+                prompt_sha256=hashlib.sha256(
+                    request.prompt.encode("utf-8")
+                ).hexdigest(),
+                finish_reason=result.finish_reason,
+            )
+        )
+    except Exception:  # slop-ok: swallowed-exception An observer failure must not retry a settled call.
+        logger.exception("generation_observation_failed", call_id=call_id)
 
 
 def _exported_finish_reason(finish_reason: str | None) -> str | None:
