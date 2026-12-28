@@ -49,7 +49,11 @@ def test_document_cipher_encrypts_with_the_document_key(
     assert MemoryEncryption(KEY_A).decrypt_text(token) == "page text"
 
 
-@pytest.mark.parametrize("bad_key", ["not-a-valid-fernet-key", f"{KEY_A},", None])
+@pytest.mark.parametrize(
+    "bad_key",
+    ["not-a-valid-fernet-key", f"{KEY_A},", None],
+    ids=["malformed", "trailing-comma", "none"],
+)
 def test_document_cipher_fails_closed_on_malformed_or_none_key(
     monkeypatch: pytest.MonkeyPatch, bad_key: str | None
 ) -> None:
