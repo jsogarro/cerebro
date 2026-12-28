@@ -407,20 +407,20 @@ class GeminiService:
             else None
         )
 
+        async def generate() -> str:
+            if invocation_context is None:
+                return await self._generate_content(enhanced_prompt, options=options)
+            result = await invoke_gemini(
+                invocation_context, self, enhanced_prompt, options
+            )
+            if invocation_context.governed and not result.succeeded:
+                raise ValueError(f"Gemini structured generation {result.status.value}")
+            return result.content or ""
+
         last_error = None
         for attempt in range(max_retries + 1):
             try:
-                # One call per attempt; a re-ask is the caller's explicit choice
-                if invocation_context is None:
-                    response = await self._generate_content(
-                        enhanced_prompt, options=options
-                    )
-                else:
-                    result = await invoke_gemini(
-                        invocation_context, self, enhanced_prompt, options
-                    )
-                    response = result.content or ""
-
+                response = await generate()
                 parsed = parser.parse(response)
                 logger.debug(
                     "structured_output_parsed",

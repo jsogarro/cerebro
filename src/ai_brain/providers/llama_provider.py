@@ -22,7 +22,7 @@ from .base_provider import (
     ProviderHealthStatus,
     ProviderHttpError,
     log_sanitized_provider_error,
-    mark_provider_dispatch,
+    post_provider_json,
     resolve_reported_usage,
     sanitize_provider_error,
     track_provider_dispatch,
@@ -361,11 +361,12 @@ class LlamaProvider(BaseProvider):
         if not self.client:
             raise RuntimeError("HTTP client not initialized")
 
-        mark_provider_dispatch(payload.get("options", {}).get("seed"))
-        response = await self.client.post(
+        response = await post_provider_json(
+            self.client,
             f"{self.ollama_endpoint}/api/generate",
-            headers=self._get_headers(),
-            json=payload,
+            self._get_headers(),
+            payload,
+            payload.get("options", {}).get("seed"),
         )
 
         if response.status_code != 200:

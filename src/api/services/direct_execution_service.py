@@ -1819,6 +1819,7 @@ class DirectExecutionService:
                         ledger=execution_status._budget_ledger,
                         max_attempts=settings.MODEL_ROUTER_MAX_RETRIES,
                         observer=execution_status._generation_observer,
+                        workflow_attempt=execution_status.retry_count + 1,
                     )
                 }
             return {}
@@ -1833,6 +1834,7 @@ class DirectExecutionService:
                 max_attempts=settings.MODEL_ROUTER_MAX_RETRIES,
                 trace_parent=run_trace_id(run.run_id),
                 observer=execution_status._generation_observer,
+                workflow_attempt=execution_status.retry_count + 1,
             )
         }
 

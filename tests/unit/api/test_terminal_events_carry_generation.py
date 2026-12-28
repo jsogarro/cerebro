@@ -1,3 +1,4 @@
+import asyncio
 import json
 from unittest.mock import AsyncMock, MagicMock, Mock
 
@@ -6,6 +7,7 @@ from structlog.testing import capture_logs
 from tenacity import wait_none
 
 from src.agents.llm_worker_base import PlanProviderUnavailableError
+from src.agents.models import AgentTask
 from src.ai_brain.providers.base_provider import ModelRequest
 from src.api.services.direct_execution_service import DirectExecutionService
 from src.core.budget import BudgetDimension, BudgetExceededError
@@ -18,8 +20,17 @@ from tests.test_direct_execution_no_retry_loop import (
     _minimal_execution_plan,
 )
 from tests.test_execution_authority_adapters import _lifespan_binding
-from tests.test_provider_invocation_contract import _response, _structured_route
-from tests.unit.core.test_run_trace import _leased_status, _ledger, _service
+from tests.test_provider_invocation_contract import (
+    _Journal,
+    _response,
+    _structured_route,
+)
+from tests.unit.core.test_run_trace import (
+    _derive_worker_context,
+    _leased_status,
+    _ledger,
+    _service,
+)
 
 
 def test_leased_model_calls_share_the_execution_observer():
@@ -29,6 +40,46 @@ def test_leased_model_calls_share_the_execution_observer():
     ctx = service._invocation_context_entry(status)[MODEL_INVOCATION_CONTEXT_KEY]
     assert ctx.observer is status._generation_observer
     assert ctx.journal is not None
+
+
+@pytest.mark.parametrize("leased", [False, True], ids=["memory", "leased"])
+async def test_queued_worker_keeps_its_workflow_attempt(monkeypatch, leased):
+    ledger = _ledger()
+    status = _leased_status("queued", ledger)
+    observer = GenerationObserver()
+    status._generation_observer = observer
+    service = _service(session_factory=MagicMock() if leased else None)
+    if leased:
+        monkeypatch.setattr(service, "_model_call_journal", lambda _: _Journal())
+    release = asyncio.Event()
+    route = _structured_route(_response(), _response())
+
+    async def invoke(ctx):
+        await release.wait()
+        task = AgentTask(
+            id="queued",
+            agent_type="test",
+            input_data={},
+            context={MODEL_INVOCATION_CONTEXT_KEY: ctx},
+        )
+        return await _Worker()._route_call(
+            route,
+            ModelRequest(prompt="p"),
+            task,
+            route.routing_decision,
+        )
+
+    def worker_context():
+        return _derive_worker_context(service._invocation_context_entry(status), ledger)
+
+    first = asyncio.create_task(invoke(worker_context()))
+    status.retry_count += 1
+    observer.start_attempt(2)
+    second = worker_context()
+    release.set()
+    assert (await first).succeeded
+    assert (await invoke(second)).succeeded
+    assert [record["attempt"] for record in observer.payload()["records"]] == [1, 2]
 
 
 @pytest.mark.parametrize("observed", [True, False])

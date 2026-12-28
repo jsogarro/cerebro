@@ -343,11 +343,12 @@ class TestDirectExecutionService:
         }
         status = execution_service.active_executions[execution_id]
         assert status._generation_observer is not None
-        assert plan_task.context[
-            MODEL_INVOCATION_CONTEXT_KEY
-        ] == ModelInvocationContext.for_ledger(
-            plan_task.context[BUDGET_LEDGER_CONTEXT_KEY],
-            observer=status._generation_observer,
+        assert plan_task.context[MODEL_INVOCATION_CONTEXT_KEY] == replace(
+            ModelInvocationContext.for_ledger(
+                plan_task.context[BUDGET_LEDGER_CONTEXT_KEY],
+                observer=status._generation_observer,
+            ),
+            workflow_attempt=1,
         )
         assert plan_task.context["workflow_attempt"] == 1
         assert identity.bound is True
@@ -446,11 +447,14 @@ class TestDirectExecutionService:
                 ORGANIZATION_ID_CONTEXT_KEY: str(run_row.organization_id),
                 "capability_grants": (),
                 BUDGET_LEDGER_CONTEXT_KEY: plan_task.context[BUDGET_LEDGER_CONTEXT_KEY],
-                MODEL_INVOCATION_CONTEXT_KEY: ModelInvocationContext.for_ledger(
-                    plan_task.context[BUDGET_LEDGER_CONTEXT_KEY],
-                    observer=service.active_executions[
-                        execution_id
-                    ]._generation_observer,
+                MODEL_INVOCATION_CONTEXT_KEY: replace(
+                    ModelInvocationContext.for_ledger(
+                        plan_task.context[BUDGET_LEDGER_CONTEXT_KEY],
+                        observer=service.active_executions[
+                            execution_id
+                        ]._generation_observer,
+                    ),
+                    workflow_attempt=1,
                 ),
                 "workflow_attempt": 1,
             }

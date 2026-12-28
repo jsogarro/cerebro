@@ -26,7 +26,7 @@ from .base_provider import (
     ProviderHealthStatus,
     ProviderHttpError,
     log_sanitized_provider_error,
-    mark_provider_dispatch,
+    post_provider_json,
     resolve_reported_usage,
     track_provider_dispatch,
 )
@@ -451,9 +451,8 @@ class OpenRouterProvider(BaseProvider):
             "X-Title": "Cerebro AI Brain",
         }
 
-        mark_provider_dispatch(payload.get("seed"))
-        response = await self.client.post(
-            self.api_endpoint, headers=headers, json=payload
+        response = await post_provider_json(
+            self.client, self.api_endpoint, headers, payload, payload.get("seed")
         )
 
         status_code = getattr(response, "status_code", None)
@@ -684,6 +683,10 @@ class OpenRouterProvider(BaseProvider):
         # OpenRouter-specific validations
         if request.max_tokens > 8000:
             return False  # General output limit for most models
+        if request.seed is not None and (
+            type(request.seed) is not int or not 0 <= request.seed < 2**31
+        ):
+            return False
 
         estimated_tokens = len((request.prompt or "").split()) * 1.3
         return estimated_tokens <= 100000

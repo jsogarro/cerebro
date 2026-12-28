@@ -250,6 +250,7 @@ class ModelInvocationContext:
     max_attempts: int = 1
     trace_parent: str | None = None
     observer: GenerationObserver | None = None
+    workflow_attempt: int | None = None
 
     @property
     def governed(self) -> bool:
@@ -364,8 +365,8 @@ async def invoke_model(
     """Run one governed model call; ``call`` receives the seconds left, if bounded."""
     if (ctx.ledger is not None or ctx.journal is not None) and price is None:
         raise _unpriced()
-    workflow_attempt = None
-    if ctx.observer is not None:
+    workflow_attempt = ctx.workflow_attempt
+    if workflow_attempt is None and ctx.observer is not None:
         with ObserverFailureBoundary():
             workflow_attempt = ctx.observer.attempt
     attempts = 0
@@ -512,8 +513,9 @@ def _observe(
         metadata = {}
 
     def identifier(value: object) -> str | None:
-        # A single-token prompt can also match the identifier grammar.
-        return value if isinstance(value, str) and value != request.prompt else None
+        if not isinstance(value, str) or (request.prompt and request.prompt in value):
+            return None
+        return value
 
     observer.record(
         GenerationRecord(

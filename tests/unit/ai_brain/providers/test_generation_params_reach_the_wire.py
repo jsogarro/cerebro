@@ -8,7 +8,11 @@ from src.ai_brain.providers.base_provider import ModelRequest
 from src.ai_brain.providers.deepseek_provider import DeepSeekProvider
 from src.ai_brain.providers.model_router import ModelRouter
 from src.core.generation_record import GenerationObserver
-from src.services.model_invocation import ModelInvocationContext, invoke_model
+from src.services.model_invocation import (
+    ModelInvocationContext,
+    UsageCertainty,
+    invoke_model,
+)
 
 
 @pytest.mark.parametrize("adapter", ["openrouter", "deepseek"])
@@ -65,6 +69,56 @@ async def test_local_openrouter_validation_has_no_generation_record(openrouter_w
     )
     assert not result.succeeded and not openrouter_wire.payloads
     assert observer.payload()["records"] == []
+
+
+@pytest.mark.parametrize("seed", [-1, 2**31, True])
+async def test_invalid_seed_is_refused_before_dispatch(openrouter_wire, seed):
+    response = await openrouter_wire.provider.generate(
+        ModelRequest(prompt="p", seed=seed)
+    )
+    assert openrouter_wire.payloads == []
+    assert not response.success and response.request_unsent
+
+
+@pytest.mark.parametrize(
+    "closed", [True, False], ids=["closed-client", "lost-response"]
+)
+async def test_dispatch_requires_transport_acceptance(openrouter_wire, closed):
+    requests = []
+
+    def lose_response(request):
+        requests.append(json.loads(request.content))
+        raise httpx.ReadError("response lost", request=request)
+
+    provider = openrouter_wire.provider
+    observer = GenerationObserver()
+    router = ModelRouter({})
+    router.registry.providers["openrouter"] = provider
+    decision = {
+        "primary_model": {"provider": "openrouter", "name": "deepseek/deepseek-chat"}
+    }
+    request = ModelRequest(prompt="p", seed=17, generation_strict=True)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lose_response)
+    ) as client:
+        provider.client = client
+        if closed:
+            await client.aclose()
+        result = await invoke_model(
+            ModelInvocationContext(observer=observer),
+            lambda _: router.route_and_generate(request, decision),
+            estimated_tokens=1,
+            price=None,
+            request=request,
+        )
+    assert not result.succeeded
+    assert len(requests) == int(not closed)
+    assert [r["seed"] for r in observer.payload()["records"]] == [
+        r["seed"] for r in requests
+    ]
+    assert result.usage_certainty is (
+        UsageCertainty.UNSENT if closed else UsageCertainty.UNKNOWN
+    )
 
 
 async def test_routing_error_before_adapter_selection_is_unsent(monkeypatch):

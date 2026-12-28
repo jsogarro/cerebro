@@ -76,7 +76,10 @@ class GenerationRecord(BaseModel):
     model_requested: Identifier | None
     model_observed: Identifier | None
     upstream_provider: Identifier | None
-    generation_id: Identifier | None
+    generation_id: (
+        Annotated[str, Field(pattern=r"^gen-[0-9]{1,10}(?:-[A-Za-z0-9]{12,32})?$")]
+        | None
+    )
     upstream_cache_hit: bool | None
     prompt_sha256: ContentSha256
     finish_reason: Annotated[Identifier | None, AfterValidator(exported_finish_reason)]

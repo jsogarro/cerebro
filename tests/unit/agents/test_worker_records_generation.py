@@ -52,7 +52,7 @@ async def test_record_uses_the_built_request_and_response(metered):
     )
     metadata = {
         "model_observed": "served",
-        "generation_id": "upstream-id",
+        "generation_id": "gen-1700000000-a1b2c3d4e5f6g7h8",
         "upstream_provider": "upstream",
         "upstream_cache_hit": False,
     }
@@ -234,6 +234,27 @@ async def test_optional_metadata_cannot_drop_or_leak_a_record(metadata):
 
 
 @pytest.mark.parametrize(
+    ("prompt", "generation_id"),
+    [
+        ("PRIVATE_CASE_731", "gen-PRIVATE_CASE_731"),
+        ("private", "unrecognized-id"),
+        ("1234567890", "gen-1234567890"),
+    ],
+)
+async def test_untrusted_generation_id_is_null(prompt, generation_id):
+    observer = GenerationObserver()
+    route = _structured_route(_response(metadata={"generation_id": generation_id}))
+    await _Worker()._route_call(
+        route,
+        ModelRequest(prompt=prompt),
+        _task(**{GENERATION_OBSERVER_CONTEXT_KEY: observer}),
+        route.routing_decision,
+    )
+    [record] = observer.payload()["records"]
+    assert record["generation_id"] is None
+
+
+@pytest.mark.parametrize(
     "cancel", [False, True], ids=["late-attempt", "cancel-settlement"]
 )
 async def test_record_survives_delayed_settlement(monkeypatch, cancel):
@@ -317,3 +338,21 @@ async def test_gemini_records_the_dispatched_prompt(monkeypatch, structured, fal
     assert record["model_requested"] == worker.gemini_service.model_name
     assert record["finish_reason"] == "STOP"
     assert (record["temperature"], record["top_p"], record["seed"]) == (0.4, 0.8, None)
+
+
+async def test_governed_structured_gemini_refuses_parseable_truncation(monkeypatch):
+    observer = GenerationObserver()
+    sdk = Mock()
+    sdk.ainvoke = AsyncMock(
+        return_value=AIMessage(
+            content='{"a":2}', response_metadata={"finish_reason": "MAX_TOKENS"}
+        )
+    )
+    monkeypatch.setattr(GeminiService, "_build_model", lambda *_: sdk)
+    service = GeminiService(api_key="test")
+    ctx = ModelInvocationContext(observer=observer, guard=lambda: None)
+    with pytest.raises(ValueError, match="truncated"):
+        await service.generate_structured_content("p", _Shape, invocation_context=ctx)
+    sdk.ainvoke.assert_awaited_once()
+    [record] = observer.payload()["records"]
+    assert record["finish_reason"] == "MAX_TOKENS"

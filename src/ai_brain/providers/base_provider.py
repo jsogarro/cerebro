@@ -312,6 +312,36 @@ def mark_provider_dispatch(seed: int | None = None) -> None:
         dispatch.seed = seed
 
 
+@dataclass
+class _GenerationBody(httpx.AsyncByteStream):
+    content: bytes
+    seed: int | None
+
+    async def __aiter__(self) -> AsyncGenerator[bytes]:
+        # The transport pulls the body after client-side admission and before
+        # a lost response can obscure that the request may have been billed.
+        mark_provider_dispatch(self.seed)
+        yield self.content
+
+
+async def post_provider_json(
+    client: httpx.AsyncClient,
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    seed: int | None,
+) -> httpx.Response:
+    content = httpx.Request("POST", url, json=payload).content
+    response = await client.post(
+        url,
+        headers={**headers, "Content-Length": str(len(content))},
+        content=_GenerationBody(content, seed),
+    )
+    # A transport can return a response without consuming the request body.
+    mark_provider_dispatch(seed)
+    return response
+
+
 def track_provider_dispatch(
     generate: Callable[_Params, Coroutine[Any, Any, ModelResponse]],
 ) -> Callable[_Params, Coroutine[Any, Any, ModelResponse]]:

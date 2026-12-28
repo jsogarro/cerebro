@@ -20,7 +20,7 @@ from .base_provider import (
     ProviderHttpError,
     ResponseFormat,
     log_sanitized_provider_error,
-    mark_provider_dispatch,
+    post_provider_json,
     resolve_reported_usage,
     track_provider_dispatch,
 )
@@ -284,11 +284,12 @@ class DeepSeekProvider(BaseProvider):
         if not self.client:
             raise ValueError("HTTP client not initialized")
 
-        mark_provider_dispatch(payload.get("seed"))
-        response = await self.client.post(
+        response = await post_provider_json(
+            self.client,
             f"{self.api_endpoint}/chat/completions",
-            headers=self._get_headers(),
-            json=payload,
+            self._get_headers(),
+            payload,
+            payload.get("seed"),
         )
 
         if response.status_code != 200:

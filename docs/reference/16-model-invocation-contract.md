@@ -17,6 +17,7 @@ Every governed external model call passes through `invoke_model` in `src/service
 | `max_attempts` | Attempts per call; default 1. A retry follows only an `UnbilledTransportError`, and each attempt has its own reservation and row. |
 | `trace_parent` | A Langfuse trace id, or `None`. |
 | `observer` | Optional run-scoped `GenerationObserver` shared across workflow attempts. |
+| `workflow_attempt` | Workflow attempt assigned to a worker when its owner creates the context. |
 
 A job-scoped owner builds its own context and `JournalOwner` and never reuses a research run's deadline or ledger. Document jobs (`DocumentJobJournalOwner`, `owner_id` `critique:<id>` or `revision:<id>`) pass a journal-only `ModelInvocationContext` (no `BudgetLedger`, no `trace_parent`), derive per-job token and cost ceilings from `reserved_units` and the job type's call bound, and enforce their deadline and deletion fence outside `invoke_model`.
 
@@ -48,14 +49,19 @@ Journal write failures after the call (`SQLAlchemyError`, `OSError`) are logged 
 For routed research calls and direct Gemini text and structured calls, the observer
 records the assembled prompt’s SHA-256, strictness, cache bypass, sampling
 parameters, reasoning effort and requested model. The seed comes from the provider
-payload and is null when omitted. Recording shares the cancellation shield with
-settlement and uses the journal’s `call_id`. Missing or malformed optional
-metadata stays null. An unrecognized finish-reason token is recorded as `unknown`.
+payload and is null when omitted. OpenRouter rejects seeds outside the integer
+range from 0 through 2³¹ − 1 before dispatch. Recording shares the cancellation
+shield with settlement and uses the journal’s `call_id`. Missing or malformed optional
+metadata stays null. Generation IDs must match the accepted OpenRouter ID format.
+An identifier containing the assembled prompt is recorded as null.
+An unrecognized finish-reason token is recorded as `unknown`.
 Calls that raise or are refused before dispatch produce no generation record.
+Governed structured Gemini calls require a complete result before schema parsing.
 
 The terminal event’s optional `generation` object holds the final workflow
 `attempt` (starting at 1), `records` and `truncated`. Each record carries its
-workflow attempt at call start. The observer retains the first 200 records across retries and
+worker’s assigned workflow attempt, including calls that start after a retry.
+The observer retains the first 200 records across retries and
 sets `truncated` on overflow. Prompt and response text are excluded. Token counts
 and cost remain in the usage and journal data. Observer failures preserve the call
 and workflow outcomes. If generation payload export fails, the terminal event omits
