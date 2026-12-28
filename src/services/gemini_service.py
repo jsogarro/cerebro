@@ -51,6 +51,7 @@ class GeminiGenerationOptions:
     temperature: float | None = None
     top_p: float | None = None
     top_k: int | None = None
+    use_model_sampling_defaults: bool = True
 
 
 def _invoke_kwargs(options: GeminiGenerationOptions | None) -> dict[str, Any]:
@@ -62,7 +63,11 @@ def _invoke_kwargs(options: GeminiGenerationOptions | None) -> dict[str, Any]:
         "top_p": options.top_p,
         "top_k": options.top_k,
     }
-    return {key: value for key, value in candidates.items() if value is not None}
+    kwargs = {key: value for key, value in candidates.items() if value is not None}
+    if not options.use_model_sampling_defaults:
+        # The SDK omits explicit None but fills absent kwargs from the shared model.
+        kwargs.update(temperature=options.temperature, top_p=options.top_p)
+    return kwargs
 
 
 _PROVIDER_SIDE_HTTP = frozenset({408, 429})

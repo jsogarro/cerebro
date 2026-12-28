@@ -277,8 +277,7 @@ class LlamaProvider(BaseProvider):
             "prompt": prompt,
             "options": {
                 "num_predict": min(request.max_tokens, max_output),
-                "temperature": request.temperature,
-                "top_p": request.top_p,
+                **request.sampling_params(),
             },
             "keep_alive": self.keep_alive,
             "stream": request.stream,

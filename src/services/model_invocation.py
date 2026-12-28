@@ -92,6 +92,21 @@ class ModelPricing:
 # Source: https://ai.google.dev/gemini-api/docs/pricing and
 # https://ai.google.dev/gemini-api/docs/models (checked 2026-12-24).
 MODEL_PRICING: dict[str, ModelPricing] = {
+    # Judge rates are the highest OpenRouter lists across each model's providers,
+    # so a reservation covers whichever provider serves. Output is capped by
+    # OpenRouterProvider.
+    # https://openrouter.ai/openai/gpt-5.4-mini (checked 2026-12-27)
+    "openai/gpt-5.4-mini": ModelPricing(
+        input_usd_per_token=Decimal("1.50") / Decimal(1_000_000),
+        output_usd_per_token=Decimal("9") / Decimal(1_000_000),
+        max_output_tokens=8_000,
+    ),
+    # https://openrouter.ai/x-ai/grok-4.3 (checked 2026-12-27)
+    "x-ai/grok-4.3": ModelPricing(
+        input_usd_per_token=Decimal("2.50") / Decimal(1_000_000),
+        output_usd_per_token=Decimal("5") / Decimal(1_000_000),
+        max_output_tokens=8_000,
+    ),
     "gemini-2.5-flash": ModelPricing(
         input_usd_per_token=Decimal("0.30") / Decimal(1_000_000),
         output_usd_per_token=Decimal("2.50") / Decimal(1_000_000),

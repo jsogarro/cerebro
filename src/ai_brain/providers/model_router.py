@@ -33,6 +33,7 @@ from .base_provider import (
 logger = get_logger(__name__)
 
 _REQUEST_FAULTS = frozenset({"validation_error", "model_error", "empty_response"})
+_GENERATION_POLICY_UNSUPPORTED = "generation_policy_unsupported"
 
 
 @dataclass(frozen=True)
@@ -185,7 +186,12 @@ class ModelRouter:
                 return response
 
             billed_failure = response if self._has_reported_usage(response) else None
-            fallback_dispatched = False
+            refusal = (
+                response
+                if response.error_type == _GENERATION_POLICY_UNSUPPORTED
+                else None
+            )
+            dispatch_count = int(refusal is None)
 
             # Try fallback providers if enabled
             if self.fallback_enabled and fallback_models:
@@ -199,7 +205,6 @@ class ModelRouter:
                     fallback_model_name = fallback_model.name
 
                     try:
-                        fallback_dispatched = True
                         response = await self._try_provider(
                             request, fallback_provider, fallback_model_name
                         )
@@ -208,8 +213,15 @@ class ModelRouter:
                             self.fallback_count += 1
                             self.success_count += 1
                             return response
+                        if response.error_type == _GENERATION_POLICY_UNSUPPORTED:
+                            refusal = response
+                        else:
+                            dispatch_count += 1
+                            if self._has_reported_usage(response):
+                                billed_failure = response
 
                     except (ValueError, RuntimeError) as e:
+                        dispatch_count += 1
                         safe_error = sanitize_provider_error(fallback_provider, e)
                         logger.warning(
                             "Fallback provider failed",
@@ -220,7 +232,7 @@ class ModelRouter:
 
             # All providers failed
             logger.error("All providers failed for request")
-            if billed_failure is not None and not fallback_dispatched:
+            if billed_failure is not None and dispatch_count == 1:
                 if billed_failure.success:
                     billed_failure.success = False
                     billed_failure.error_type = (
@@ -231,6 +243,8 @@ class ModelRouter:
                         or "Response contained no text content"
                     )
                 return billed_failure
+            if refusal is not None:
+                return refusal
             return self._create_failure_response(request, "All providers failed")
 
         except _RouterStateError as e:
@@ -252,6 +266,13 @@ class ModelRouter:
         provider = self.registry.providers.get(provider_name)
         if not provider:
             raise ValueError(f"Provider not available: {provider_name}")
+
+        if request.generation_strict and not provider.strict_generation_supported:
+            return provider._create_error_response(
+                request,
+                ValueError(f"{provider_name} cannot enforce strict generation"),
+                _GENERATION_POLICY_UNSUPPORTED,
+            )
 
         if self._is_observed_unhealthy(provider_name):
             raise _RouterStateError(f"Provider {provider_name} is unhealthy")

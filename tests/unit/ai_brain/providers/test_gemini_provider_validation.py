@@ -13,6 +13,33 @@ from src.services import gemini_service as gemini_service_module
 from src.services.gemini_service import GeminiResult
 
 
+@pytest.mark.parametrize(("temperature", "top_p"), [(None, None), (0.0, 0.8)])
+async def test_gemini_sampling_on_sdk_request(monkeypatch, temperature, top_p):
+    from langchain_core.messages import AIMessage
+
+    configs = []
+
+    async def capture(model, prompt, **kwargs):
+        configs.append(
+            model._prepare_params(None, **kwargs).model_dump(exclude_none=True)
+        )
+        return AIMessage(content="ok")
+
+    monkeypatch.setattr(
+        gemini_service_module.ChatGoogleGenerativeAI, "ainvoke", capture
+    )
+    provider = GeminiProvider({"api_key": "test-key"})
+    response = await provider.generate(
+        ModelRequest(prompt="p", temperature=temperature, top_p=top_p)
+    )
+    assert response.success, response.error_message
+    (config,) = configs
+    if temperature is None:
+        assert "temperature" not in config and "top_p" not in config
+    else:
+        assert config["temperature"] == temperature and config["top_p"] == top_p
+
+
 def _make_provider(
     monkeypatch: pytest.MonkeyPatch,
     *,

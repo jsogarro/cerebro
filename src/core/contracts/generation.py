@@ -12,6 +12,8 @@ from pydantic import Field, model_validator
 
 from .base import ContractModel
 
+GENERATION_OVERRIDE_CONTEXT_KEY: Final[str] = "generation_override"
+
 # Model-family prefixes (``slug.split("/")[0]``) of every judge-side slug.
 JUDGE_SIDE_FAMILIES: Final[frozenset[str]] = frozenset({"openai", "x-ai"})
 
