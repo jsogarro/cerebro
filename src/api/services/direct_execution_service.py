@@ -3594,6 +3594,8 @@ class DirectExecutionService:
         execution_policy: RoutingExecutionPolicy | None,
     ) -> MASRRoutingDecision:
         """Ask MASR for a proposal constrained to the authority's workflow shape."""
+        from src.core.otel import trace_plan_span
+        from src.core.tracing import run_trace_scope
 
         routing_context: dict[str, Any] = {
             **(context or {}),
@@ -3603,18 +3605,20 @@ class DirectExecutionService:
             "user_id": str(project.user_id) if project.user_id else None,
         }
         shape = self._workflow_shape_for_binding(binding)
-        if execution_policy is not None and execution_policy.fixture_mode:
+        run_id = binding.run.run_id
+        with run_trace_scope(run_id), trace_plan_span(run_id):
+            if execution_policy is not None and execution_policy.fixture_mode:
+                return await self.masr_router.route(
+                    query=project.query.text,
+                    context=routing_context,
+                    execution_policy=execution_policy,
+                    shape=shape,
+                )
             return await self.masr_router.route(
                 query=project.query.text,
                 context=routing_context,
-                execution_policy=execution_policy,
                 shape=shape,
             )
-        return await self.masr_router.route(
-            query=project.query.text,
-            context=routing_context,
-            shape=shape,
-        )
 
     @staticmethod
     def _terminal_payload(
@@ -3769,6 +3773,7 @@ class DirectExecutionService:
                     **self._durable_agent_task_context(execution_status),
                     BUDGET_LEDGER_CONTEXT_KEY: execution_status._budget_ledger,
                     **self._invocation_context_entry(execution_status),
+                    "workflow_attempt": execution_status.retry_count + 1,
                 },
                 input_data={
                     "query": project.query.text,

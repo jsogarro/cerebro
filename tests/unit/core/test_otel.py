@@ -456,6 +456,59 @@ class TestFaultIsolationAndBoundedShutdown:
             release.set()
 
 
+@pytest.mark.parametrize("fixture", [False, True])
+async def test_plan_span_opens_in_run_seed_scope(monkeypatch, fixture):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from opentelemetry.sdk.trace import SpanProcessor
+
+    from src.ai_brain.router.routing_types import RoutingExecutionPolicy
+    from src.core import tracing
+    from tests.test_direct_execution_no_retry_loop import _make_project, _make_service
+    from tests.test_execution_authority_adapters import _lifespan_binding
+
+    client = MagicMock()
+    client.create_trace_id.return_value = "f" * 32
+    monkeypatch.setattr(tracing, "_tracing_enabled", lambda: True)
+    monkeypatch.setattr(tracing, "get_langfuse_client", lambda: client)
+    seeds = []
+
+    class SeedObserver(SpanProcessor):
+        def on_start(self, span, parent_context=None):
+            if span.name == "plan":
+                with tracing.trace_masr_routing("probe", "probe"):
+                    seeds.append(
+                        client.start_observation.call_args.kwargs["trace_context"][
+                            "trace_id"
+                        ]
+                    )
+
+    exporter = InMemorySpanExporter()
+    init_otel(force_enable=True, span_exporter=exporter)
+    get_otel_tracer_provider().add_span_processor(SeedObserver())
+    service = _make_service()
+
+    async def check_active_plan(**kwargs):
+        assert trace.get_current_span().name == "plan"
+
+    service.masr_router.route = AsyncMock(side_effect=check_active_plan)
+    await service._propose_routing(
+        _make_project(),
+        binding=_lifespan_binding(),
+        context=None,
+        execution_policy=RoutingExecutionPolicy.fixture() if fixture else None,
+    )
+    assert seeds == ["4e65d3fbe8ad6535681b021b30785b12"]
+    (span,) = exporter.get_finished_spans()
+    assert span.name == "plan"
+    assert span.kind == trace.SpanKind.INTERNAL
+    assert span.attributes == {
+        "gen_ai.operation.name": "plan",
+        "cerebro.run_id": "run-1",
+        "gen_ai.conversation.id": "run-1",
+    }
+
+
 class TestG03RunWorkerProviderToolHierarchy:
     @pytest.mark.asyncio
     async def test_plan_worker_provider_and_tool_share_single_trace(self) -> None:
