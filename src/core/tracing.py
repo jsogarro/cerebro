@@ -29,6 +29,7 @@ import hashlib
 import threading
 from collections.abc import Generator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -50,6 +51,18 @@ logger = get_logger(__name__)
 # Cap on the redacted query text stored as trace input. Traces are for
 # debugging, not full-fidelity capture; a bounded prefix keeps payloads small.
 _MAX_TRACE_INPUT_CHARS = 500
+_routing_trace_id: ContextVar[str | None] = ContextVar("routing_trace_id", default=None)
+
+
+@contextmanager
+def run_trace_scope(run_id: str) -> Generator[None, None, None]:
+    """Correlate routing observations with the governed calls of this run."""
+    token = _routing_trace_id.set(run_trace_id(run_id))
+    try:
+        yield
+    finally:
+        _routing_trace_id.reset(token)
+
 
 # Lazy singleton client + guard. The lock prevents a double-init race when
 # concurrent tasks call get_langfuse_client() before the singleton is set.
@@ -160,8 +173,8 @@ def trace_masr_routing(
 ) -> Generator[LangfuseSpan | None, None, None]:
     """Trace a MASR routing decision as a root ``span`` observation.
 
-    The observation's ``trace_id`` is derived deterministically from ``query_id``
-    so traces correlate with query-execution logs. The raw query is NEVER sent:
+    A run scope supplies the governed generation's trace ID. Standalone routing
+    derives its trace ID from the query ID. The raw query is NEVER sent:
     a PII-redacted, length-capped prefix is used as the observation input.
 
     Contract:
@@ -187,7 +200,7 @@ def trace_masr_routing(
 
     observation: LangfuseSpan | None = None
     try:
-        trace_id = client.create_trace_id(seed=query_id)
+        trace_id = _routing_trace_id.get() or client.create_trace_id(seed=query_id)
         redacted_input = redact_pii(query)[:_MAX_TRACE_INPUT_CHARS]
         observation = client.start_observation(  # type: ignore[assignment]
             trace_context={"trace_id": trace_id},

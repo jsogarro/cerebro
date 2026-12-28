@@ -24,6 +24,7 @@ A capturing spy stands in for the Langfuse client so no server is required.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -159,6 +160,35 @@ class TestEnabledEmitsObservations:
         assert kwargs["metadata"]["strategy_override"] == "quality_focused"
         # Observation ended in the finally block.
         routing.end.assert_called_once()
+
+    @pytest.mark.parametrize("raise_inside", [False, True])
+    def test_seed_scope_restores_previous_seed(
+        self, spy_client, monkeypatch, raise_inside
+    ):
+        _patch_enabled(monkeypatch, True)
+        client, _, _ = spy_client
+        monkeypatch.setattr(tracing, "get_langfuse_client", lambda: client)
+
+        def observe():
+            with trace_masr_routing("query", "text"):
+                pass
+            return client.start_observation.call_args.kwargs["trace_context"][
+                "trace_id"
+            ]
+
+        with tracing.run_trace_scope("outer"):
+            outer = observe()
+            exit_check = (
+                pytest.raises(ValueError, match="routing failed")
+                if raise_inside
+                else nullcontext()
+            )
+            with exit_check, tracing.run_trace_scope("inner"):
+                assert observe() == tracing.run_trace_id("inner")
+                if raise_inside:
+                    raise ValueError("routing failed")
+            assert observe() == outer == tracing.run_trace_id("outer")
+        assert observe() == "trace-id-abc"
 
     def test_raw_query_is_redacted_and_capped(self, spy_client, monkeypatch):
         _patch_enabled(monkeypatch, True)

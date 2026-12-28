@@ -359,7 +359,9 @@ class ExecutionPlanTopologyExecutor:
         run_id = str(
             task.context.get("run_id") or plan.run_id or plan.execution_plan_id
         )
-        with trace_run_span(run_id=run_id):
+        with trace_run_span(
+            run_id=run_id, workflow_attempt=task.context.get("workflow_attempt", 1)
+        ):
             return await self._execute_admitted(plan, task, run_id)
 
     async def _execute_admitted(

@@ -17,9 +17,11 @@ import functools
 import os
 import re
 import threading
+import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from typing import Any, Final, ParamSpec, TypeVar
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Final, ParamSpec, TypeVar
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -51,6 +53,12 @@ from src.core.contracts.redaction import (
 )
 from src.core.pii_redactor import redact_pii
 from src.core.secret_settings import configured_secret_values
+
+if TYPE_CHECKING:
+    from opentelemetry.sdk.logs import LoggerProvider
+    from opentelemetry.sdk.logs.export import LogRecordExporter
+
+    from src.core.contracts.outcomes import EvaluationResult
 
 logger = get_logger(__name__)
 
@@ -110,14 +118,21 @@ _URL_ATTRIBUTE_KEYS: Final[frozenset[str]] = frozenset(
     {"url.full", "http.url", "http.target"}
 )
 
-# Private module-level owner state, guarded by _otel_lock.
+
+@dataclass
+class _ProviderState:
+    traces: TracerProvider | None = None
+    logs: LoggerProvider | None = None
+    original_httpx_sends: tuple[
+        Callable[..., Any] | None, Callable[..., Any] | None
+    ] = (None, None)
+
+
+# Lifespan initializes and detaches both private providers under the same lock.
 _otel_lock = threading.Lock()
-_tracer_provider: TracerProvider | None = None
+_providers = _ProviderState()
 _instrumented_apps: list[Any] = []
 _instrumented_sa_listeners: list[tuple[Any, str, Callable[..., Any]]] = []
-_httpx_instrumented = False
-_orig_httpx_sync_send: Callable[..., Any] | None = None
-_orig_httpx_async_send: Callable[..., Any] | None = None
 
 
 def _read_settings() -> Any | None:
@@ -480,19 +495,17 @@ def _httpx_span_attributes(request: httpx.Request) -> dict[str, Any]:
 
 
 def _instrument_httpx() -> None:
-    global _httpx_instrumented, _orig_httpx_sync_send, _orig_httpx_async_send
-    if _httpx_instrumented:
+    if _providers.original_httpx_sends[0] is not None:
         return
 
     orig_sync = httpx.Client.send
     orig_async = httpx.AsyncClient.send
-    _orig_httpx_sync_send = orig_sync
-    _orig_httpx_async_send = orig_async
+    _providers.original_httpx_sends = (orig_sync, orig_async)
 
     def traced_sync_send(
         self: httpx.Client, request: httpx.Request, *args: Any, **kwargs: Any
     ) -> httpx.Response:
-        provider = _tracer_provider
+        provider = _providers.traces
         if provider is None or otel_context.get_value(_SUPPRESS_INSTRUMENTATION_KEY):
             return orig_sync(self, request, *args, **kwargs)
         tracer = provider.get_tracer("cerebro.httpx", schema_url=SEMCONV_SCHEMA_URL)
@@ -519,7 +532,7 @@ def _instrument_httpx() -> None:
     async def traced_async_send(
         self: httpx.AsyncClient, request: httpx.Request, *args: Any, **kwargs: Any
     ) -> httpx.Response:
-        provider = _tracer_provider
+        provider = _providers.traces
         if provider is None or otel_context.get_value(_SUPPRESS_INSTRUMENTATION_KEY):
             return await orig_async(self, request, *args, **kwargs)
         tracer = provider.get_tracer("cerebro.httpx", schema_url=SEMCONV_SCHEMA_URL)
@@ -545,7 +558,6 @@ def _instrument_httpx() -> None:
 
     httpx.Client.send = traced_sync_send  # type: ignore[method-assign]
     httpx.AsyncClient.send = traced_async_send  # type: ignore[method-assign]
-    _httpx_instrumented = True
 
 
 def _uninstrument_all(
@@ -580,26 +592,74 @@ def _uninstrument_all(
         httpx.AsyncClient.send = orig_async  # type: ignore[method-assign]
 
 
+def _create_logger_provider(
+    resource: Resource, endpoint: str | None, exporter: LogRecordExporter | None
+) -> LoggerProvider:
+    from opentelemetry.sdk.logs import LoggerProvider
+    from opentelemetry.sdk.logs.export import (
+        BatchLogRecordProcessor,
+        SimpleLogRecordProcessor,
+    )
+
+    provider = LoggerProvider(resource=resource, shutdown_on_exit=False)
+    if exporter is not None:
+        provider.add_log_record_processor(SimpleLogRecordProcessor(exporter))
+    elif endpoint and endpoint.strip():
+        from opentelemetry.exporter.otlp.proto.http.log_exporter import OTLPLogExporter
+
+        base = normalize_otlp_traces_endpoint(endpoint).removesuffix("/v1/traces")
+        try:
+            otlp_exporter = OTLPLogExporter(endpoint=f"{base}/v1/logs", timeout=5.0)
+            provider.add_log_record_processor(BatchLogRecordProcessor(otlp_exporter))
+        except (ValueError, OSError) as exc:
+            logger.warning(
+                "otel_log_exporter_init_failed", error_type=type(exc).__name__
+            )
+    return provider
+
+
+def emit_evaluation_result(result: EvaluationResult) -> None:
+    """Mirror the committed verdict using only its scalar telemetry fields."""
+    provider = _providers.logs
+    if provider is None:
+        return
+    attributes: dict[str, str | bool | float] = {
+        "gen_ai.evaluation.name": result.dimension,
+        "gen_ai.evaluation.score.label": result.status.value,
+        "cerebro.run_id": result.run_id,
+        "gen_ai.conversation.id": result.run_id,
+        "cerebro.evaluator.id": result.evaluator_id,
+        "cerebro.evaluator.version": result.evaluator_version,
+        "cerebro.evaluation.deterministic": result.deterministic,
+    }
+    if result.score is not None:
+        attributes["gen_ai.evaluation.score.value"] = result.score
+    if result.status in ("error", "abstained") and result.error_code is not None:
+        attributes["error.type"] = result.error_code
+    provider.get_logger("cerebro.genai", schema_url=GENAI_SEMCONV_SCHEMA_URL).emit(
+        event_name="gen_ai.evaluation.result", attributes=attributes
+    )
+
+
 def init_otel(
     *,
     app: Any | None = None,
     engines: Sequence[Any] = (),
     span_exporter: SpanExporter | None = None,
+    log_exporter: LogRecordExporter | None = None,
     secret_values_provider: Callable[[], frozenset[str]] | None = None,
     force_enable: bool = False,
 ) -> bool:
-    """Initialize the private OpenTelemetry TracerProvider and instrumentors.
+    """Initialize the private trace and log providers and instrumentors.
 
     Returns False without allocating a provider or touching any instrumentor
     when tracing is disabled.
     """
-    global _tracer_provider
-
     if not force_enable and not is_otel_enabled():
         return False
 
     with _otel_lock:
-        if _tracer_provider is None:
+        if _providers.traces is None:
             settings = _read_settings()
             service_name = (
                 getattr(settings, "OTEL_SERVICE_NAME", "cerebro-api")
@@ -656,9 +716,12 @@ def init_otel(
             if processor is not None:
                 provider.add_span_processor(processor)
 
-            _tracer_provider = provider
+            _providers.logs = _create_logger_provider(
+                provider.resource, endpoint, log_exporter
+            )
+            _providers.traces = provider
 
-        active_provider = _tracer_provider
+        active_provider = _providers.traces
         if app is not None:
             _instrument_fastapi_app(app, active_provider)
         for engine in engines:
@@ -669,25 +732,18 @@ def init_otel(
 
 
 def shutdown_otel(*, timeout_seconds: float = 5.0) -> None:
-    """Uninstrument targets and shut down the private TracerProvider with a bound."""
-    global _tracer_provider, _httpx_instrumented
-    global _orig_httpx_sync_send, _orig_httpx_async_send
-
+    """Uninstrument targets and shut down both providers within one deadline."""
     with _otel_lock:
-        provider = _tracer_provider
+        provider = _providers.traces
         apps = list(_instrumented_apps)
         sa_listeners = list(_instrumented_sa_listeners)
-        restore_httpx = (
-            (_orig_httpx_sync_send, _orig_httpx_async_send)
-            if _httpx_instrumented
-            else (None, None)
-        )
-        _tracer_provider = None
+        restore_httpx = _providers.original_httpx_sends
+        log_provider = _providers.logs
+        _providers.logs = None
+        _providers.traces = None
         _instrumented_apps.clear()
         _instrumented_sa_listeners.clear()
-        _httpx_instrumented = False
-        _orig_httpx_sync_send = None
-        _orig_httpx_async_send = None
+        _providers.original_httpx_sends = (None, None)
 
     _uninstrument_all(apps, sa_listeners, restore_httpx)
 
@@ -696,22 +752,31 @@ def shutdown_otel(*, timeout_seconds: float = 5.0) -> None:
 
     timeout_millis = max(int(timeout_seconds * 1000), 1)
 
-    def _finish() -> None:
+    def _finish(signal_provider: TracerProvider | LoggerProvider) -> None:
         try:
-            provider.force_flush(timeout_millis=timeout_millis)
+            signal_provider.force_flush(timeout_millis=timeout_millis)
         except Exception as exc:
             logger.warning("otel_force_flush_failed", error_type=type(exc).__name__)
         try:
-            provider.shutdown()
+            signal_provider.shutdown()
         except Exception as exc:
             logger.warning(
                 "otel_provider_shutdown_failed", error_type=type(exc).__name__
             )
 
-    worker = threading.Thread(target=_finish, name="otel-shutdown", daemon=True)
-    worker.start()
-    worker.join(timeout=timeout_seconds)
-    if worker.is_alive():
+    deadline = time.monotonic() + timeout_seconds
+    workers = [
+        threading.Thread(
+            target=_finish, args=(owner,), name="otel-shutdown", daemon=True
+        )
+        for owner in (provider, log_provider)
+        if owner is not None
+    ]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=max(0, deadline - time.monotonic()))
+    if any(worker.is_alive() for worker in workers):
         logger.warning("otel_shutdown_timed_out", timeout_seconds=timeout_seconds)
 
 
@@ -722,7 +787,7 @@ def reset_otel_state() -> None:
 
 def get_otel_tracer_provider() -> TracerProvider | None:
     """Return the active private TracerProvider, or None when tracing is off."""
-    return _tracer_provider
+    return _providers.traces
 
 
 def get_otel_tracer(
@@ -731,7 +796,7 @@ def get_otel_tracer(
     schema_url: str | None = None,
 ) -> Tracer | None:
     """Return a Tracer from the private provider, or None when tracing is off."""
-    provider = _tracer_provider
+    provider = _providers.traces
     if provider is None:
         return None
     return provider.get_tracer(name, schema_url=schema_url)
@@ -788,6 +853,21 @@ def _managed_span(
                 logger.warning(
                     "otel_context_detach_failed", error_type=type(exc).__name__
                 )
+
+
+@contextmanager
+def trace_plan_span(run_id: str) -> Iterator[trace.Span | None]:
+    """Trace the routing decision that proposes a run's plan."""
+    with _managed_span(
+        "plan",
+        kind=SpanKind.INTERNAL,
+        attributes={
+            "gen_ai.operation.name": "plan",
+            "gen_ai.conversation.id": run_id,
+            "cerebro.run_id": run_id,
+        },
+    ) as span:
+        yield span
 
 
 @contextmanager
@@ -957,7 +1037,7 @@ def traced_tool_invocation(
 
     @functools.wraps(func)
     async def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
-        if _tracer_provider is None:
+        if _providers.traces is None:
             return await func(*args, **kwargs)
         tool_name = str(kwargs.get("tool_name", "unknown"))
         run_id = str(kwargs.get("run_id", ""))
@@ -991,6 +1071,7 @@ __all__ = [
     "GENAI_SEMCONV_SCHEMA_URL",
     "SEMCONV_SCHEMA_URL",
     "SanitizingSpanProcessor",
+    "emit_evaluation_result",
     "get_otel_tracer",
     "get_otel_tracer_provider",
     "init_otel",
@@ -1000,6 +1081,7 @@ __all__ = [
     "record_tool_span_outcome",
     "reset_otel_state",
     "shutdown_otel",
+    "trace_plan_span",
     "trace_provider_span",
     "trace_run_span",
     "trace_tool_span",
