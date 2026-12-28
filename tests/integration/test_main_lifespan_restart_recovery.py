@@ -503,9 +503,15 @@ async def test_lifespan_mirrors_committed_evaluation_when_otel_initializes(
     from src.repositories.evaluation_result_repository import EvaluationResultRepository
 
     logs = InMemoryLogRecordExporter()
-    # Without a citation corpus the registry holds a single evaluator.
-    monkeypatch.setattr(main.settings, "CITATION_CORPUS", None)
-    monkeypatch.setattr(main.settings, "CITATION_CORPUS_SHA256", None)
+    # Without a citation corpus or claim fixtures the registry holds a single
+    # evaluator.
+    for name in (
+        "CITATION_CORPUS",
+        "CITATION_CORPUS_SHA256",
+        "CLAIM_SUPPORT_FIXTURE_MANIFEST",
+        "CLAIM_SUPPORT_FIXTURE_MANIFEST_SHA256",
+    ):
+        monkeypatch.setattr(main.settings, name, None)
     monkeypatch.setattr(main.settings, "ENABLE_TRACING", mode != "tracing_off")
     monkeypatch.setenv(
         "OTEL_SDK_DISABLED", "true" if mode == "sdk_disabled" else "false"
