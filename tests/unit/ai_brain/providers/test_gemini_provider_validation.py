@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
+from functools import partial
 from typing import Any
 
+import httpx
 import pytest
 
 from src.ai_brain.config.model_config_manager import ModelConfigManager
@@ -11,6 +14,45 @@ from src.ai_brain.providers.base_provider import ModelRequest
 from src.ai_brain.providers.gemini_provider import GeminiProvider
 from src.services import gemini_service as gemini_service_module
 from src.services.gemini_service import GeminiResult
+
+
+@pytest.mark.parametrize("model", ["gemini-2.5-flash", "gemini-pro"])
+@pytest.mark.parametrize(("temperature", "top_p"), [(None, None), (0.1, 0.4)])
+async def test_gemini_sampling_on_the_wire(monkeypatch, model, temperature, top_p):
+    configs = []
+
+    def capture(request):
+        configs.append(json.loads(request.content)["generationConfig"])
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {"role": "model", "parts": [{"text": "ok"}]},
+                        "finishReason": "STOP",
+                    }
+                ]
+            },
+        )
+
+    monkeypatch.setattr(
+        gemini_service_module,
+        "ChatGoogleGenerativeAI",
+        partial(
+            gemini_service_module.ChatGoogleGenerativeAI,
+            client_args={"transport": httpx.MockTransport(capture)},
+        ),
+    )
+    provider = GeminiProvider({"api_key": "test-key"})
+    response = await provider.generate(
+        ModelRequest(prompt="p", temperature=temperature, top_p=top_p), model
+    )
+    assert response.success, response.error_message
+    (config,) = configs
+    if model == "gemini-2.5-flash" or temperature is None:
+        assert "temperature" not in config and "topP" not in config
+    else:
+        assert (config["temperature"], config["topP"]) == (temperature, top_p)
 
 
 def _make_provider(

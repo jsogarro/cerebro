@@ -6,13 +6,17 @@ Enables access to Claude, Llama, DeepSeek, Gemini, and other models through a si
 integration point with graceful fallback to GeminiService when unavailable.
 """
 
+import asyncio
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urljoin
 
 import httpx
 from structlog import get_logger
+
+from src.core.contracts.generation import is_judge_model
 
 from .base_provider import (
     BaseProvider,
@@ -54,6 +58,8 @@ class OpenRouterProvider(BaseProvider):
     - OpenAI-compatible HTTP interface
     - Dynamic model configuration support
     """
+
+    strict_generation_supported = True
 
     def __init__(
         self,
@@ -274,13 +280,13 @@ class OpenRouterProvider(BaseProvider):
         Returns:
             OpenRouter model ID string
         """
-        if tier and tier in self.tier_mapping:
-            return str(self.tier_mapping[tier])
-        # Default to balanced tier
-        default_model: str = str(
-            self.tier_mapping.get("balanced", "anthropic/claude-sonnet-4.6")
+        default_model = "anthropic/claude-sonnet-4.6"
+        model = str(
+            self.tier_mapping.get(
+                tier, self.tier_mapping.get("balanced", default_model)
+            )
         )
-        return default_model
+        return default_model if is_judge_model(model) else model
 
     def resolve_model_name(
         self, request: ModelRequest, model_name: str | None = None
@@ -326,6 +332,11 @@ class OpenRouterProvider(BaseProvider):
             model_response = self._process_api_response(
                 response_data, request, selected_model, start_time
             )
+            if request.generation_strict:
+                upstream, cache_hit = await self._generation_evidence(response_data)
+                model_response.metadata.update(
+                    upstream_provider=upstream, upstream_cache_hit=cache_hit
+                )
 
             return await self._postprocess_response(model_response, request)
 
@@ -363,12 +374,19 @@ class OpenRouterProvider(BaseProvider):
             "model": model_name,
             "messages": messages,
             "max_tokens": request.max_tokens,
-            "temperature": request.temperature,
-            "top_p": request.top_p,
+            **request.sampling_params(),
         }
 
         if request.top_k is not None:
             payload["top_k"] = request.top_k
+        if request.seed is not None:
+            payload["seed"] = request.seed
+        if request.reasoning_effort is not None:
+            payload["reasoning_effort"] = request.reasoning_effort
+        if request.include_usage:
+            payload["usage"] = {"include": True}
+        if request.generation_strict:
+            payload["provider"] = {"require_parameters": True}
 
         # Add response_format if specified (structured output support)
         # Prefer metadata["response_format"] for OpenAI-compatible dict format
@@ -376,6 +394,34 @@ class OpenRouterProvider(BaseProvider):
             payload["response_format"] = request.metadata["response_format"]
 
         return payload
+
+    async def _generation_evidence(
+        self, chat: dict[str, Any]
+    ) -> tuple[str | None, bool | None]:
+        generation_id = chat.get("id")
+        if isinstance(generation_id, str) and generation_id and self.client is not None:
+            for attempt in range(2):
+                if attempt:
+                    await asyncio.sleep(0.5)
+                try:
+                    response = await self.client.get(
+                        urljoin(self.api_endpoint, "../generation"),
+                        params={"id": generation_id},
+                        headers={"Authorization": f"Bearer {self.api_key}"},
+                    )
+                    response.raise_for_status()
+                    body = response.json()
+                except (httpx.HTTPError, ValueError):
+                    continue
+                record = body.get("data") if isinstance(body, dict) else None
+                if isinstance(record, dict) and record:
+                    cache_hit = (
+                        record["response_cache_source_id"] is not None
+                        if "response_cache_source_id" in record
+                        else None
+                    )
+                    return record.get("provider_name"), cache_hit
+        return chat.get("provider"), None
 
     async def _make_api_request(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Make HTTP request to OpenRouter API.
@@ -450,6 +496,19 @@ class OpenRouterProvider(BaseProvider):
         # Extract token usage
         raw_usage = response_data.get("usage")
         usage = raw_usage if isinstance(raw_usage, dict) else {}
+        metadata = {
+            "model_observed": response_data.get("model"),
+            "generation_id": response_data.get("id"),
+        }
+        if usage.get("cost") is not None:
+            metadata["provider_cost_usd"] = usage["cost"]
+        for details_key, token_key in (
+            ("completion_tokens_details", "reasoning_tokens"),
+            ("prompt_tokens_details", "cached_tokens"),
+        ):
+            details = usage.get(details_key)
+            if isinstance(details, dict) and details.get(token_key) is not None:
+                metadata[token_key] = details[token_key]
         reported_usage = resolve_reported_usage(
             usage.get("prompt_tokens"),
             usage.get("completion_tokens"),
@@ -483,6 +542,7 @@ class OpenRouterProvider(BaseProvider):
                 success=False,
                 error_message="OpenRouter error: empty_response",
                 error_type="empty_response",
+                metadata=metadata,
                 cost_estimate=cost,
                 finish_reason=finish_reason,
             )
@@ -502,6 +562,7 @@ class OpenRouterProvider(BaseProvider):
             latency_ms=latency_ms,
             processing_time_ms=latency_ms,
             confidence_score=confidence,
+            metadata=metadata,
             success=True,
             cost_estimate=cost,
             finish_reason=finish_reason,

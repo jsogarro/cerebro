@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
-from typing import TYPE_CHECKING, Any, Optional, TypeGuard
+from typing import TYPE_CHECKING, Any, ClassVar, Optional, TypeGuard
 
 import httpx
 import yaml  # type: ignore[import-untyped]
@@ -205,8 +205,8 @@ class ModelRequest:
 
     # Generation parameters
     max_tokens: int = 1000
-    temperature: float = 0.7
-    top_p: float = 0.9
+    temperature: float | None = 0.7
+    top_p: float | None = 0.9
     top_k: int | None = None
 
     # Response configuration
@@ -228,6 +228,18 @@ class ModelRequest:
     domain: str | None = None
     complexity_score: float = 0.5
     metadata: dict[str, Any] = field(default_factory=dict)
+    seed: int | None = None
+    generation_strict: bool = False
+    cache_bypass: bool = False
+    reasoning_effort: str | None = None
+    include_usage: bool = False
+
+    def sampling_params(self) -> dict[str, float]:
+        return {
+            key: value
+            for key, value in (("temperature", self.temperature), ("top_p", self.top_p))
+            if value is not None
+        }
 
 
 @dataclass
@@ -276,6 +288,8 @@ class ModelResponse:
     # Additional metadata
     finish_reason: str = "completed"  # completed, length, stop, error
     metadata: dict[str, Any] = field(default_factory=dict)
+    # The router refused every candidate before dispatch.
+    request_unsent: bool = False
 
 
 @dataclass
@@ -317,6 +331,8 @@ class BaseProvider(ABC):
 
     Now supports dynamic model configuration loading from the ModelConfigManager.
     """
+
+    strict_generation_supported: ClassVar[bool] = False
 
     def __init__(
         self,
@@ -691,7 +707,7 @@ class BaseProvider(ABC):
         if request.max_tokens <= 0:
             return False
 
-        return not (request.temperature < 0 or request.temperature > 2)
+        return request.temperature is None or 0 <= request.temperature <= 2
 
     def get_metrics(self) -> dict[str, Any]:
         """Get provider performance metrics."""

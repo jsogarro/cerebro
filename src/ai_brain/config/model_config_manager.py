@@ -188,19 +188,12 @@ class ModelConfigManager:
         merged_config = self._merge_configurations(base_config, env_config)
         validated_config = ModelConfiguration(**merged_config)
 
-        enabled_models = validated_config.get_enabled_models()
-        if not enabled_models:
+        if not validated_config.get_enabled_models():
             raise ValueError("Model catalog must enable at least one model")
 
-        enabled_providers = validated_config.get_enabled_providers()
-        routable_models = [
-            name
-            for name, spec in enabled_models.items()
-            if spec.provider in enabled_providers
-        ]
-        if not routable_models:
+        if not validated_config.get_routable_workers():
             raise ValueError(
-                "Model catalog must have at least one enabled model on an enabled provider"
+                "Model catalog must contain at least one enabled routable model"
             )
 
         catalog_hash = compute_catalog_hash(validated_config)

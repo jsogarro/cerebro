@@ -12,8 +12,22 @@ from pydantic import Field, model_validator
 
 from .base import ContractModel
 
+GENERATION_OVERRIDE_CONTEXT_KEY: Final[str] = "generation_override"
+
+JUDGE_MODEL_SLUGS: Final = frozenset({"openai/gpt-5.4-mini", "x-ai/grok-4.3"})
 # Model-family prefixes (``slug.split("/")[0]``) of every judge-side slug.
 JUDGE_SIDE_FAMILIES: Final[frozenset[str]] = frozenset({"openai", "x-ai"})
+GENERATION_POLICY_UNSUPPORTED: Final = "generation_policy_unsupported"
+
+
+def is_judge_model(model: str) -> bool:
+    """Compare the base model ID independently of OpenRouter routing modifiers."""
+    slug = model.strip().lower().removeprefix("openrouter/").removeprefix("openrouter:")
+    return slug.partition(":")[0] in JUDGE_MODEL_SLUGS
+
+
+class GenerationPolicyUnsupportedError(RuntimeError):
+    """The selected provider cannot enforce the requested generation policy."""
 
 
 class GenerationPolicy(ContractModel):

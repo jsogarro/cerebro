@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from enum import StrEnum
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from pydantic.errors import PydanticUserError
 
@@ -42,6 +42,15 @@ from src.core.budget import (
 from src.core.capabilities import (
     CAPABILITY_GRANTS_CONTEXT_KEY,
     PINNED_VERSIONS_CONTEXT_KEY,
+)
+from src.core.contracts.generation import (
+    GENERATION_OVERRIDE_CONTEXT_KEY,
+    GENERATION_POLICY_UNSUPPORTED,
+    WORKER_POLICY,
+    GenerationOverride,
+    GenerationPolicy,
+    GenerationPolicyUnsupportedError,
+    resolve_policy,
 )
 from src.core.contracts.pinning import PinnedComponentKind, PinnedVersions
 from src.core.tools import (
@@ -70,6 +79,7 @@ from src.services.prompts.agent_prompts import (
 
 if TYPE_CHECKING:
     from src.ai_brain.memory import ProceduralMemoryManager
+    from src.ai_brain.providers import ModelRequest
 
 
 MAX_TOOL_MODEL_TURNS: Final[int] = 2
@@ -254,6 +264,7 @@ class LLMWorkerAgentBase(BaseAgent):
     """Execute/validate scaffolding for prompt-driven LLM worker agents."""
 
     agent_type: str = "llm_worker"
+    generation_policy: ClassVar[GenerationPolicy] = WORKER_POLICY
     upstream_input: UpstreamInput = UpstreamInput.NONE
     # Procedural memory manager (injected externally, None = no memory)
     procedural_memory: "ProceduralMemoryManager | None" = None
@@ -266,6 +277,48 @@ class LLMWorkerAgentBase(BaseAgent):
     def _build_prompt(self, query: str, task: AgentTask) -> str:
         """Return the agent-specific prompt. Overridden by each agent."""
         raise NotImplementedError
+
+    def _generation_params(self, task: AgentTask | None) -> GenerationPolicy:
+        override = task.context.get(GENERATION_OVERRIDE_CONTEXT_KEY) if task else None
+        return resolve_policy(
+            self.generation_policy,
+            GenerationOverride.model_validate(override)
+            if override is not None
+            else None,
+        )
+
+    @staticmethod
+    def _generation_request(
+        prompt: str,
+        task: AgentTask | None,
+        policy: GenerationPolicy,
+        max_tokens: int,
+        metadata: dict[str, Any],
+    ) -> "ModelRequest":
+        from src.ai_brain.providers import ModelRequest
+
+        return ModelRequest(
+            prompt=prompt,
+            metadata=metadata,
+            complexity_score=task.input_data.get("complexity_score", 0.5)
+            if task
+            else 0.5,
+            max_tokens=max_tokens,
+            temperature=policy.temperature,
+            top_p=policy.top_p,
+            seed=policy.seed,
+            reasoning_effort=policy.reasoning_effort,
+            include_usage=policy.include_usage,
+            generation_strict=policy.strict,
+            cache_bypass=policy.bypass_cache,
+        )
+
+    def _gemini_for_fallback(self, policy: GenerationPolicy) -> Any:
+        if policy.strict:
+            raise GenerationPolicyUnsupportedError(
+                "Gemini fallback cannot enforce strict generation"
+            )
+        return self._ensure_gemini_service()
 
     def _ensure_gemini_service(self) -> Any:
         """Lazily obtain a Gemini service when one was not injected.
@@ -620,6 +673,14 @@ class LLMWorkerAgentBase(BaseAgent):
         ``BudgetExceededError`` before the provider is contacted.
         """
         result = await self._route_call(route, request, task, routing_decision)
+        if (
+            getattr(result.response, "error_type", None)
+            == GENERATION_POLICY_UNSUPPORTED
+            and not route.fail_closed
+        ):
+            raise GenerationPolicyUnsupportedError(
+                result.error or GENERATION_POLICY_UNSUPPORTED
+            )
         return result.response
 
     def _call_price(
@@ -775,19 +836,18 @@ class LLMWorkerAgentBase(BaseAgent):
         self, prompt: str, task: AgentTask
     ) -> tuple[str | None, float]:
         """Dispatch an already-assembled prompt through the resolved route."""
+        policy = self._generation_params(task)
         route = self._select_generation_route(task)
         if route is None:
-            return await self._generate_with_gemini(prompt, task)
+            return await self._generate_with_gemini(prompt, task, policy)
 
         try:
-            from src.ai_brain.providers import ModelRequest
-
-            request = ModelRequest(
-                prompt=prompt,
-                max_tokens=2000,
-                temperature=0.7,
-                complexity_score=task.input_data.get("complexity_score", 0.5),
-                metadata={"tier": self._determine_tier(task)},
+            request = self._generation_request(
+                prompt,
+                task,
+                policy,
+                policy.max_tokens or 2000,
+                {"tier": self._determine_tier(task)},
             )
 
             result = await self._route_call(
@@ -840,10 +900,13 @@ class LLMWorkerAgentBase(BaseAgent):
             )
 
         # Fallback to GeminiService (legacy route only; plan routes raised above)
-        return await self._generate_with_gemini(prompt, task)
+        return await self._generate_with_gemini(prompt, task, policy)
 
     async def _generate_with_gemini(
-        self, prompt: str, task: AgentTask | None = None
+        self,
+        prompt: str,
+        task: AgentTask | None = None,
+        policy: GenerationPolicy | None = None,
     ) -> tuple[str | None, float]:
         """Generate content using GeminiService (current default path).
 
@@ -857,7 +920,7 @@ class LLMWorkerAgentBase(BaseAgent):
         Returns:
             Tuple of (content, confidence_score). Content is None on failure.
         """
-        gemini = self._ensure_gemini_service()
+        gemini = self._gemini_for_fallback(policy or self._generation_params(task))
         if gemini is None:
             fallback_marker = _LOCAL_FALLBACK_USED.get()
             if fallback_marker is not None:
@@ -954,10 +1017,12 @@ class LLMWorkerAgentBase(BaseAgent):
         """
         self.last_structured_truncated = False
 
+        policy = self._generation_params(task)
+        max_tokens = policy.max_tokens or max_tokens
         prompt = self._with_brief(prompt, task)
         route = self._select_generation_route(task)
         if route is None:
-            gemini = self._ensure_gemini_service()
+            gemini = self._gemini_for_fallback(policy)
             if gemini is None:
                 raise ValueError("No language model configured")
             return await gemini.generate_structured_content(
@@ -970,8 +1035,6 @@ class LLMWorkerAgentBase(BaseAgent):
 
         # Route through the resolved provider (JSON mode)
         try:
-            from src.ai_brain.providers import ModelRequest
-
             # Embed JSON schema in the prompt (broadest model support)
             schema_instructions = self._build_json_schema_instructions(schema)
             enhanced_prompt = f"{prompt}\n\n{schema_instructions}"
@@ -991,14 +1054,8 @@ class LLMWorkerAgentBase(BaseAgent):
                 },  # OpenAI-compatible JSON mode
             }
 
-            request = ModelRequest(
-                prompt=enhanced_prompt,
-                max_tokens=max_tokens,
-                temperature=0.7,
-                complexity_score=task.input_data.get("complexity_score", 0.5)
-                if task
-                else 0.5,
-                metadata=metadata,
+            request = self._generation_request(
+                enhanced_prompt, task, policy, max_tokens, metadata
             )
 
             response = await self._metered_route_and_generate(
@@ -1046,9 +1103,9 @@ class LLMWorkerAgentBase(BaseAgent):
                         f"structured generation not re-asked on a governed route: "
                         f"{retry_reason}"
                     )
-                # Retry ONCE with doubled max_tokens (capped at 8000) if needed
+                # A policy cap also binds the retry.
                 elif needs_retry and max_tokens < 8000:
-                    retry_max_tokens = min(max_tokens * 2, 8000)
+                    retry_max_tokens = policy.max_tokens or min(max_tokens * 2, 8000)
                     self.log_info(
                         "structured_generation_retry",
                         reason=retry_reason,
@@ -1056,14 +1113,8 @@ class LLMWorkerAgentBase(BaseAgent):
                         retry_max_tokens=retry_max_tokens,
                     )
 
-                    retry_request = ModelRequest(
-                        prompt=enhanced_prompt,
-                        max_tokens=retry_max_tokens,
-                        temperature=0.7,
-                        complexity_score=task.input_data.get("complexity_score", 0.5)
-                        if task
-                        else 0.5,
-                        metadata=metadata,
+                    retry_request = self._generation_request(
+                        enhanced_prompt, task, policy, retry_max_tokens, metadata
                     )
 
                     # Pin the retry to the model that produced the first
@@ -1140,6 +1191,7 @@ class LLMWorkerAgentBase(BaseAgent):
                 )
 
         except (
+            GenerationPolicyUnsupportedError,
             PlanProviderUnavailableError,
             BudgetExceededError,
             DeadlineExceededError,
@@ -1170,7 +1222,7 @@ class LLMWorkerAgentBase(BaseAgent):
             )
 
         # Fallback to GeminiService (legacy route only; plan routes raised above)
-        gemini = self._ensure_gemini_service()
+        gemini = self._gemini_for_fallback(policy)
         if gemini is None:
             raise ValueError("No language model configured and OpenRouter failed")
         return await gemini.generate_structured_content(

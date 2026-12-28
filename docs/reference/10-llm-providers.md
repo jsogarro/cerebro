@@ -60,14 +60,14 @@ The lifespan in `src/api/main.py` skips building the service and logs a warning 
 |---|---|---|---|
 | `DeepSeekProvider` | `endpoint` (default `https://api.deepseek.com/v1`), `api_key`, `default_model` (`deepseek-v3`) | `deepseek-v3`, `deepseek-coder`, `deepseek-math` | `max_tokens` up to 8000 |
 | `LlamaProvider` (Ollama) | `endpoint` (default `http://localhost:11434`), `default_model` (`llama3.3:70b`), `keep_alive` (`5m`) | `llama3.3:70b`, `llama3.3:8b`, `codellama:34b` | `max_tokens` up to 4000 |
-| `OpenRouterProvider` | `endpoint`, `api_key`, `tier_mapping` | the slugs in `tier_mapping`; cost table for three slugs | `max_tokens` up to 8000 |
+| `OpenRouterProvider` | `endpoint`, `api_key`, `tier_mapping` | tier-mapped workers and explicitly named OpenRouter models | `max_tokens` up to 8000 |
 | `GeminiProvider` | `api_key` (required; the constructor raises `ValueError` without it), `default_model` (`gemini-2.5-flash`) | `gemini-2.5-flash`, `gemini-pro`, `gemini-pro-vision`, `gemini-ultra` | per-model limits from `model_specs` (`gemini-2.5-flash`: 1,000,000 context / 65,536 `max_tokens`; legacy models: 100,000 / 8,000) |
 
 Behaviour specific to each provider:
 
 - `LlamaProvider` lists the models Ollama has (`/api/tags`) before a request and pulls a missing model through `/api/pull`.
 - `OpenRouterProvider` picks the model from `request.metadata["tier"]` through `tier_mapping` when no model name is given, and falls back to the `balanced` tier. Plan-backed calls always name a model.
-- `DeepSeekProvider` and `LlamaProvider` return `Unsupported model: ...` for any model name outside their table; only `OpenRouterProvider` accepts the slugs in its tier mapping. A plan-backed route that names a model must name one the provider lists.
+- `DeepSeekProvider` and `LlamaProvider` return `Unsupported model: ...` for a model outside their tables. OpenRouter accepts an explicit model slug. A governed call requires a published price for that slug.
 - `GeminiProvider` starts with an empty `supported_models` list and populates it on the first `generate` call through `ensure_configuration_loaded()` (`BaseProvider.load_configuration`), loading enabled Gemini models from `ModelConfigManager` when attached or falling back to its legacy `model_specs` table (`gemini-2.5-flash`, `gemini-pro`, `gemini-pro-vision`, `gemini-ultra`). Because `ModelRouter` constructs providers from `provider_config` alone without passing a `ModelConfigManager` (`model_router.py:113`), plan-backed routes validate Gemini model names against that legacy `model_specs` list rather than the startup YAML catalogue. When `GeminiService` is available it delegates generation there with `record_metrics=False` (so responses that reach `_postprocess_response` are recorded once, while validation rejections, unsupported-model rejections and SDK exceptions return `_create_error_response` without recording metrics) and passes a `GeminiGenerationOptions` carrying the validated requested `model_name`, `max_output_tokens` (capped to the model's `max_output_tokens`), `temperature`, `top_p` and `top_k`.
 - `DeepSeekProvider`, `LlamaProvider`, `OpenRouterProvider` and `GeminiProvider` load their model tables on the first request. Because `ModelRouter` instantiates providers with `provider_config` only (no `ModelConfigManager`), they use the legacy tables in each class, which hold the context windows and per-1k-token costs used for cost estimates. Separately, application startup loads `configs/models/base.yaml` merged with `configs/models/{ENVIRONMENT}.yaml` through `ConfigurationIntegrationService` and `ModelConfigManager` with zero provider network calls, pinning a SHA-256 `catalog_hash` onto `MASRouter` and supporting atomic runtime reloads via `MASRouter.reload_configuration(...)`.
 
@@ -80,10 +80,20 @@ Behaviour specific to each provider:
 
    > **Off by default.** With `MULTI_PROVIDER_ROUTING_ENABLED=true`, non-plan worker calls go to a `ModelRouter` that holds an OpenRouter provider, with models picked by tier. It also needs `OPENROUTER_API_KEY`; `OPENROUTER_ENDPOINT` and `OPENROUTER_TIER_MAPPING` set the URL and the tier map.
 
-   When the route returns a failed response or raises, the worker logs a warning and falls back to `GeminiService`.
+   When the route returns a failed response or raises, an ungoverned worker with the default generation policy can fall back to `GeminiService`.
 3. **Default.** With no policy and the flag off, the worker calls `GeminiService` directly (`_generate_with_gemini`, or `generate_structured_content` for structured output).
 
 Request defaults on the router routes are `max_tokens=2000` and `temperature=0.7` for text, and `max_tokens=4000` for structured output with `response_format` set to a JSON object in the request metadata. The request metadata carries the tier from `_determine_tier`. When the task context carries a budget ledger, each routed call reserves its estimated tokens and cost before the provider is contacted and settles afterwards; a call the budget cannot hold raises `BudgetExceededError` first.
+
+### Generation policy
+
+Workers use temperature 0.7 and top-p 0.9 by default. A worker's `generation_policy` applies to text, structured output and the truncation retry. A task can supply a `GenerationOverride` under `GENERATION_OVERRIDE_CONTEXT_KEY` to set a seed, request cache bypass or require strict generation.
+
+OpenRouter sends a configured seed and sets `provider.require_parameters` for strict requests. The router checks the provider before dispatch for both generation and streaming. Generation can try a supporting fallback. An unsupported stream raises `GenerationPolicyUnsupportedError` before its first chunk. Refused plan-backed calls fail with `PlanProviderUnavailableError`. A strict worker raises `GenerationPolicyUnsupportedError` if its legacy route would fall back to Gemini. When every candidate is refused before dispatch, the ledger and journal settle the reservation at zero.
+
+The judge policy requests low reasoning effort, a 3,200-token cap and usage details. It omits temperature and top-p. Explicit OpenRouter routes can reserve calls to `openai/gpt-5.4-mini` and `x-ai/grok-4.3` using `MODEL_PRICING`. General model selection excludes both judge IDs regardless of case, routing suffix or OpenRouter prefix. An OpenRouter tier mapped to either judge uses the default worker model, `anthropic/claude-sonnet-4.6`. A reload requires at least one enabled worker on an enabled provider. A judge-only reload preserves the active catalog and its hash.
+
+OpenRouter records the served model, generation ID and available usage details in response metadata. Settlement uses the published model rate and reported tokens. The provider's own cost is available as `provider_cost_usd`. A strict call with a generation ID looks up the upstream provider and cache source at the generation endpoint, with one retry after 0.5 seconds. An explicit null cache source means a cache miss. Missing evidence leaves the cache state unknown. The request's cache-bypass flag records intent.
 
 ### Slug validation
 
