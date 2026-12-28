@@ -13,7 +13,9 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 ENDPOINT = "http://otel-collector:4318"
-DELIVERY_TIMEOUT = 2400
+# docker-gate may queue each gated call this long before it starts.
+GATE_WAIT = int(os.getenv("DOCKER_GATE_TIMEOUT", "900"))
+DELIVERY_TIMEOUT = 2 * GATE_WAIT + 2400
 
 
 def test_collector_profile_wires_both_signals():
@@ -116,7 +118,8 @@ def test_collector_timeout_tears_down_project(monkeypatch, stalled):
     with pytest.raises(subprocess.TimeoutExpired) as error:
         _check_collector_delivery()
     failed = error.value.cmd
-    project = failed[: failed.index(stalled)]
+    assert failed[0] == "docker-gate"
+    project = failed[1 : failed.index(stalled)]
     teardown, _ = calls[-1]
     assert teardown == [*project, "down", "-v", "--rmi", "local"]
     assert all(timeout is not None and timeout > 0 for _, timeout in calls)
@@ -125,7 +128,7 @@ def test_collector_timeout_tears_down_project(monkeypatch, stalled):
 
 @pytest.mark.skipif(
     os.getenv("CEREBRO_TEST_OTEL_COLLECTOR") != "1",
-    reason="set CEREBRO_TEST_OTEL_COLLECTOR=1 and run under docker-gate for the Docker delivery check",
+    reason="set CEREBRO_TEST_OTEL_COLLECTOR=1 for the Docker delivery check",
 )
 @pytest.mark.timeout(DELIVERY_TIMEOUT)
 def test_collector_receives_both_api_signals():
@@ -134,8 +137,6 @@ def test_collector_receives_both_api_signals():
 
 def _check_collector_delivery():
     run_id = f"otel-probe-{uuid4().hex}"
-    # Run the whole test under docker-gate; gating each call would let a
-    # queued slot exceed the per-call timeouts below.
     command = [
         "docker",
         "compose",
@@ -150,16 +151,19 @@ def _check_collector_delivery():
         "OTEL_EXPORTER_OTLP_ENDPOINT": ENDPOINT,
     }
 
-    def compose(*args, timeout):
+    def compose(*args, timeout, gated=False):
+        # Only calls that start containers take a docker-gate slot; the
+        # deadline covers the gate's wait as well as the work.
+        gate = ["docker-gate"] if gated else []
         return subprocess.run(
-            [*command, *args],
+            [*gate, *command, *args],
             env=env,
             cwd=ROOT,
             check=True,
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT if args[0] == "logs" else None,
-            timeout=timeout,
+            timeout=timeout + GATE_WAIT if gated else timeout,
         ).stdout
 
     emit = """
@@ -187,7 +191,7 @@ finally:
     assert api["environment"]["ENABLE_TRACING"] == "true"
     assert api["environment"]["OTEL_EXPORTER_OTLP_ENDPOINT"] == ENDPOINT
     try:
-        compose("up", "-d", "otel-collector", timeout=300)
+        compose("up", "-d", "otel-collector", timeout=300, gated=True)
         compose(
             "run",
             "--build",
@@ -201,6 +205,7 @@ finally:
             emit,
             run_id,
             timeout=1800,
+            gated=True,
         )
         deadline = time.monotonic() + 30
         while True:
