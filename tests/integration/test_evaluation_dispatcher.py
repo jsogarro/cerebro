@@ -1,5 +1,7 @@
 """``EvaluationDispatcher.evaluate_run`` against real Postgres."""
 
+import asyncio
+import json
 import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -38,6 +40,7 @@ pytestmark = [pytest.mark.integration]
 NOW = datetime(2026, 11, 27, tzinfo=UTC)
 ORG = uuid.UUID("00000000-0000-0000-0000-0000000000aa")
 OTHER_ORG = uuid.UUID("00000000-0000-0000-0000-0000000000bb")
+REDACTABLE_TRIGGERS = ("AKIA" + "A" * 16, "AKIA" + "B" * 16)
 
 
 class _Probe:
@@ -84,13 +87,13 @@ async def factory_fixture(
 
 
 def _dispatcher(
-    factory: async_sessionmaker[AsyncSession], *evaluators: _Probe
+    factory: async_sessionmaker[AsyncSession], *evaluators: _Probe, **kwargs: Any
 ) -> EvaluationDispatcher:
     registry = EvaluatorRegistry()
     for evaluator in evaluators:
         registry.register(evaluator)
     return EvaluationDispatcher(
-        session_factory=factory, registry=registry, clock=lambda: NOW
+        session_factory=factory, registry=registry, clock=lambda: NOW, **kwargs
     )
 
 
@@ -212,6 +215,45 @@ async def test_an_errored_evaluator_is_retried_and_the_success_supersedes_the_er
     latest = await _rows(factory, latest_only=True)
     assert sorted(r.status for r in history) == ["error", "passed"]
     assert [r.status for r in latest] == ["passed"]
+
+
+async def test_automatic_delivery_accepts_an_evaluator_result_id_with_request_prefix(
+    factory,
+):
+    from src.api.services.evaluation_outbox_handler import EvaluationOutboxHandler
+    from src.models.db.run_event import AgentRunEventOutbox
+
+    probe = _Probe(
+        behaviour=lambda p, ctx: [p.result(ctx, evaluation_result_id="request:custom")]
+    )
+    registry = EvaluatorRegistry()
+    registry.register(probe)
+    handler = EvaluationOutboxHandler(session_factory=factory, registry=registry)
+    delivery = AgentRunEventOutbox(
+        organization_id=ORG, run_id="run-1", payload={"event_type": "run.succeeded"}
+    )
+    acknowledgments = [await handler(delivery), await handler(delivery)]
+    (row,) = await _rows(factory)
+    assert (row.evaluation_result_id, row.status) == ("request:custom", "passed")
+    assert acknowledgments == [True, True]
+    assert probe.calls == 1
+
+
+async def test_pass_identity_is_independent_of_evaluator_details(factory):
+    from sqlalchemy import select
+
+    from src.models.db.evaluation_result import AgentEvaluationResult
+
+    details = {"0": "a" * 64, "request_id": "supplied by evaluator"}
+    probe = _Probe(behaviour=lambda p, ctx: [p.result(ctx, details=details)])
+    dispatcher = _dispatcher(factory, probe)
+    for request_id in (None, "a" * 64):
+        assert await _run(dispatcher, request_id=request_id) == 1
+        assert await _run(dispatcher, request_id=request_id) == 0
+    assert probe.calls == 2
+    async with factory() as session:
+        values = await session.scalars(select(AgentEvaluationResult.details))
+        assert values.all() == [details, details]
 
 
 async def test_an_evaluator_that_errors_again_adds_no_second_error_row(
@@ -357,3 +399,445 @@ async def test_a_failed_write_is_raised_not_reported_as_nothing_to_record(
 
     with pytest.raises(OperationalError):
         await _run(_dispatcher(factory, _Probe("a")))
+
+
+async def test_hooks_run_after_commit_for_new_rows_only(factory):
+    observations = []
+
+    async def observe(kind, item):
+        visible = {r.evaluation_result_id for r in await _rows(factory)}
+        result = item.result
+        observations.append(
+            (kind, result.evaluator_id, result.evaluation_result_id in visible)
+        )
+
+    def sync_hook(item):
+        return observe("sync", item)
+
+    async def async_hook(item):
+        await observe("async", item)
+
+    dispatcher = _dispatcher(
+        factory, _Probe("a"), _Probe("b"), recorded_hooks=[sync_hook, async_hook]
+    )
+    assert await _run(dispatcher) == 2
+    assert await _run(dispatcher) == 0
+    assert observations == [
+        (kind, name, True) for name in ("a", "b") for kind in ("sync", "async")
+    ]
+
+
+async def test_a_hook_returning_a_future_is_awaited(factory):
+    completed = []
+
+    def hook(item):
+        loop = asyncio.get_running_loop()
+
+        class Deferred(asyncio.Future):
+            def __await__(self):
+                loop.call_soon(self.finish)
+                return super().__await__()
+
+            def finish(self):
+                completed.append(item.result.evaluator_id)
+                self.set_result(None)
+
+        return Deferred()
+
+    await _run(_dispatcher(factory, _Probe(), recorded_hooks=[hook]))
+    assert completed == ["probe"]
+
+
+async def test_a_failing_hook_neither_fails_delivery_nor_stops_later_hooks(factory):
+    from structlog.testing import capture_logs
+
+    def broken(_item):
+        raise RuntimeError
+
+    seen = []
+    with capture_logs() as logs:
+        assert (
+            await _run(
+                _dispatcher(factory, _Probe(), recorded_hooks=[broken, seen.append])
+            )
+            == 1
+        )
+    assert len(seen) == 1
+    failures = [e for e in logs if e["event"] == "evaluation_hook_failed"]
+    assert [(e["hook"], e["exception_class"]) for e in failures] == [
+        (broken.__qualname__, "RuntimeError")
+    ]
+
+
+async def test_hooks_are_not_called_when_the_commit_fails(factory, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    seen = []
+    dispatcher = _dispatcher(factory, _Probe(), recorded_hooks=[seen.append])
+    monkeypatch.setattr(
+        AsyncSession, "commit", AsyncMock(side_effect=RuntimeError("commit failed"))
+    )
+    with pytest.raises(RuntimeError, match="commit failed"):
+        await _run(dispatcher)
+    assert seen == []
+
+
+def _raise_error(*_args):
+    raise RuntimeError
+
+
+async def test_an_evaluator_that_errors_again_notifies_once(factory):
+    seen = []
+    dispatcher = _dispatcher(
+        factory, _Probe(behaviour=_raise_error), recorded_hooks=[seen.append]
+    )
+    assert await _run(dispatcher) == 1
+    second = await _run(dispatcher)
+    assert len(seen) == 1
+    assert second == 0
+
+
+async def test_hook_payload_carries_organization_and_persisted_recorded_at(factory):
+    seen = []
+    await _run(_dispatcher(factory, _Probe(), recorded_hooks=[seen.append]))
+    (row,) = await _rows(factory)
+    (item,) = seen
+    assert item.organization_id == ORG
+    assert item.result.evaluation_result_id == row.evaluation_result_id
+    assert item.recorded_at.utcoffset() == UTC.utcoffset(None)
+    assert item.recorded_at == row.recorded_at.replace(tzinfo=UTC)
+
+
+async def test_recorded_hook_receives_the_redacted_persisted_result(factory):
+    secret = "AKIAIOSFODNN7EXAMPLE"
+    probe = _Probe(
+        behaviour=lambda evaluator, ctx: [
+            evaluator.result(
+                ctx,
+                details={"password": "example", "nested": [secret]},
+                rationale=secret,
+                dataset_version=secret,
+                score=0.75,
+            )
+        ]
+    )
+    seen = []
+
+    async def observe(item):
+        (row,) = await _rows(factory)
+        seen.append((item.result, row))
+
+    assert (
+        await _run(_dispatcher(factory, probe, recorded_hooks=[observe]), secret) == 1
+    )
+    ((result, row),) = seen
+    assert row.trigger == row.rationale == row.dataset_version == "[REDACTED]"
+    assert row.details == {"password": "[REDACTED]", "nested": ["[REDACTED]"]}
+    persisted = EvaluationResult.model_validate(row, from_attributes=True)
+    assert result.model_dump() == persisted.model_dump()
+
+
+async def test_expanding_redaction_fits_the_stored_and_hook_contract(factory):
+    def bounded(limit):
+        return "x://a:b@h ".ljust(limit, ".")
+
+    probe = _Probe(
+        behaviour=lambda evaluator, ctx: [
+            evaluator.result(ctx, rationale=bounded(8000), dataset_version=bounded(160))
+        ]
+    )
+    seen = []
+    writer = async_sessionmaker(factory.kw["bind"], expire_on_commit=True)
+    assert (
+        await _run(
+            _dispatcher(writer, probe, recorded_hooks=[seen.append]), bounded(255)
+        )
+        == 1
+    )
+    (row,) = await _rows(factory)
+    (item,) = seen
+    for name, limit in (
+        ("rationale", 8000),
+        ("dataset_version", 160),
+        ("trigger", 255),
+    ):
+        value = getattr(row, name)
+        assert value == getattr(item.result, name)
+        assert value == "[REDACTED]h ".ljust(limit, ".")
+
+
+@pytest.mark.parametrize("with_hook", [False, True])
+async def test_hook_payload_failure_is_isolated_after_commit(
+    factory, monkeypatch, with_hook
+):
+    from src.core.evaluation.dispatcher import RecordedEvaluation
+
+    commits = []
+    builds = []
+    seen = []
+    commit = AsyncSession.commit
+
+    async def track_commit(session):
+        await commit(session)
+        commits.append(True)
+
+    def broken_payload(row, _organization):
+        builds.append((row.evaluator_id, len(commits)))
+        raise ValueError("unreadable payload")
+
+    monkeypatch.setattr(AsyncSession, "commit", track_commit)
+    monkeypatch.setattr(RecordedEvaluation, "from_row", broken_payload)
+    hooks = [seen.append] if with_hook else []
+    assert (
+        await _run(_dispatcher(factory, _Probe("a"), _Probe("b"), recorded_hooks=hooks))
+        == 2
+    )
+    assert builds == ([("a", 1), ("b", 2)] if with_hook else [])
+    assert len(await _rows(factory)) == 2
+    assert seen == []
+
+
+async def test_cancelling_dispatcher_during_hook_propagates(factory):
+    started = asyncio.Event()
+    seen = []
+
+    async def block(_item):
+        started.set()
+        await asyncio.Future()
+
+    dispatcher = _dispatcher(factory, _Probe(), recorded_hooks=[block, seen.append])
+    async with asyncio.timeout(5):
+        task = asyncio.create_task(_run(dispatcher))
+        try:
+            await started.wait()
+        finally:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    assert not seen
+
+
+async def test_error_and_abstained_rows_reach_hooks(factory):
+    seen = []
+    abstain = _Probe(
+        "abstain",
+        behaviour=lambda p, ctx: [
+            p.result(ctx, status=EvaluationStatus.ABSTAINED, error_code="missing")
+        ],
+    )
+    await _run(
+        _dispatcher(
+            factory,
+            _Probe(behaviour=_raise_error),
+            abstain,
+            recorded_hooks=[seen.append],
+        )
+    )
+    assert {item.result.status.value for item in seen} == {"error", "abstained"}
+
+
+async def _enqueue(session, **overrides):
+    from src.core.evaluation.dispatcher import request_evaluation
+
+    arguments = {
+        "run_id": "run-1",
+        "organization_id": ORG,
+        "trigger": "claim-support:k1",
+        "dedup_key": "k1",
+        "destination": "evaluation",
+        "routable_destinations": {"evaluation"},
+    }
+    return await request_evaluation(session, **(arguments | overrides))
+
+
+async def _requests(session):
+    from sqlalchemy import select
+
+    from src.models.db.run_event import AgentRunEvent, AgentRunEventOutbox
+
+    events = (
+        await session.scalars(
+            select(AgentRunEvent).where(
+                AgentRunEvent.event_type == "evaluation.requested"
+            )
+        )
+    ).all()
+    deliveries = (await session.scalars(select(AgentRunEventOutbox))).all()
+    return events, deliveries
+
+
+@pytest.fixture
+def statements(test_engine):
+    from sqlalchemy import event
+
+    seen = []
+
+    def record(_conn, _cursor, statement, *_rest):
+        seen.append(statement)
+
+    event.listen(test_engine.sync_engine, "before_cursor_execute", record)
+    try:
+        yield seen
+    finally:
+        event.remove(test_engine.sync_engine, "before_cursor_execute", record)
+
+
+async def test_request_evaluation_writes_one_event_with_one_row_for_its_destination(
+    factory,
+):
+    from src.core.evaluation.events import _NAMESPACE
+
+    async with factory.begin() as session:
+        assert await _enqueue(session, evaluator_ids={"b", "a"})
+    async with factory() as session:
+        (event,), (row,) = await _requests(session)
+    assert event.deduplication_key == row.event_id == event.event_id
+    identity = (str(ORG), "run-1", "evaluation", "k1")
+    assert event.event_id == str(
+        uuid.uuid5(_NAMESPACE, json.dumps(identity, separators=(",", ":")))
+    )
+    assert row.destination == "evaluation"
+    assert len(event.payload["request_id"]) == 64
+    assert event.payload == {
+        "request_id": row.payload["payload"]["request_id"],
+        "trigger": "claim-support:k1",
+        "evaluator_ids": ["a", "b"],
+        "destination": "evaluation",
+    }
+
+
+async def test_a_repeated_dedup_key_returns_false_and_inserts_nothing(
+    factory, statements
+):
+    async with factory.begin() as session:
+        assert await _enqueue(session)
+    statements.clear()
+    async with factory.begin() as session:
+        assert await _enqueue(session) is False
+    assert not any(sql.lstrip().upper().startswith("INSERT") for sql in statements)
+
+
+async def test_delimiters_in_distinct_requests_do_not_collide(factory):
+    requests = [("a", "judge", "b|evaluation|c"), ("a|judge|b", "evaluation", "c")]
+    for run, destination, key in requests:
+        async with factory.begin() as session:
+            await seed_run_task_attempt(
+                session,
+                organization_id=ORG,
+                run_id=run,
+                task_id=f"task-{run}",
+                attempt_id=f"attempt-{run}",
+            )
+            assert await _enqueue(
+                session,
+                run_id=run,
+                destination=destination,
+                routable_destinations={destination},
+                dedup_key=key,
+            )
+    async with factory() as session:
+        events, deliveries = await _requests(session)
+    assert len({event.event_id for event in events}) == 2
+    assert {(row.run_id, row.destination) for row in deliveries} == {
+        (run, dest) for run, dest, _ in requests
+    }
+
+
+async def test_colliding_redactions_require_each_pass_to_succeed(factory):
+    from src.api.services.evaluation_outbox_handler import EvaluationOutboxHandler
+
+    triggers = REDACTABLE_TRIGGERS
+    async with factory.begin() as session:
+        for key, trigger in enumerate(triggers):
+            assert await _enqueue(session, dedup_key=str(key), trigger=trigger)
+    async with factory() as session:
+        events, deliveries = await _requests(session)
+    assert len(events) == len(deliveries) == 2
+    assert all(
+        raw not in str(row.payload)
+        for raw in triggers
+        for row in [*events, *deliveries]
+    )
+    probe = _Probe()
+    registry = EvaluatorRegistry()
+    registry.register(probe)
+    handler = EvaluationOutboxHandler(session_factory=factory, registry=registry)
+    first, second = deliveries
+    assert await handler(first)
+    probe.behaviour = _raise_error
+    assert await handler(second) is False
+    probe.behaviour = None
+    assert await handler(second)
+    assert await handler(first)
+    assert await handler(second)
+    assert probe.calls == 3
+    rows = await _rows(factory)
+    assert sorted(row.status for row in rows) == ["error", "passed", "passed"]
+    assert {row.trigger for row in rows} == {"[REDACTED]"}
+
+
+async def test_request_identity_depends_on_the_raw_trigger(factory):
+    payloads = []
+    first, second = REDACTABLE_TRIGGERS
+    for raw in (first, second, first):
+        async with factory() as session:
+            assert await _enqueue(session, trigger=raw)
+            (event,), (delivery,) = await _requests(session)
+            assert event.payload == delivery.payload["payload"]
+            assert event.payload["trigger"] == "[REDACTED]"
+            assert raw not in str(delivery.payload)
+            payloads.append(event.payload)
+            await session.rollback()
+    assert payloads[0] != payloads[1]
+    assert payloads[0] == payloads[2]
+
+
+async def test_request_evaluation_is_enqueued_only_by_the_callers_commit(factory):
+    async with factory() as writer:
+        assert await _enqueue(writer)
+        async with factory() as reader:
+            assert await _requests(reader) == ([], [])
+        await writer.commit()
+    async with factory() as reader:
+        events, deliveries = await _requests(reader)
+    assert len(events) == len(deliveries) == 1
+
+
+async def test_request_evaluation_rolled_back_leaves_no_row(factory):
+    async with factory() as session:
+        assert await _enqueue(session)
+        await session.rollback()
+    async with factory() as session:
+        assert await _requests(session) == ([], [])
+
+
+@pytest.mark.parametrize("destination", ["redis", "websocket", "judge"])
+async def test_request_evaluation_refuses_builtin_and_unrouted_destinations(
+    factory, statements, destination
+):
+    statements.clear()
+    async with factory() as session:
+        with pytest.raises(ValueError, match="destination"):
+            await _enqueue(
+                session,
+                destination=destination,
+                routable_destinations={"redis", "websocket", "evaluation"},
+            )
+    assert statements == []
+
+
+async def test_a_judge_rerun_request_writes_one_judge_row(factory):
+    async with factory.begin() as session:
+        assert await _enqueue(
+            session,
+            destination="judge",
+            routable_destinations={"evaluation", "judge"},
+            trigger="judge:x:rerun",
+        )
+    async with factory() as session:
+        (event,), (row,) = await _requests(session)
+    assert (row.event_id, row.destination, event.payload["trigger"]) == (
+        event.event_id,
+        "judge",
+        "judge:x:rerun",
+    )

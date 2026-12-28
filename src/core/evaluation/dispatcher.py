@@ -10,17 +10,26 @@ Delivery is the outbox handler's job (``EvaluationOutboxHandler``); nothing
 here can authorize tools, edit the report, or change the run's state.
 """
 
+import asyncio
+import hmac
+import inspect
+import json
 import uuid
-from collections.abc import Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from contextlib import AbstractAsyncContextManager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog import get_logger
 
 from src.core.contracts import EvaluationResult, EvaluationStatus
+from src.core.contracts.outcomes import TRIGGER_LIMIT
 from src.core.evaluation.events import (
+    _NAMESPACE,
+    BUILTIN_OUTBOX_DESTINATIONS,
+    EVALUATION_REQUESTED_EVENT,
     EVALUATOR_CONTRACT_VIOLATION_CODE,
     EVALUATOR_EXCEPTION_CODE,
 )
@@ -30,8 +39,15 @@ from src.core.evaluation.registry import (
     Evaluator,
     EvaluatorRegistry,
 )
+from src.models.db.evaluation_result import AgentEvaluationResult
+from src.models.db.run_event import AgentRunEvent
+from src.models.db.run_lifecycle import AgentRun
 from src.repositories.claim_support_repository import ClaimSupportRepository
-from src.repositories.evaluation_result_repository import EvaluationResultRepository
+from src.repositories.evaluation_result_repository import (
+    EvaluationResultRepository,
+    redacted_text,
+)
+from src.repositories.run_event_repository import RunEventRepository
 from src.repositories.tenant_scope import (
     TenantMismatchError,
     get_run_organization_id,
@@ -41,16 +57,159 @@ from src.repositories.tenant_scope import (
 logger = get_logger()
 
 
+@dataclass(frozen=True)
+class RecordedEvaluation:
+    result: EvaluationResult
+    organization_id: uuid.UUID
+    recorded_at: datetime
+
+    @classmethod
+    def from_row(
+        cls, row: AgentEvaluationResult, organization_id: uuid.UUID
+    ) -> "RecordedEvaluation":
+        fields = {
+            name: getattr(row, name)
+            for name in EvaluationResult.model_fields
+            if name != "schema_version"
+        }
+        fields.update(
+            schema_version=row.contract_schema_version,
+            completed_at=_utc(row.completed_at),
+        )
+        return cls(
+            EvaluationResult.model_validate(fields),
+            organization_id,
+            _utc(row.recorded_at),
+        )
+
+
+def _utc(timestamp: datetime) -> datetime:
+    return (
+        timestamp.astimezone(UTC) if timestamp.tzinfo else timestamp.replace(tzinfo=UTC)
+    )
+
+
+RecordedHook = Callable[[RecordedEvaluation], Awaitable[None] | None]
+
+
+async def _call_hook(hook: RecordedHook, item: RecordedEvaluation) -> None:
+    outcome = hook(item)
+    if inspect.isawaitable(outcome):
+        await outcome
+
+
+async def _isolate_notification(notification: Awaitable[None], name: str) -> None:
+    # A hook can cancel its own task. Gather returns that cancellation
+    # as a result while propagating cancellation of the caller.
+    (failure,) = await asyncio.gather(notification, return_exceptions=True)
+    if isinstance(failure, (Exception, asyncio.CancelledError)):
+        logger.warning(
+            "evaluation_hook_failed", hook=name, exception_class=type(failure).__name__
+        )
+    elif isinstance(failure, BaseException):
+        raise failure
+
+
+async def notify_recorded(
+    hooks: Sequence[RecordedHook], recorded: Iterable[RecordedEvaluation]
+) -> None:
+    for item in recorded:
+        for hook in hooks:
+            await _isolate_notification(
+                _call_hook(hook, item),
+                getattr(hook, "__qualname__", type(hook).__qualname__),
+            )
+
+
+async def _notify_from_row(
+    hooks: Sequence[RecordedHook], row: AgentEvaluationResult, organization: uuid.UUID
+) -> None:
+    await notify_recorded(hooks, (RecordedEvaluation.from_row(row, organization),))
+
+
+def _request_id(event_id: str, trigger: str) -> str:
+    from src.core.config import settings
+
+    message = json.dumps(
+        ("evaluation.requested", event_id, trigger), separators=(",", ":")
+    )
+    return hmac.digest(settings.SECRET_KEY.encode(), message.encode(), "sha256").hex()
+
+
+async def request_evaluation(
+    session: AsyncSession,
+    *,
+    destination: str,
+    run_id: str,
+    organization_id: uuid.UUID | str,
+    trigger: str,
+    dedup_key: str,
+    routable_destinations: Collection[str],
+    evaluator_ids: Collection[str] | None = None,
+) -> bool:
+    """Enqueue once in the caller's tenant-scoped transaction."""
+    if (
+        destination in BUILTIN_OUTBOX_DESTINATIONS
+        or destination not in routable_destinations
+    ):
+        raise ValueError(f"unavailable evaluation destination {destination!r}")
+    organization = normalize_organization_id(organization_id)
+    # NO KEY UPDATE serializes enqueuers while remaining compatible with
+    # foreign-key locks acquired by child evaluations in either transaction.
+    lock = (
+        select(AgentRun.run_id)
+        .where(AgentRun.run_id == run_id, AgentRun.organization_id == organization)
+        .with_for_update(key_share=True)
+    )
+    if await session.scalar(lock) is None:
+        raise ValueError("run unavailable")
+    identity = (str(organization), run_id, destination, dedup_key)
+    event_id = str(uuid.uuid5(_NAMESPACE, json.dumps(identity, separators=(",", ":"))))
+    # A separate READ COMMITTED statement sees the previous holder's commit.
+    existing = await session.scalar(
+        select(AgentRunEvent.event_id).where(
+            AgentRunEvent.organization_id == organization,
+            AgentRunEvent.event_id == event_id,
+        )
+    )
+    if existing is not None:
+        return False
+    await RunEventRepository(session).append_event(
+        run_id=run_id,
+        organization_id=organization,
+        event_id=event_id,
+        aggregate_type="run",
+        aggregate_id=run_id,
+        event_type=EVALUATION_REQUESTED_EVENT,
+        event_type_version="1",
+        occurred_at=datetime.now(UTC),
+        producer="evaluation",
+        deduplication_key=event_id,
+        destinations=(destination,),
+        payload={
+            "destination": destination,
+            "trigger": redacted_text(trigger, TRIGGER_LIMIT),
+            "request_id": _request_id(event_id, trigger),
+            "evaluator_ids": sorted(evaluator_ids)
+            if evaluator_ids is not None
+            else None,
+        },
+    )
+    return True
+
+
 class EvaluationDispatcher:
     def __init__(
         self,
         *,
         session_factory: Callable[[], AbstractAsyncContextManager[AsyncSession]],
         registry: EvaluatorRegistry,
+        recorded_hooks: Sequence[RecordedHook] = (),
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self.session_factory = session_factory
         self.registry = registry
+        self.recorded_hooks = recorded_hooks
         self._clock = clock
 
     async def evaluate_run(
@@ -61,6 +220,7 @@ class EvaluationDispatcher:
         trigger: str,
         artifact_id: str | None = None,
         evaluator_ids: Collection[str] | None = None,
+        request_id: str | None = None,
     ) -> int:
         """Evaluate ``run_id`` and return how many rows this call recorded.
 
@@ -72,6 +232,8 @@ class EvaluationDispatcher:
             TenantMismatchError: ``organization_id`` is not the run's owner.
         """
         organization = normalize_organization_id(organization_id)
+        if request_id is None and redacted_text(trigger, TRIGGER_LIMIT) != trigger:
+            request_id = _request_id("", trigger)
         async with self.session_factory() as session:
             owner = await get_run_organization_id(session, run_id)
             if owner is None:
@@ -89,15 +251,15 @@ class EvaluationDispatcher:
                 trigger=trigger,
                 completed_at=self._clock(),
                 session=session,
+                request_id=request_id,
             )
             repository = EvaluationResultRepository(session)
-            done = {
-                (row.evaluator_id, row.evaluator_version)
-                for row in await repository.list_evaluations_for_run(
-                    run_id, organization_id=organization, trigger=trigger, limit=10_000
-                )
-                if row.status != EvaluationStatus.ERROR.value
-            }
+            done = await repository.completed_evaluators(
+                run_id,
+                organization_id=organization,
+                trigger=trigger,
+                request_id=request_id,
+            )
             recorded = 0
             claims_stale = False
             # Evaluators that read claim support run last, on a fresh read, so a
@@ -173,17 +335,39 @@ class EvaluationDispatcher:
                 )
             ]
         try:
-            written = 0
-            for result in results:
-                _, is_new = await repository.append_evaluation(
-                    result, organization_id=ctx.organization_id
+            recorded = []
+            for outcome in results:
+                result = outcome
+                if ctx.request_id is not None:
+                    suffix = uuid.uuid5(_NAMESPACE, outcome.evaluation_result_id)
+                    result = outcome.model_copy(
+                        update={
+                            "evaluation_result_id": f"request:{ctx.request_id}:{suffix}"
+                        }
+                    )
+                row, is_new = await repository.append_evaluation(
+                    result,
+                    organization_id=ctx.organization_id,
+                    request_id=ctx.request_id,
                 )
-                written += is_new
+                if is_new:
+                    if (
+                        self.recorded_hooks
+                        and ctx.session.sync_session.expire_on_commit
+                    ):
+                        ctx.session.expunge(row)
+                    recorded.append(row)
             await ctx.session.commit()
         except Exception:
             await ctx.session.rollback()
             raise
-        return written
+        if self.recorded_hooks:
+            for row in recorded:
+                await _isolate_notification(
+                    _notify_from_row(self.recorded_hooks, row, ctx.organization_id),
+                    "RecordedEvaluation.from_row",
+                )
+        return len(recorded)
 
     @staticmethod
     def _validated(
