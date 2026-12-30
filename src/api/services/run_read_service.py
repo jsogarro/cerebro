@@ -20,7 +20,13 @@ from typing import Any, Generic, Literal, TypeVar
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.core.claims.materiality import ClaimInventory, MaterialClaim, build_inventory
+from src.core.claims.materiality import (
+    STRUCTURED_FINDINGS_POLICY_ID,
+    ClaimInventory,
+    MaterialClaim,
+    build_inventory,
+    build_structured_finding_inventory,
+)
 from src.core.claims.run_provenance import (
     build_run_provenance,
     load_run_provenance_records,
@@ -626,7 +632,12 @@ def match_claim_rows_to_public_inventory(
             matched.pop(pub_id, None)
         return matched
 
-    original_inventory = build_inventory(
+    inventory_builder = (
+        build_structured_finding_inventory
+        if public_inventory.policy_id == STRUCTURED_FINDINGS_POLICY_ID
+        else build_inventory
+    )
+    original_inventory = inventory_builder(
         artifact_id=public_inventory.artifact_id,
         artifact_kind=public_inventory.artifact_kind,
         source=original_text,
@@ -680,6 +691,116 @@ def match_claim_rows_to_public_inventory(
     return matched
 
 
+def _is_structured_judged_row(row: Any) -> bool:
+    return (
+        getattr(row, "evaluator_id", None) == "claim-support-judge"
+        and getattr(row, "producer_kind", None) == "model_turn"
+        and getattr(row, "prompt_id", None) is not None
+        and getattr(row, "prompt_version", None) is not None
+        and getattr(row, "template_sha256", None) is not None
+        and getattr(row, "rendered_sha256", None) is not None
+    )
+
+
+def _is_structured_abstained_row(row: Any) -> bool:
+    explanation = getattr(row, "explanation", None)
+    return (
+        getattr(row, "evaluator_id", None) == "claim-support-resolver"
+        and getattr(row, "producer_kind", None) == "system"
+        and getattr(row, "status", None) == "unsupported"
+        and getattr(row, "absent_evidence_reason", None) == "not_attempted"
+        and not getattr(row, "evidence_ids", None)
+        and isinstance(explanation, str)
+        and (
+            explanation == "judge_abstained"
+            or explanation.startswith("judge_abstained:")
+        )
+    )
+
+
+def _is_structured_explicit_negative_row(row: Any) -> bool:
+    if getattr(row, "status", None) != "unsupported":
+        return False
+    if _is_structured_abstained_row(row):
+        return False
+    is_fill_in = (
+        getattr(row, "evaluator_id", None) == "claim-support-resolver"
+        and getattr(row, "producer_kind", None) == "system"
+        and getattr(row, "absent_evidence_reason", None) == "not_attempted"
+        and not getattr(row, "evidence_ids", None)
+    )
+    return not is_fill_in
+
+
+def _match_structured_public_rows(
+    artifact: Any,
+    rows: Sequence[Any],
+    *,
+    raw_text: str,
+    public_text: str,
+) -> list[tuple[str, Any]] | None:
+    structured_judged = [row for row in rows if _is_structured_judged_row(row)]
+    explicit_neg = [row for row in rows if _is_structured_explicit_negative_row(row)]
+    has_structured_pass = (
+        bool(structured_judged)
+        or bool(explicit_neg)
+        or any(_is_structured_abstained_row(row) for row in rows)
+    )
+    if not has_structured_pass:
+        return None
+    structured_inv = build_structured_finding_inventory(
+        artifact_id=artifact.artifact_id,
+        artifact_kind=artifact.kind,
+        source=public_text,
+    )
+    if structured_inv.policy_id != STRUCTURED_FINDINGS_POLICY_ID:
+        return None
+    matched_judged = (
+        match_claim_rows_to_public_inventory(
+            structured_judged,
+            public_inventory=structured_inv,
+            original_text=raw_text,
+            public_text=public_text,
+        )
+        if structured_judged
+        else {}
+    )
+    matched_neg = (
+        match_claim_rows_to_public_inventory(
+            explicit_neg,
+            public_inventory=structured_inv,
+            original_text=raw_text,
+            public_text=public_text,
+        )
+        if explicit_neg
+        else {}
+    )
+    other_rows = [
+        row
+        for row in rows
+        if not _is_structured_judged_row(row)
+        and not _is_structured_explicit_negative_row(row)
+    ]
+    matched_other = (
+        match_claim_rows_to_public_inventory(
+            other_rows,
+            public_inventory=structured_inv,
+            original_text=raw_text,
+            public_text=public_text,
+        )
+        if other_rows
+        else {}
+    )
+    matched_structured = {**matched_other, **matched_judged, **matched_neg}
+    if not matched_structured:
+        return None
+    return [
+        (claim.claim_id, matched_structured[claim.claim_id])
+        for claim in structured_inv.claims
+        if claim.claim_id in matched_structured
+    ]
+
+
 def _public_claim_rows_for_artifact(
     artifact: Any, rows: Sequence[Any]
 ) -> list[tuple[str, Any]]:
@@ -689,13 +810,18 @@ def _public_claim_rows_for_artifact(
     if verified is None:
         return []
     raw_text, parsed = verified
+    public_text = public_report_text(raw_text)
+    structured_rows = _match_structured_public_rows(
+        artifact, rows, raw_text=raw_text, public_text=public_text
+    )
+    if structured_rows is not None:
+        return structured_rows
     if not (isinstance(parsed, dict) and "verification" in parsed):
         return [
             (row.claim_id, row)
             for row in rows
             if isinstance(row.claim_text, str) and row.claim_text in raw_text
         ]
-    public_text = public_report_text(raw_text)
     public_inventory = build_inventory(
         artifact_id=artifact.artifact_id,
         artifact_kind=artifact.kind,

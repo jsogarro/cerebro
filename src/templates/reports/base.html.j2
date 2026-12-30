@@ -320,12 +320,36 @@
                 <div class="metadata-label">Generated</div>
                 <div class="metadata-value">{{ report.metadata.generated_at.strftime('%B %d, %Y at %H:%M UTC') }}</div>
             </div>
-            {% if report.metadata.source_kind | source_label %}
+            {% if report_source_label %}
             <div class="metadata-item">
                 <div class="metadata-label">Content source</div>
-                <div class="metadata-value">{{ report.metadata.source_kind | source_label }}</div>
+                <div class="metadata-value">{{ report_source_label }}</div>
             </div>
             {% endif %}
+            {% if is_run_only %}
+            {% if report.metadata.citation_run_id %}
+            <div class="metadata-item">
+                <div class="metadata-label">Run ID</div>
+                <div class="metadata-value">{{ report.metadata.citation_run_id }}</div>
+            </div>
+            {% endif %}
+            <div class="metadata-item">
+                <div class="metadata-label">Retrieved Sources</div>
+                <div class="metadata-value">{{ run_summary.retrieved_evidence_count if run_summary else report.metadata.total_sources }}</div>
+            </div>
+            <div class="metadata-item">
+                <div class="metadata-label">Cited Sources</div>
+                <div class="metadata-value">{{ report.metadata.total_sources }}</div>
+            </div>
+            <div class="metadata-item">
+                <div class="metadata-label">Minted Citations</div>
+                <div class="metadata-value">{{ report.metadata.total_citations }}</div>
+            </div>
+            <div class="metadata-item">
+                <div class="metadata-label">Word Count</div>
+                <div class="metadata-value">{{ "{:,}".format(report.metadata.word_count) }}</div>
+            </div>
+            {% else %}
             <div class="metadata-item">
                 <div class="metadata-label">Quality Score</div>
                 <div class="metadata-value">{{ report.metadata.quality_score | format_score }}</div>
@@ -349,6 +373,7 @@
                 <div class="metadata-label">Domains</div>
                 <div class="metadata-value">{{ report.domains | join(', ') }}</div>
             </div>
+            {% endif %}
             {% endif %}
         </div>
     </div>
@@ -432,7 +457,12 @@
         <h2>References</h2>
         {% for citation in report.citations %}
         <div class="citation">
+            {% if is_run_only %}
+            {% set ref = run_reference_parts(citation) %}
+            {{ ref.label }}{% if ref.doi %} — DOI: {% if ref.doi_url %}<a href="{{ ref.doi_url }}" rel="noopener noreferrer">{{ ref.doi }}</a>{% else %}{{ ref.doi }}{% endif %}{% endif %}{% if ref.source_url and ref.source_url != ref.doi_url %} · <a href="{{ ref.source_url }}" rel="noopener noreferrer">Source</a>{% endif %}
+            {% else %}
             {{ citation.format_citation(config.citation_style) }}
+            {% endif %}
         </div>
         {% endfor %}
         {% if report.metadata.unconfirmed_reference_count > 0 %}

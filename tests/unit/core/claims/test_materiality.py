@@ -8,18 +8,31 @@ whether any individual sentence was classified the way a reader would.
 """
 
 import hashlib
+import json
+from datetime import UTC, datetime
 from itertools import pairwise
+from typing import Any
 
 import pytest
 
 from src.core.claims import (
     DELIVERABLE_ARTIFACT_KINDS,
+    MATERIALITY_POLICY_ID,
+    MATERIALITY_POLICY_VERSION,
     NON_DELIVERABLE_ARTIFACT_KINDS,
     ClaimExclusionReason,
     UnclassifiedArtifactKindError,
     build_inventory,
     segment_source,
 )
+from src.core.claims.materiality import (
+    STRUCTURED_FINDINGS_POLICY_ID,
+    STRUCTURED_FINDINGS_POLICY_VERSION,
+    build_structured_finding_inventory,
+    extract_grounded_findings,
+)
+from src.core.claims.resolution import ClaimSupportResolver
+from src.core.contracts import AbsentEvidenceReason, ClaimSupportStatus
 from src.core.contracts.locators import parse_locator
 
 DELIVERABLE_KIND = "research_report"
@@ -247,3 +260,351 @@ def test_claim_ids_are_unique_within_an_inventory() -> None:
     claim_ids = [claim.claim_id for claim in inventory.claims]
     assert len(claim_ids) == len(set(claim_ids))
     assert len(claim_ids) > 1, "a single-claim inventory cannot show collision"
+
+
+def _grounded_worker_report(
+    findings: list[str] | None = None,
+    *,
+    worker_overrides: dict[str, Any] | None = None,
+    top_overrides: dict[str, Any] | None = None,
+) -> str:
+    texts = findings or [
+        f"Finding {idx} shows sleep consolidates declarative memory traces."
+        for idx in range(1, 7)
+    ]
+    finding_sources = [
+        {
+            "finding": text,
+            "refs": [f"ev-{idx}", f"ev-{idx + 1}"] if idx <= 2 else [f"ev-{idx}"],
+            "evidence_ids": [f"ev-{idx}", f"ev-{idx + 1}"]
+            if idx <= 2
+            else [f"ev-{idx}"],
+        }
+        for idx, text in enumerate(texts, start=1)
+    ]
+    worker: dict[str, Any] = {
+        "analysis_status": "grounded",
+        "evidence_status": "recorded",
+        "key_findings": texts,
+        "finding_sources": finding_sources,
+        "ungrounded_findings": [],
+        "source_evidence": {"recorded": [f"ev-{i}" for i in range(1, 9)]},
+        "doi_confirmation": [
+            {
+                "ref": f"ev-{i}",
+                "evidence_id": f"ev-cr-{i}",
+                "doi": f"10.1000/sleep.{i}",
+                "status": "confirmed",
+            }
+            for i in range(1, 9)
+        ],
+        "sources_found": [
+            {
+                "title": f"External paper {i} on sleep architecture.",
+                "abstract": (
+                    f"Study {i} measured overnight consolidation in adults. "
+                    "Recall improved after slow-wave sleep."
+                ),
+                "year": 2024,
+            }
+            for i in range(1, 9)
+        ],
+        "research_gaps": ["Longitudinal multi-year sleep studies remain sparse."],
+        "quality_assessment": "Moderate-to-high methodological rigor across cohorts.",
+    }
+    if worker_overrides:
+        worker.update(worker_overrides)
+    payload: dict[str, Any] = {"worker-1": worker}
+    if top_overrides:
+        payload.update(top_overrides)
+    return json.dumps(
+        payload, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+    )
+
+
+def test_structured_policy_extracts_exact_findings_with_total_coverage() -> None:
+    source = _grounded_worker_report(
+        top_overrides={"verification": {"worker-1": {"verdict": "pass"}}}
+    )
+    legacy = build_inventory(
+        artifact_id="art-1", artifact_kind=DELIVERABLE_KIND, source=source
+    )
+    structured = build_structured_finding_inventory(
+        artifact_id="art-1", artifact_kind=DELIVERABLE_KIND, source=source
+    )
+
+    assert (legacy.policy_id, legacy.policy_version) == (
+        MATERIALITY_POLICY_ID,
+        MATERIALITY_POLICY_VERSION,
+    )
+    assert legacy.material_claim_count > 6
+    assert (structured.policy_id, structured.policy_version) == (
+        STRUCTURED_FINDINGS_POLICY_ID,
+        STRUCTURED_FINDINGS_POLICY_VERSION,
+    )
+    assert structured.material_claim_count == 6
+    assert (
+        structured.source_sha256 == hashlib.sha256(source.encode("utf-8")).hexdigest()
+    )
+
+    key_findings_offset = source.index('"key_findings":[')
+    for idx, claim in enumerate(structured.claims, start=1):
+        span = parse_locator(claim.claim_id).canonical
+        assert span.scheme == "char"
+        assert (span.start, span.end) == claim.span
+        assert source[span.start : span.end] == claim.text
+        assert span.start > key_findings_offset
+        assert claim.text == (
+            f"Finding {idx} shows sleep consolidates declarative memory traces."
+        )
+
+    assert structured.exclusions
+    assert all(
+        e.reason is ClaimExclusionReason.NON_CLAIM_METADATA
+        for e in structured.exclusions
+    )
+    ordered = sorted(
+        [*structured.claims, *structured.exclusions], key=lambda item: item.span[0]
+    )
+    assert ordered[0].span[0] == 0
+    assert ordered[-1].span[1] == len(source)
+    for earlier, later in pairwise(ordered):
+        assert earlier.span[1] == later.span[0]
+    assert "".join(item.text for item in ordered) == source
+
+
+def test_structured_policy_handles_duplicates_escapes_ungrounded_and_exclusions() -> (
+    None
+):
+    dup = "Slow-wave sleep stabilizes hippocampal memory traces."
+    escaped = 'The "active consolidation" model explains overnight recall gains.'
+    question = "Does REM sleep also consolidate procedural motor skills?"
+    ungrounded = "Ungrounded assertion with no recorded source reference."
+    source = _grounded_worker_report(
+        findings=[dup, dup, escaped, question],
+        worker_overrides={
+            "ungrounded_findings": [
+                {"finding": ungrounded, "reason": "missing_ref"},
+                {"finding": "", "reason": "malformed_finding"},
+            ]
+        },
+    )
+
+    inventory = build_structured_finding_inventory(
+        artifact_id="art-2", artifact_kind=DELIVERABLE_KIND, source=source
+    )
+
+    assert inventory.policy_id == STRUCTURED_FINDINGS_POLICY_ID
+    assert [c.text for c in inventory.claims] == [
+        dup,
+        dup,
+        r"The \"active consolidation\" model explains overnight recall gains.",
+        ungrounded,
+    ]
+    assert len({c.claim_id for c in inventory.claims}) == 4
+    for claim in inventory.claims:
+        assert source[claim.span[0] : claim.span[1]] == claim.text
+        assert claim.text in source
+    assert any(
+        e.reason is ClaimExclusionReason.INTERROGATIVE and e.text == question
+        for e in inventory.exclusions
+    )
+
+
+@pytest.mark.parametrize(
+    ("kind", "source"),
+    [
+        (DELIVERABLE_KIND, MIXED_SOURCE),
+        ("summary", _grounded_worker_report()),
+        (DELIVERABLE_KIND, "{not valid json"),
+        (
+            DELIVERABLE_KIND,
+            '{"worker-1":{"analysis_status":"grounded","analysis_status":"grounded"}}',
+        ),
+        (DELIVERABLE_KIND, _grounded_worker_report(top_overrides={"worker-2": {}})),
+        (
+            DELIVERABLE_KIND,
+            _grounded_worker_report(worker_overrides={"analysis_status": "ungrounded"}),
+        ),
+        (
+            DELIVERABLE_KIND,
+            _grounded_worker_report(
+                worker_overrides={"evidence_status": "not_recorded"}
+            ),
+        ),
+        (
+            DELIVERABLE_KIND,
+            _grounded_worker_report(
+                findings=["One grounded finding with enough words."],
+                worker_overrides={
+                    "finding_sources": [
+                        {
+                            "finding": "Different mismatched finding text here.",
+                            "refs": ["ev-1"],
+                            "evidence_ids": ["ev-1"],
+                        }
+                    ]
+                },
+            ),
+        ),
+        (
+            DELIVERABLE_KIND,
+            _grounded_worker_report(
+                findings=["One grounded finding with enough words."],
+                worker_overrides={
+                    "finding_sources": [
+                        {
+                            "finding": "One grounded finding with enough words.",
+                            "refs": ["ev-1"],
+                            "evidence_ids": ["ev-2"],
+                        }
+                    ]
+                },
+            ),
+        ),
+        (
+            DELIVERABLE_KIND,
+            _grounded_worker_report(
+                worker_overrides={"source_evidence": {"recorded": []}}
+            ),
+        ),
+        (
+            DELIVERABLE_KIND,
+            _grounded_worker_report(worker_overrides={"ungrounded_findings": "bad"}),
+        ),
+    ],
+    ids=[
+        "legacy-prose",
+        "non-research-report-kind",
+        "malformed-json",
+        "duplicate-json-key",
+        "multi-worker",
+        "ungrounded-status",
+        "unrecorded-status",
+        "mismatched-finding-text",
+        "mismatched-ref-evidence-id",
+        "empty-recorded-evidence",
+        "malformed-ungrounded-findings",
+    ],
+)
+def test_structured_policy_falls_back_to_legacy_for_non_matching_inputs(
+    kind: str, source: str
+) -> None:
+    expected = build_inventory(artifact_id="art-3", artifact_kind=kind, source=source)
+    actual = build_structured_finding_inventory(
+        artifact_id="art-3", artifact_kind=kind, source=source
+    )
+
+    assert actual == expected
+    assert actual.policy_id == MATERIALITY_POLICY_ID
+
+
+def test_structured_policy_still_enforces_artifact_kind_classification() -> None:
+    with pytest.raises(UnclassifiedArtifactKindError):
+        build_structured_finding_inventory(
+            artifact_id="art-4", artifact_kind="unregistered", source=MIXED_SOURCE
+        )
+
+    non_deliverable = sorted(NON_DELIVERABLE_ARTIFACT_KINDS)[0]
+    inv = build_structured_finding_inventory(
+        artifact_id="art-4",
+        artifact_kind=non_deliverable,
+        source=_grounded_worker_report(),
+    )
+    assert inv.claims == ()
+    assert all(
+        e.reason is ClaimExclusionReason.NOT_A_DELIVERABLE_ARTIFACT
+        for e in inv.exclusions
+    )
+
+
+def test_structured_inventory_marks_no_claims_supported_without_verdicts() -> None:
+    source = _grounded_worker_report()
+    inventory = build_structured_finding_inventory(
+        artifact_id="art-5", artifact_kind=DELIVERABLE_KIND, source=source
+    )
+    seq = 0
+
+    def next_id() -> str:
+        nonlocal seq
+        seq += 1
+        return f"art-5:support-{seq}"
+
+    resolution = ClaimSupportResolver(id_factory=next_id).resolve(
+        inventory=inventory,
+        run_id="run-1",
+        verdicts=(),
+        resolved_at=datetime(2026, 12, 29, 12, 0, tzinfo=UTC),
+    )
+
+    assert resolution.material_claim_count == 6
+    assert all(
+        s.status is ClaimSupportStatus.UNSUPPORTED
+        and s.absent_evidence_reason is AbsentEvidenceReason.NOT_ATTEMPTED
+        for s in resolution.supports
+    )
+
+
+def test_extract_grounded_findings_validates_and_includes_acquired_full_text_ids() -> (
+    None
+):
+    source = _grounded_worker_report(
+        worker_overrides={
+            "full_text": [
+                {
+                    "ref": "ev-1",
+                    "search_evidence_id": "ev-1",
+                    "status": "acquired",
+                    "evidence_id": "ev-ft-1",
+                },
+                {
+                    "ref": "ev-2",
+                    "search_evidence_id": "ev-2",
+                    "status": "failed",
+                },
+                {
+                    "ref": "ev-3",
+                    "search_evidence_id": "ev-3",
+                    "status": "skipped_cap",
+                },
+            ]
+        }
+    )
+
+    extracted = extract_grounded_findings(source)
+
+    assert extracted is not None
+    assert "ev-ft-1" in extracted.recorded_evidence_ids
+    assert "ev-1" in extracted.recorded_evidence_ids
+    assert len(extracted.recorded_evidence_ids) == 9
+
+
+@pytest.mark.parametrize(
+    "bad_full_text",
+    [
+        "not-a-list",
+        [{"ref": "ev-1", "search_evidence_id": "ev-1", "status": "acquired"}],
+        [
+            {
+                "ref": "ev-1",
+                "search_evidence_id": "ev-unrecorded",
+                "status": "acquired",
+                "evidence_id": "ev-ft-1",
+            }
+        ],
+        [
+            {
+                "ref": "ev-1",
+                "search_evidence_id": "ev-1",
+                "status": "failed",
+                "evidence_id": "ev-ft-should-not-exist",
+            }
+        ],
+    ],
+)
+def test_extract_grounded_findings_rejects_malformed_full_text(
+    bad_full_text: Any,
+) -> None:
+    source = _grounded_worker_report(worker_overrides={"full_text": bad_full_text})
+
+    assert extract_grounded_findings(source) is None

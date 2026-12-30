@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import html as html_lib
 import json
 import os
 import time
@@ -25,6 +26,12 @@ import pytest
 from scripts import proof_bundle
 from scripts.live_smoke_window import RUN_TIMEOUT_SECONDS, fits_before_utc_midnight
 from src.agents.critique.roles import ROLES
+from src.core.claims.materiality import (
+    STRUCTURED_FINDINGS_POLICY_ID,
+    build_structured_finding_inventory,
+    extract_grounded_findings,
+)
+from src.services.report_structure_builder import _strip_trailing_evidence_ids
 from tests.e2e.journeys.harness import (
     BASE_URL,
     DATABASE_DSN,
@@ -47,6 +54,28 @@ RESEARCH_REQUEST = "Summarize recent literature on sleep and memory"
 
 def _refuse(reason: str) -> None:
     pytest.fail(f"refusing a paid run: {reason}", pytrace=False)
+
+
+def _resolve_judge_cap(research_cap: Decimal) -> Decimal | None:
+    raw = os.environ.get("LIVE_SMOKE_JUDGE_MAX_USD", "").strip()
+    if not raw:
+        return None
+    if os.environ.get("LIVE_SMOKE_RESEARCH_ONLY") != "1":
+        _refuse("LIVE_SMOKE_JUDGE_MAX_USD requires LIVE_SMOKE_RESEARCH_ONLY=1")
+    try:
+        judge_cap = Decimal(raw)
+    except InvalidOperation:
+        judge_cap = None
+    if (
+        judge_cap is None
+        or not judge_cap.is_finite()
+        or judge_cap <= Decimal(0)
+        or (research_cap + judge_cap) > MAX_SMOKE_USD
+    ):
+        _refuse("invalid judge budget or combined budget exceeds cap")
+    if not os.environ.get("LIVE_JUDGE_API_KEY", "").strip():
+        _refuse("LIVE_JUDGE_API_KEY is required when LIVE_SMOKE_JUDGE_MAX_USD is set")
+    return judge_cap
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -78,9 +107,30 @@ def live_limits() -> dict[str, Any]:
         and Decimal(0) <= cap <= MAX_SMOKE_USD
     ):
         _refuse("the stack does not report acceptable live limits")
+    judge_cap = _resolve_judge_cap(cap)
+    reported_judge_cap = limits.get("judge_cap_usd")
+    if judge_cap is not None or reported_judge_cap is not None:
+        try:
+            stack_judge_cap = (
+                Decimal(str(reported_judge_cap))
+                if reported_judge_cap is not None
+                else None
+            )
+        except InvalidOperation:
+            stack_judge_cap = None
+        if (
+            judge_cap is None
+            or stack_judge_cap is None
+            or not stack_judge_cap.is_finite()
+            or stack_judge_cap != judge_cap
+        ):
+            _refuse("the stack judge_cap_usd does not match LIVE_SMOKE_JUDGE_MAX_USD")
     if not fits_before_utc_midnight(time.time()):
         _refuse("the run could cross UTC midnight")
-    return dict(limits)
+    resolved = dict(limits)
+    if judge_cap is not None:
+        resolved["judge_cap_usd"] = str(judge_cap)
+    return resolved
 
 
 def _staging() -> Path:
@@ -153,8 +203,150 @@ async def _poll(
     raise TimeoutError(f"{path} did not finish within {timeout_s}s: {body}")
 
 
+async def _judge_claims(
+    client: httpx.AsyncClient,
+    account: Account,
+    run_id: str,
+    judge_max_usd: str,
+    outcome: dict[str, Any],
+    *,
+    expected_artifact_id: str | None = None,
+) -> None:
+    api_key = os.environ.get("LIVE_JUDGE_API_KEY", "").strip()
+    assert api_key, "LIVE_JUDGE_API_KEY must be set when judge is enabled"
+    headers = {
+        **account.headers,
+        "X-Live-Control-Token": os.environ.get("LIVE_CONTROL_TOKEN", ""),
+    }
+    response = await client.post(
+        f"/__live__/runs/{run_id}/judge-claims",
+        headers=headers,
+        json={
+            "openrouter_api_key": api_key,
+            "max_usd": judge_max_usd,
+            "pass_key": "live-smoke",
+        },
+        timeout=180.0,
+    )
+    assert response.status_code == 200, f"judge-claims failed: {response.status_code}"
+    body: dict[str, Any] = response.json()
+    receipt = {
+        key: body.get(key)
+        for key in (
+            "run_id",
+            "artifact_id",
+            "model",
+            "generator_pin",
+            "judged_count",
+            "recorded_count",
+            "abstentions",
+            "skipped_reason",
+            "max_usd",
+            "known_calls",
+            "unknown_calls",
+            "open_calls",
+            "total_tokens",
+            "cost_usd",
+            "unknown_cost_usd",
+            "budget_exceeded",
+        )
+    }
+    outcome["judge"] = receipt
+    _write_json(_staging() / "live" / "live_judge.json", receipt)
+    if receipt["budget_exceeded"]:
+        _write_json(
+            _staging() / "live" / "budget_refusal.json", {"judge_run_id": run_id}
+        )
+    cost = Decimal(str(receipt["cost_usd"]))
+    unknown_cost = Decimal(str(receipt["unknown_cost_usd"]))
+    assert receipt["run_id"] == run_id, receipt
+    assert isinstance(receipt["artifact_id"], str) and receipt["artifact_id"].strip(), (
+        receipt
+    )
+    if expected_artifact_id is not None:
+        assert receipt["artifact_id"] == expected_artifact_id, receipt
+    assert isinstance(receipt["model"], str) and receipt["model"].strip(), receipt
+    assert (
+        isinstance(receipt["generator_pin"], str) and receipt["generator_pin"].strip()
+    ), receipt
+    assert Decimal(str(receipt["max_usd"])) == Decimal(judge_max_usd), receipt
+    assert receipt["skipped_reason"] is None, receipt
+    assert receipt["judged_count"] >= 1, receipt
+    assert receipt["recorded_count"] >= 1, receipt
+    assert receipt["known_calls"] >= 1, receipt
+    assert receipt["unknown_calls"] == 0, receipt
+    assert receipt["open_calls"] == 0, receipt
+    assert receipt["total_tokens"] > 0, receipt
+    assert Decimal(0) < cost <= Decimal(judge_max_usd), receipt
+    assert unknown_cost == Decimal(0), receipt
+    assert receipt["budget_exceeded"] is False, receipt
+
+
+_RUN_HTML_LABELS = (
+    "Supported",
+    "Partially supported",
+    "Disputed",
+    "Judge abstained",
+    "Unsupported",
+    "Ungrounded",
+    "Not evaluated",
+)
+_FORBIDDEN_RUN_HTML_SNIPPETS = (
+    "Research Quality Metrics",
+    "Analyzed 0 sources",
+    "Identified 0 key findings",
+    "no_evidence_slot",
+    "claim_unsupported",
+    "state-of-the-art AI research methodologies",
+)
+
+
+def _verify_run_bound_html(html_text: str, report_content: Any) -> None:
+    raw = (
+        report_content
+        if isinstance(report_content, str)
+        else json.dumps(report_content, ensure_ascii=False, separators=(",", ":"))
+    )
+    extracted = extract_grounded_findings(raw)
+    if extracted is None or not extracted.findings:
+        return
+    inventory = build_structured_finding_inventory(
+        artifact_id="live-smoke-html-check",
+        artifact_kind="research_report",
+        source=raw,
+    )
+    if inventory.policy_id != STRUCTURED_FINDINGS_POLICY_ID or not inventory.claims:
+        return
+    material_spans = {claim.span for claim in inventory.claims}
+    material_findings = [
+        finding for finding in extracted.findings if finding.span in material_spans
+    ]
+    if not material_findings:
+        return
+    assert "<article>" in html_text, "run-bound HTML missing finding articles"
+    assert "Finding 1" in html_text, "run-bound HTML missing numbered findings"
+    assert any(f"· {label}</small>" in html_text for label in _RUN_HTML_LABELS), (
+        "run-bound HTML missing support status labels"
+    )
+    for snippet in _FORBIDDEN_RUN_HTML_SNIPPETS:
+        assert snippet not in html_text, (
+            f"run-bound HTML contains forbidden {snippet!r}"
+        )
+    unescaped = html_lib.unescape(html_text)
+    for finding in material_findings:
+        expected = _strip_trailing_evidence_ids(
+            finding.prose_text, finding.evidence_ids or ()
+        )
+        assert expected in unescaped, f"finding missing from HTML: {expected!r}"
+
+
 async def _research(
-    client: httpx.AsyncClient, account: Account, outcome: dict[str, Any]
+    client: httpx.AsyncClient,
+    account: Account,
+    outcome: dict[str, Any],
+    *,
+    require_citations: bool = False,
+    judge_max_usd: str | None = None,
 ) -> None:
     run_id = await launch_run(client, account, objective=RESEARCH_REQUEST)
     outcome["research"] = {"run_id": run_id, "run_status": "launched"}
@@ -210,13 +402,28 @@ async def _research(
     )
     assert report["content"] is not None
     assert await _stored_digest_matches(run_id)
+    report_artifact_id = report.get("artifact_id")
+    if isinstance(report_artifact_id, str) and report_artifact_id.strip():
+        outcome["research"]["artifact_id"] = report_artifact_id
+    else:
+        report_artifact_id = None
     _write_json(_staging() / "live/research-output.json", report)
+
+    if judge_max_usd is not None:
+        await _judge_claims(
+            client,
+            account,
+            run_id,
+            judge_max_usd,
+            outcome,
+            expected_artifact_id=report_artifact_id,
+        )
 
     generated = await client.post(
         "/api/v1/reports/generate",
         headers=account.headers,
         json={
-            "title": "Live smoke research brief",
+            "title": "Sleep and memory",
             "query": RESEARCH_REQUEST,
             "run_id": run_id,
             "formats": ["html", "json"],
@@ -246,14 +453,16 @@ async def _research(
         )
         assert excerpt.status_code == 200, excerpt.text
         excerpts[evidence_id] = excerpt.json()
-    if brief["citations"]:
-        receipt = proof_bundle.verify_citations(brief, excerpts, html.text)
-        assert receipt.status == "pass", receipt.detail
-    outcome["research"]["citation_verified"] = True if excerpts else "none_minted"
-
     staging = _staging()
     _write_json(staging / "report" / "research-brief.json", brief)
     (staging / "report" / "research-brief.html").write_text(html.text, encoding="utf-8")
+    if require_citations or brief["citations"]:
+        receipt = proof_bundle.verify_citations(brief, excerpts, html.text)
+        outcome["research"]["citation_verified"] = receipt.status == "pass"
+        assert receipt.status == "pass", receipt.detail
+        _verify_run_bound_html(html.text, report["content"])
+    else:
+        outcome["research"]["citation_verified"] = "none_minted"
 
 
 async def _critique(
@@ -333,18 +542,19 @@ def build_receipts(
     A receipt for a path that never reached the journal is left out, so the
     bundle records it as missing rather than as a pass.
     """
-    receipts: dict[str, dict[str, Any]] = {
-        "live_spend": {
-            "cap_usd": limits["daily_cap_usd"],
-            "daily_budget_limit_usd": costs["daily_budget_limit_usd"],
-            "total_counted_cost_usd": costs["total_counted_cost_usd"],
-            "total_counted_tokens": costs["total_counted_tokens"],
-            "known_calls": costs["known_calls"],
-            "unknown_calls": costs["unknown_calls"],
-            "open_calls": costs["open_calls"],
-            "runs": costs["runs"],
-        }
+    live_spend: dict[str, Any] = {
+        "cap_usd": limits["daily_cap_usd"],
+        "daily_budget_limit_usd": costs["daily_budget_limit_usd"],
+        "total_counted_cost_usd": costs["total_counted_cost_usd"],
+        "total_counted_tokens": costs["total_counted_tokens"],
+        "known_calls": costs["known_calls"],
+        "unknown_calls": costs["unknown_calls"],
+        "open_calls": costs["open_calls"],
+        "runs": costs["runs"],
     }
+    if limits.get("judge_cap_usd") is not None:
+        live_spend["judge_cap_usd"] = str(limits["judge_cap_usd"])
+    receipts: dict[str, dict[str, Any]] = {"live_spend": live_spend}
     served = {"model": limits["model"], "serving_model": limits["serving_model"]}
     research = outcome.get("research") or {}
     if entry := _spend_entry(costs, "research_run", research.get("run_id", "")):
@@ -354,6 +564,8 @@ def build_receipts(
             "workflow_id": RESEARCH_WORKFLOW_ID,
             **_accounting(entry),
         }
+    if judge := outcome.get("judge"):
+        receipts["live_judge"] = dict(judge)
     critique = outcome.get("critique") or {}
     # The journal names a critique's calls by their document-job owner.
     owner_id = f"critique:{critique.get('critique_id', '')}"
@@ -397,23 +609,39 @@ async def _record_spend(
 async def test_one_capped_paid_run_of_research_and_critique(
     live_limits: dict[str, Any],
 ) -> None:
+    research_only = os.environ.get("LIVE_SMOKE_RESEARCH_ONLY") == "1"
+    judge_max_usd = live_limits.get("judge_cap_usd") if research_only else None
     outcome: dict[str, Any] = {}
     async with httpx.AsyncClient(base_url=BASE_URL, timeout=60.0) as client:
         account = await register(client, "live")
         try:
-            await _research(client, account, outcome)
-            await _critique(client, account, outcome)
+            await _research(
+                client,
+                account,
+                outcome,
+                require_citations=research_only,
+                judge_max_usd=judge_max_usd,
+            )
+            if not research_only:
+                await _critique(client, account, outcome)
         finally:
             costs = await _record_spend(client, account, live_limits, outcome)
 
     cap = Decimal(live_limits["daily_cap_usd"])
     assert Decimal(costs["daily_budget_limit_usd"]) == cap
     assert Decimal(costs["total_counted_cost_usd"]) <= cap
+    assert costs["known_calls"] >= 1, costs
     assert costs["unknown_calls"] == 0
     assert costs["open_calls"] == 0
     research_id = outcome["research"]["run_id"]
-    critique_owner = f"critique:{outcome['critique']['critique_id']}"
     _require_clean_accounting(_spend_entry(costs, "research_run", research_id), 1)
-    _require_clean_accounting(
-        _spend_entry(costs, "document_job", critique_owner), len(ROLES)
-    )
+    if judge := outcome.get("judge"):
+        total_combined = Decimal(costs["total_counted_cost_usd"]) + Decimal(
+            str(judge["cost_usd"])
+        )
+        assert total_combined <= MAX_SMOKE_USD, (costs, judge)
+    if not research_only:
+        critique_owner = f"critique:{outcome['critique']['critique_id']}"
+        _require_clean_accounting(
+            _spend_entry(costs, "document_job", critique_owner), len(ROLES)
+        )

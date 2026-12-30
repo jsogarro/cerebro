@@ -7,8 +7,9 @@ MASR router all shipped "covered" while nothing executed them.
 
 This is a static import graph (``ast``, including function-local imports) from
 the processes and scripts the repository actually starts: the API (``uvicorn
-src.api.main:app``), the ``research-cli`` script, the live agent cost pilot,
-and standalone operational scripts under ``scripts/*.py``.
+src.api.main:app``), the live smoke API (``uvicorn tests.e2e.live_stack_app:app``
+in ``docker-compose.live.yml``), the ``research-cli`` script, the live agent cost
+pilot, and standalone operational scripts under ``scripts/*.py``.
 
 It is a **ratchet**. ``KNOWN_UNREACHABLE`` lists today's unreachable modules and
 may only shrink: a new unreachable module fails, and so does a baseline entry
@@ -24,12 +25,18 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC = REPO_ROOT / "src"
 SCRIPTS = REPO_ROOT / "scripts"
+LIVE_COMPOSE = REPO_ROOT / "docker-compose.live.yml"
 
 # The last entry is the agent cost pilot, run by evals/live/test_cost_pilot.py.
 ENTRY_POINTS = (
     "src.api.main",
     "src.cli.main",
     "src.evals.pilot_runner",
+)
+
+# Processes started by compose outside src/ (verified against docker-compose.live.yml).
+PROCESS_ENTRY_POINTS: tuple[tuple[str, Path], ...] = (
+    ("tests.e2e.live_stack_app", REPO_ROOT / "tests" / "e2e" / "live_stack_app.py"),
 )
 
 KNOWN_UNREACHABLE: frozenset[str] = frozenset()
@@ -76,8 +83,8 @@ def unreachable_modules() -> set[str]:
     index = _module_index()
     seen: set[str] = set()
     stack = list(ENTRY_POINTS)
-    for script_name, script_path in _script_entry_points():
-        stack.extend(_imported_modules(script_name, script_path, index) - seen)
+    for entry_name, entry_path in (*_script_entry_points(), *PROCESS_ENTRY_POINTS):
+        stack.extend(_imported_modules(entry_name, entry_path, index) - seen)
     while stack:
         name = stack.pop()
         if name not in seen:
@@ -107,3 +114,6 @@ def test_unreachable_baseline_only_shrinks() -> None:
 def test_entry_points_exist() -> None:
     index = _module_index()
     assert all(entry in index for entry in ENTRY_POINTS)
+    assert all(path.is_file() for _, path in PROCESS_ENTRY_POINTS)
+    compose_text = LIVE_COMPOSE.read_text(encoding="utf-8")
+    assert "tests.e2e.live_stack_app:app" in compose_text

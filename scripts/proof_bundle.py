@@ -592,7 +592,21 @@ REQUIRED: dict[str, TierRequirements] = {
         phases=("live_smoke",),
         require_playwright=False,
     ),
+    "live_research": TierRequirements(
+        subsystems=(),
+        receipts=(
+            "live_research",
+            "live_spend",
+            "ready",
+            "otel",
+            "secret_scan",
+        ),
+        phases=("live_smoke",),
+        require_playwright=False,
+    ),
 }
+
+_LIVE_TIERS: frozenset[str] = frozenset({"live", "live_research"})
 
 
 @dataclass(frozen=True)
@@ -1550,7 +1564,7 @@ def ready_receipt(body: Mapping[str, Any] | None, tier: str) -> Receipt:
     if tier == "offline":
         if grammar_val != "ok":
             problems.append(f"grammar={grammar_val!r} (offline requires 'ok')")
-    elif tier == "live":
+    elif tier in _LIVE_TIERS:
         if grammar_val not in {"ok", "disabled"}:
             problems.append(f"grammar={grammar_val!r}")
     else:
@@ -2124,6 +2138,8 @@ def _test_failures(tests: Mapping[str, Any], require_playwright: bool) -> list[s
     if not isinstance(py, Mapping) or py.get("status") != "ok":
         failures.append("python junit: missing or malformed")
     else:
+        if py.get("passed", 0) < 1:
+            failures.append("python tests passed: 0")
         for key, label in (
             ("failed", "python tests failed"),
             ("errors", "python tests errored"),
@@ -2168,8 +2184,11 @@ def _subsystem_failures(
 def _receipt_failures(
     receipts: Mapping[str, Any], required_names: Sequence[str]
 ) -> list[str]:
+    names = list(required_names)
+    if "live_judge" in receipts and "live_judge" not in names:
+        names.append("live_judge")
     failures: list[str] = []
-    for name in required_names:
+    for name in names:
         rec = receipts.get(name)
         if not isinstance(rec, Mapping) or rec.get("status") != "pass":
             status = rec.get("status") if isinstance(rec, Mapping) else "missing"
@@ -2210,6 +2229,7 @@ def render_summary(manifest: Mapping[str, Any]) -> str:
     py = (manifest.get("tests") or {}).get("python") or {}
     pw = (manifest.get("tests") or {}).get("playwright") or {}
 
+    receipts = manifest.get("receipts") or {}
     lines = [
         f"# E2E Verification Summary ({tier})",
         "",
@@ -2217,6 +2237,10 @@ def render_summary(manifest: Mapping[str, Any]) -> str:
         f"- **Git SHA:** `{manifest.get('git_sha', 'unknown')}` (dirty: `{manifest.get('git_dirty', False)}`)",
         f"- **Schema Version:** `{manifest.get('schema_version', SCHEMA_VERSION)}`",
     ]
+    if tier == "live_research" and "live_judge" not in receipts:
+        lines.append(
+            "- **Scope:** diagnostic only (unjudged research-only run; pass `--judge-max-usd` for live claim-support judging)"
+        )
     if py.get("status") == "ok":
         lines.append(
             f"- **Python E2E:** {py.get('passed', 0)}/{py.get('total', 0)} passed, "
@@ -2234,11 +2258,13 @@ def render_summary(manifest: Mapping[str, Any]) -> str:
         )
 
     lines.extend(["", "## Receipts", ""])
-    receipts = manifest.get("receipts") or {}
+    receipt_names = list(REQUIRED.get(tier, REQUIRED["offline"]).receipts)
+    if "live_judge" in receipts and "live_judge" not in receipt_names:
+        receipt_names.append("live_judge")
     lines.extend(
         f"- `{name}`: **{(receipts.get(name) or {'status': 'missing'}).get('status')}** — "
         f"{(receipts.get(name) or {}).get('detail', '')}"
-        for name in REQUIRED.get(tier, REQUIRED["offline"]).receipts
+        for name in receipt_names
     )
 
     subsystems = manifest.get("subsystems") or []
@@ -2701,7 +2727,10 @@ def _check_live_call_accounting(
 
 
 def live_research_receipt(
-    data: Mapping[str, Any] | None, spend_data: Mapping[str, Any] | None = None
+    data: Mapping[str, Any] | None,
+    spend_data: Mapping[str, Any] | None = None,
+    *,
+    require_citations: bool = False,
 ) -> Receipt:
     if not isinstance(data, Mapping):
         return Receipt("missing", "live/live_research.json missing")
@@ -2713,11 +2742,12 @@ def live_research_receipt(
     run_status = data.get("run_status", data.get("status"))
     if run_status != "succeeded":
         problems.append(f"run status={run_status!r}")
-    if "citation_verified" not in data or data["citation_verified"] not in {
-        True,
-        "none_minted",
-    }:
-        problems.append(f"citation_verified={data.get('citation_verified')!r}")
+    cit_val = data.get("citation_verified")
+    citation_ok = cit_val is True or (
+        not require_citations and cit_val == "none_minted"
+    )
+    if not citation_ok:
+        problems.append(f"citation_verified={cit_val!r}")
     tokens = data.get("tokens")
     if not _is_strict_int(tokens) or tokens < 0:
         problems.append(f"tokens={tokens!r}")
@@ -2810,6 +2840,198 @@ def _check_live_spend_runs(runs: Any) -> list[str]:
     return problems
 
 
+_LIVE_SMOKE_HARD_MAX_USD = Decimal("0.25")
+_EXPECTED_LIVE_JUDGE_MODEL = "openai/gpt-5.4-mini"
+
+
+def _check_live_judge_identity_cross_checks(
+    data: Mapping[str, Any],
+    research_data: Mapping[str, Any] | None,
+    *,
+    report_artifact_id: str | None = None,
+) -> list[str]:
+    problems: list[str] = []
+    research_run_id = (
+        research_data.get("run_id") if isinstance(research_data, Mapping) else None
+    )
+    if (
+        not isinstance(research_run_id, str)
+        or not research_run_id.strip()
+        or data.get("run_id") != research_run_id
+    ):
+        problems.append(
+            f"judge run_id={data.get('run_id')!r} != research run_id={research_run_id!r}"
+        )
+    research_model = (
+        research_data.get("model") if isinstance(research_data, Mapping) else None
+    )
+    if isinstance(research_model, str) and research_model.strip():
+        expected_pin = f"gemini/{research_model}"
+        if data.get("generator_pin") != expected_pin:
+            problems.append(
+                f"generator_pin={data.get('generator_pin')!r} != {expected_pin!r}"
+            )
+    expected_artifact_id = (
+        research_data.get("artifact_id")
+        if isinstance(research_data, Mapping)
+        and isinstance(research_data.get("artifact_id"), str)
+        and research_data["artifact_id"].strip()
+        else report_artifact_id
+    )
+    if not isinstance(expected_artifact_id, str) or not expected_artifact_id.strip():
+        problems.append("missing corroborating report artifact_id for live_judge")
+    elif data.get("artifact_id") != expected_artifact_id:
+        problems.append(
+            f"judge artifact_id={data.get('artifact_id')!r} != report artifact_id={expected_artifact_id!r}"
+        )
+    return problems
+
+
+def _check_live_judge_spend_cross_checks(
+    data: Mapping[str, Any],
+    spend_data: Mapping[str, Any] | None,
+    judge_max: Decimal | None,
+    cost: Decimal | None,
+) -> list[str]:
+    if not isinstance(spend_data, Mapping):
+        return ["live/live_spend.json missing for live_judge cross-check"]
+    problems: list[str] = []
+
+    spend_judge_cap = _parse_decimal(spend_data.get("judge_cap_usd"))
+    if spend_judge_cap is None or (
+        judge_max is not None and spend_judge_cap != judge_max
+    ):
+        problems.append(
+            f"judge max_usd={data.get('max_usd')!r} != spend judge_cap_usd={spend_data.get('judge_cap_usd')!r}"
+        )
+    research_cap = _parse_decimal(spend_data.get("cap_usd"))
+    if research_cap is None or (
+        judge_max is not None and (research_cap + judge_max) > _LIVE_SMOKE_HARD_MAX_USD
+    ):
+        problems.append(
+            f"combined caps exceed {_LIVE_SMOKE_HARD_MAX_USD} USD "
+            f"(research={spend_data.get('cap_usd')!r}, judge={data.get('max_usd')!r})"
+        )
+    research_spent = _parse_decimal(spend_data.get("total_counted_cost_usd"))
+    if research_spent is None or (
+        cost is not None and (research_spent + cost) > _LIVE_SMOKE_HARD_MAX_USD
+    ):
+        problems.append(
+            f"combined spend exceeds {_LIVE_SMOKE_HARD_MAX_USD} USD "
+            f"(research={spend_data.get('total_counted_cost_usd')!r}, judge={data.get('cost_usd')!r})"
+        )
+    return problems
+
+
+def _check_live_judge_relations(data: Mapping[str, Any]) -> list[str]:
+    problems: list[str] = []
+    judged = data.get("judged_count")
+    recorded = data.get("recorded_count")
+    known = data.get("known_calls")
+    if _is_strict_int(judged) and _is_strict_int(known) and judged > known:
+        problems.append(f"judged_count={judged} > known_calls={known}")
+    if _is_strict_int(judged) and _is_strict_int(recorded) and judged > recorded:
+        problems.append(f"judged_count={judged} > recorded_count={recorded}")
+    if _is_strict_int(known) and _is_strict_int(recorded) and known > recorded:
+        problems.append(f"known_calls={known} > recorded_count={recorded}")
+    if "abstentions" in data:
+        abstentions = data.get("abstentions")
+        if not isinstance(abstentions, list) or not all(
+            isinstance(item, Mapping) for item in abstentions
+        ):
+            problems.append("abstentions malformed")
+        elif (
+            _is_strict_int(judged)
+            and _is_strict_int(recorded)
+            and (judged + len(abstentions)) > recorded
+        ):
+            problems.append(
+                f"judged_count={judged} + abstentions={len(abstentions)} > recorded_count={recorded}"
+            )
+    return problems
+
+
+def _check_live_judge_counts(data: Mapping[str, Any]) -> list[str]:
+    problems: list[str] = []
+    for field in ("run_id", "artifact_id", "model", "generator_pin"):
+        val = data.get(field)
+        if not isinstance(val, str) or not val.strip():
+            problems.append(f"missing {field}")
+    if data.get("model") != _EXPECTED_LIVE_JUDGE_MODEL:
+        problems.append(
+            f"model={data.get('model')!r} != {_EXPECTED_LIVE_JUDGE_MODEL!r}"
+        )
+    if data.get("skipped_reason") is not None:
+        problems.append(f"skipped_reason={data.get('skipped_reason')!r}")
+    if data.get("budget_exceeded") is not False:
+        problems.append(f"budget_exceeded={data.get('budget_exceeded')!r}")
+    for key, min_val, exact in (
+        ("judged_count", 1, None),
+        ("recorded_count", 1, None),
+        ("known_calls", 1, None),
+        ("total_tokens", 1, None),
+        ("unknown_calls", 0, 0),
+        ("open_calls", 0, 0),
+    ):
+        val = data.get(key)
+        invalid = (
+            not _is_strict_int(val)
+            or val < min_val
+            or (exact is not None and val != exact)
+        )
+        if invalid:
+            problems.append(f"{key}={val!r}")
+    problems.extend(_check_live_judge_relations(data))
+    return problems
+
+
+def _check_live_judge_amounts(
+    data: Mapping[str, Any],
+) -> tuple[list[str], Decimal | None, Decimal | None]:
+    problems: list[str] = []
+    judge_max = _parse_decimal(data.get("max_usd"))
+    if judge_max is None or judge_max <= 0:
+        problems.append(f"max_usd={data.get('max_usd')!r}")
+    cost = _parse_decimal(data.get("cost_usd"))
+    if cost is None or cost <= 0 or (judge_max is not None and cost > judge_max):
+        problems.append(f"cost_usd={data.get('cost_usd')!r}")
+    unknown_cost = _parse_decimal(data.get("unknown_cost_usd"))
+    if unknown_cost is None or unknown_cost != 0:
+        problems.append(f"unknown_cost_usd={data.get('unknown_cost_usd')!r}")
+    return problems, judge_max, cost
+
+
+def live_judge_receipt(
+    data: Mapping[str, Any] | None,
+    spend_data: Mapping[str, Any] | None = None,
+    research_data: Mapping[str, Any] | None = None,
+    *,
+    present_on_disk: bool = False,
+    report_artifact_id: str | None = None,
+) -> Receipt:
+    if not isinstance(data, Mapping):
+        if present_on_disk:
+            return Receipt("fail", "live/live_judge.json malformed")
+        return Receipt("missing", "live/live_judge.json missing")
+    problems = _check_live_judge_counts(data)
+    amount_problems, judge_max, cost = _check_live_judge_amounts(data)
+    problems.extend(amount_problems)
+    problems.extend(
+        _check_live_judge_identity_cross_checks(
+            data, research_data, report_artifact_id=report_artifact_id
+        )
+    )
+    problems.extend(
+        _check_live_judge_spend_cross_checks(data, spend_data, judge_max, cost)
+    )
+    if problems:
+        return Receipt("fail", "; ".join(problems))
+    return Receipt(
+        "pass",
+        f"judge {data['run_id']} ({data['model']}): {data['known_calls']} call(s), {cost} USD <= cap {judge_max} USD",
+    )
+
+
 def live_spend_receipt(data: Mapping[str, Any] | None) -> Receipt:
     if not isinstance(data, Mapping):
         return Receipt("missing", "live/live_spend.json missing")
@@ -2827,6 +3049,14 @@ def live_spend_receipt(data: Mapping[str, Any] | None) -> Receipt:
         problems.append(
             f"total_counted_cost_usd={data.get('total_counted_cost_usd')!r} exceeds cap {data.get('cap_usd')!r}"
         )
+    if data.get("judge_cap_usd") is not None:
+        judge_cap = _parse_decimal(data.get("judge_cap_usd"))
+        if (
+            judge_cap is None
+            or judge_cap <= 0
+            or (cap is not None and (cap + judge_cap) > _LIVE_SMOKE_HARD_MAX_USD)
+        ):
+            problems.append(f"judge_cap_usd={data.get('judge_cap_usd')!r}")
     for key, min_val, exact in (
         ("total_counted_tokens", 0, None),
         ("known_calls", 1, None),
@@ -2850,15 +3080,50 @@ def live_spend_receipt(data: Mapping[str, Any] | None) -> Receipt:
     )
 
 
-def _live_staging_receipts(staging: Path) -> dict[str, dict[str, str]]:
+def _live_staging_receipts(
+    staging: Path, *, tier: str = "live"
+) -> dict[str, dict[str, str]]:
     spend_data = _read_json_if_present(staging / "live" / "live_spend.json")
     research_data = _read_json_if_present(staging / "live" / "live_research.json")
-    critique_data = _read_json_if_present(staging / "live" / "live_critique.json")
-    return {
-        "live_research": live_research_receipt(research_data, spend_data).to_dict(),
-        "live_critique": live_critique_receipt(critique_data, spend_data).to_dict(),
+    judge_path = staging / "live" / "live_judge.json"
+    judge_data = _read_json_if_present(judge_path)
+    receipts = {
+        "live_research": live_research_receipt(
+            research_data,
+            spend_data,
+            require_citations=(tier == "live_research"),
+        ).to_dict(),
         "live_spend": live_spend_receipt(spend_data).to_dict(),
     }
+    if tier == "live":
+        critique_data = _read_json_if_present(staging / "live" / "live_critique.json")
+        receipts["live_critique"] = live_critique_receipt(
+            critique_data, spend_data
+        ).to_dict()
+    judge_opted_in = (
+        isinstance(spend_data, Mapping) and spend_data.get("judge_cap_usd") is not None
+    )
+    if judge_opted_in or judge_path.exists():
+        if tier != "live_research":
+            receipts["live_judge"] = Receipt(
+                "fail", f"live_judge not permitted on tier {tier!r}"
+            ).to_dict()
+        else:
+            report_output = _read_json_if_present(
+                staging / "live" / "research-output.json"
+            )
+            raw_aid = (report_output or {}).get("artifact_id")
+            report_artifact_id = (
+                raw_aid if isinstance(raw_aid, str) and raw_aid.strip() else None
+            )
+            receipts["live_judge"] = live_judge_receipt(
+                judge_data,
+                spend_data,
+                research_data,
+                present_on_disk=judge_path.exists(),
+                report_artifact_id=report_artifact_id,
+            ).to_dict()
+    return receipts
 
 
 def _build_staging_receipts(
@@ -2885,7 +3150,7 @@ def _build_staging_receipts(
             _offline_staging_receipts(staging, phases, pw_report, alembic_block)
         )
     else:
-        receipts.update(_live_staging_receipts(staging))
+        receipts.update(_live_staging_receipts(staging, tier=tier))
     return receipts, alembic_block
 
 
@@ -2911,7 +3176,7 @@ def _sanitize_allowlisted_files(
         allowlisted.extend(
             f"snapshots/{p.name}" for p in sorted(snaps_dir.glob("run-*.json"))
         )
-    if tier == "live" and (staging / "live").is_dir():
+    if tier in _LIVE_TIERS and (staging / "live").is_dir():
         allowlisted.extend(
             f"live/{p.name}" for p in sorted((staging / "live").glob("*.json"))
         )
@@ -3144,7 +3409,7 @@ def _finalize_inner(
     sanitized_tmp = staging / "sanitized.tmp"
     extra_needles = (
         [os.environ["GEMINI_API_KEY"].strip()]
-        if tier == "live" and os.environ.get("GEMINI_API_KEY", "").strip()
+        if tier in _LIVE_TIERS and os.environ.get("GEMINI_API_KEY", "").strip()
         else []
     )
     needles = load_needles(staging / "needles", extra_needles=extra_needles)
@@ -3761,7 +4026,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_prep = sub.add_parser("prepare", help="Write bootstrap diagnostic manifest.")
     p_prep.add_argument("--publish", required=True)
-    p_prep.add_argument("--tier", choices=("offline", "live"), default="offline")
+    p_prep.add_argument("--tier", choices=tuple(REQUIRED), default="offline")
 
     p_col = sub.add_parser("collect", help="Collect live-stack evidence into staging.")
     p_col.add_argument("--base-url", required=True)
@@ -3776,7 +4041,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_fin.add_argument("--staging", required=True)
     p_fin.add_argument("--publish", required=True)
-    p_fin.add_argument("--tier", choices=("offline", "live"), required=True)
+    p_fin.add_argument("--tier", choices=tuple(REQUIRED), required=True)
     p_fin.add_argument("--expect-clean-tree", action="store_true")
 
     p_sel = sub.add_parser("select", help="Print the uploadable publish subdirectory.")

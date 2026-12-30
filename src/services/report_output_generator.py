@@ -15,7 +15,6 @@ from src.models.report import (
     ReportFormat,
     ReportOutput,
     format_score,
-    source_label,
     strip_control_chars,
 )
 from src.services.exporters import (
@@ -30,6 +29,7 @@ from src.services.report_config import (
     ReportSettings,
     ReportTemplateConfig,
 )
+from src.services.report_source_projection import report_source_label
 from src.services.template_renderer import TemplateRenderer, TemplateRenderingError
 
 logger = get_logger()
@@ -131,7 +131,9 @@ class ReportOutputGenerator:
         markdown += (
             f"**Quality Score:** {format_score(report.metadata.quality_score)}\n\n"
         )
-        if label := source_label(report.metadata.source_kind):
+        if label := report_source_label(
+            report.metadata.source_kind, report.metadata.evaluation_availability
+        ):
             markdown += f"*{label}*\n\n"
 
         if report.executive_summary:
@@ -220,7 +222,9 @@ class ReportOutputGenerator:
         <strong>Quality Score:</strong> {format_score(report.metadata.quality_score)}
     </div>
 """
-        if label := source_label(report.metadata.source_kind):
+        if label := report_source_label(
+            report.metadata.source_kind, report.metadata.evaluation_availability
+        ):
             html += f"<p><em>{esc(label)}</em></p>"
 
         if report.executive_summary:

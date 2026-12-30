@@ -1,0 +1,43 @@
+"""Offline claim-support judge core (G07 D-F / Task 5)."""
+
+from src.evals.judges.claim_support import (
+    EVALUATOR_ID,
+    EVALUATOR_VERSION,
+    GATE_POSITIVE_STATUSES,
+    MAX_EXCERPT_CHARS,
+    AtomJudgement,
+    AtomVerdict,
+    ClaimAbstention,
+    ClaimJudge,
+    ClaimJudgeRequest,
+    ClaimSupportEvaluation,
+    ClaimSupportEvaluator,
+    EvidenceExcerpt,
+    InvalidJudgeOutputError,
+    JudgeCallResult,
+    JudgeOutput,
+    TopLevelVerdict,
+    VerdictAtomMismatchError,
+    aggregate_atoms,
+)
+
+__all__ = [
+    "EVALUATOR_ID",
+    "EVALUATOR_VERSION",
+    "GATE_POSITIVE_STATUSES",
+    "MAX_EXCERPT_CHARS",
+    "AtomJudgement",
+    "AtomVerdict",
+    "ClaimAbstention",
+    "ClaimJudge",
+    "ClaimJudgeRequest",
+    "ClaimSupportEvaluation",
+    "ClaimSupportEvaluator",
+    "EvidenceExcerpt",
+    "InvalidJudgeOutputError",
+    "JudgeCallResult",
+    "JudgeOutput",
+    "TopLevelVerdict",
+    "VerdictAtomMismatchError",
+    "aggregate_atoms",
+]

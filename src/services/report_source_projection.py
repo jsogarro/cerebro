@@ -16,24 +16,48 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.core.claims.run_citations import RunCitations
 from src.models.db.research_project import ProjectStatus, ResearchProject
 from src.models.db.research_result import ResearchResult
+from src.models.report import source_label
 
 # Only ``run_citation_input`` may set these; whatever a caller or a project row
 # carries under them is dropped, or a report could claim a run it never bound to.
 RUN_CITATION_KEYS = frozenset(
-    {"citation_binding", "citation_run_id", "bound_citations", "citation_gaps"}
+    {
+        "citation_binding",
+        "citation_run_id",
+        "bound_citations",
+        "citation_gaps",
+        "run_claims",
+        "run_evidence",
+        "evidence_paper_ids",
+        "retrieved_evidence_count",
+    }
 )
 
 
 class SourceKind(StrEnum):
     PROJECT_RESULTS = "project_results"
     USER_SUPPLIED = "user_supplied"
+    RUN_BOUND = "run_bound"
 
 
 class EvaluationAvailability(StrEnum):
     # Claim-support evaluation has no passes to read yet, so the only truthful
     # state is that none was attempted; "passed" must never be a default.
+    EVALUATED = "evaluated"
     NOT_ATTEMPTED = "not_attempted"
     UNAVAILABLE = "unavailable"
+
+
+def report_source_label(
+    source_kind: str | None,
+    evaluation_availability: str | None = None,
+) -> str | None:
+    """Return a truthful provenance label for any report source kind."""
+    if source_kind == SourceKind.RUN_BOUND.value:
+        if evaluation_availability == EvaluationAvailability.EVALUATED.value:
+            return "Verified run artifact \u2014 claim support evaluated"
+        return "Verified run artifact \u2014 claim support not evaluated"
+    return source_label(source_kind)
 
 
 class ReportSourceUnavailableError(Exception):
@@ -103,11 +127,45 @@ def run_citation_input(run_id: str, bound: RunCitations) -> dict[str, Any]:
         }
         for gap in bound.result.gaps
     ]
+    run_claims = [
+        {
+            "claim_id": claim.claim_id,
+            "text": claim.text,
+            "support_status": claim.support_status,
+            "explanation": claim.explanation,
+            "evidence_ids": list(claim.evidence_ids),
+            "source_evidence_ids": list(claim.source_evidence_ids),
+            "ungrounded": claim.ungrounded,
+        }
+        for claim in bound.claims
+    ]
+    run_evidence = {
+        eid: {
+            "title": ev.title,
+            "doi": ev.doi,
+            "source_uri": ev.source_uri,
+        }
+        for eid, ev in bound.evidence.items()
+    }
+    canonical = bound.evidence_paper_ids
+    retrieved_ids = (
+        set(bound.retrieved_evidence_ids) if bound.claims else set(bound.evidence)
+    )
+    cited_ids: set[str] = {
+        eid for c in minted if isinstance(eid := c.get("evidence_id"), str) and eid
+    }
+    distinct_retrieved = {
+        canonical.get(eid, eid) for eid in (retrieved_ids | cited_ids)
+    }
     return {
         "citation_binding": "run_bound",
         "citation_run_id": run_id,
         "bound_citations": minted,
         "citation_gaps": gaps,
+        "run_claims": run_claims,
+        "run_evidence": run_evidence,
+        "evidence_paper_ids": dict(canonical),
+        "retrieved_evidence_count": len(distinct_retrieved),
     }
 
 

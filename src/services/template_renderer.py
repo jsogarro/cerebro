@@ -23,10 +23,48 @@ except ImportError:
     markdown_module = None
     MARKDOWN_AVAILABLE = False
 
-from src.models.report import Report, ReportType, format_score, source_label
+from src.models.report import Report, ReportType, format_score, strip_control_chars
 from src.services.report_config import ReportSettings, ReportTemplateConfig
+from src.services.report_source_projection import SourceKind, report_source_label
 
 logger = get_logger()
+
+_SAFE_DOI_RE = re.compile(r"^10\.\d{4,9}/[^\s\"'<>]+$")
+
+
+def _safe_http_url(url: str | None) -> str | None:
+    if not isinstance(url, str):
+        return None
+    cleaned = strip_control_chars(url).strip()
+    if cleaned.startswith(("https://", "http://")) and not any(
+        ch in cleaned for ch in ('"', "'", "<", ">", " ")
+    ):
+        return cleaned
+    return None
+
+
+def _run_reference_parts(citation: Any) -> dict[str, str | None]:
+    label = strip_control_chars(str(citation.title or "")).strip()
+    if not label and citation.rendered:
+        label = strip_control_chars(str(citation.rendered)).strip()
+    raw_doi = (
+        strip_control_chars(str(citation.doi)).strip()
+        if isinstance(citation.doi, str) and citation.doi.strip()
+        else None
+    )
+    doi_url = (
+        f"https://doi.org/{raw_doi}"
+        if raw_doi and _SAFE_DOI_RE.match(raw_doi)
+        else None
+    )
+    source_url = _safe_http_url(citation.url)
+    return {
+        "label": label,
+        "doi": raw_doi,
+        "doi_url": doi_url,
+        "source_url": source_url,
+    }
+
 
 ALLOWED_REPORT_HTML_TAGS = {
     "a",
@@ -137,7 +175,7 @@ class TemplateRenderer:
             "format_number": self._format_number_filter,
             "format_percentage": self._format_percentage_filter,
             "format_score": format_score,
-            "source_label": source_label,
+            "source_label": report_source_label,
             "strip_markdown": self._strip_markdown_filter,
             "format_citation_count": self._format_citation_count_filter,
             "capitalize_words": self._capitalize_words_filter,
@@ -153,6 +191,7 @@ class TemplateRenderer:
             "count_words": self._count_words,
             "get_confidence_level": self._get_confidence_level,
             "format_date": self._format_date,
+            "run_reference_parts": _run_reference_parts,
         }
 
     def render_report(self, report: Report, template_name: str | None = None) -> str:
@@ -170,6 +209,8 @@ class TemplateRenderer:
             # Determine template to use
             if template_name:
                 template_file = template_name
+            elif report.metadata.source_kind == SourceKind.RUN_BOUND.value:
+                template_file = "run_findings.html.j2"
             else:
                 template_file = self._get_template_for_report_type(
                     report.configuration.type
@@ -241,11 +282,33 @@ class TemplateRenderer:
 
     def _build_template_context(self, report: Report) -> dict[str, Any]:
         """Build the context dictionary for template rendering."""
+        run_summary = next(
+            (
+                section.metadata["run_summary"]
+                for section in report.sections
+                if isinstance(section.metadata.get("run_summary"), dict)
+            ),
+            None,
+        )
+        run_report_view = next(
+            (
+                section.metadata["run_report_view"]
+                for section in report.sections
+                if isinstance(section.metadata.get("run_report_view"), dict)
+            ),
+            None,
+        )
         return {
             "report": report,
             "config": report.configuration,
             "metadata": report.metadata,
             "settings": self.settings,
+            "is_run_only": report.metadata.source_kind == SourceKind.RUN_BOUND.value,
+            "run_summary": run_summary,
+            "run_report_view": run_report_view,
+            "report_source_label": report_source_label(
+                report.metadata.source_kind, report.metadata.evaluation_availability
+            ),
             # Utility functions available in templates
             "enumerate": enumerate,
             "len": len,
