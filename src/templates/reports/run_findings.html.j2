@@ -83,7 +83,8 @@
         {% endfor %}
     </article>
     {% endfor %}
-    {% elif run_report_view %}
+    {% endif %}
+    {% if run_report_view and run_report_view.fallback_summary %}
     <article>
         <p>{{ run_report_view.fallback_summary }}</p>
         {% for src in run_report_view.fallback_citations %}

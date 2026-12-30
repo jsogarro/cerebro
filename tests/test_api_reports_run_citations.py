@@ -4,8 +4,11 @@ import hashlib
 import html as html_lib
 import json
 import re
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
-from uuid import uuid4
+from pathlib import Path
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi import BackgroundTasks, HTTPException
@@ -20,6 +23,7 @@ from src.core.claims.materiality import build_structured_finding_inventory
 from src.core.claims.resolution import RESOLVER_EVALUATOR_ID, RESOLVER_EVALUATOR_VERSION
 from src.core.claims.run_citations import (
     REPORT_KIND,
+    BoundClaim,
     BoundEvidence,
     RunCitations,
     bind_run_citations,
@@ -82,7 +86,11 @@ async def report_db():
     await engine.dispose()
 
 
-def _run_citations() -> RunCitations:
+def _run_citations(
+    *,
+    metadata: Mapping[str, Sequence[MetadataCandidate]] | None = None,
+    digest: str = DIGEST,
+) -> RunCitations:
     evidence = Evidence(
         evidence_id="ev-1",
         run_id=RUN_ID,
@@ -90,7 +98,7 @@ def _run_citations() -> RunCitations:
         source_type="web_page",
         source_uri="https://example.org/trial",
         snapshot_artifact_id="snap-1",
-        content_sha256=DIGEST,
+        content_sha256=digest,
         locator="char:0-60",
         trust=TrustClassification.EXTERNAL_UNTRUSTED,
         producer_kind=ProducerKind.SYSTEM,
@@ -130,7 +138,8 @@ def _run_citations() -> RunCitations:
             "c1": support("c1", ClaimSupportStatus.SUPPORTED),
             "c2": support("c2", ClaimSupportStatus.UNSUPPORTED),
         },
-        metadata={
+        metadata=metadata
+        or {
             "ev-1": [
                 MetadataCandidate(
                     field=CitationField.AUTHOR,
@@ -155,7 +164,7 @@ def _run_citations() -> RunCitations:
         result=result,
         evidence={
             "ev-1": BoundEvidence(
-                "ev-1", DIGEST, "char:0-60", "https://example.org/trial"
+                "ev-1", digest, "char:0-60", "https://example.org/trial"
             )
         },
     )
@@ -177,15 +186,15 @@ def _loose() -> dict:
 
 
 async def _generate(
-    report_db,
-    tmp_path,
-    monkeypatch,
-    request,
+    report_db: Callable[[], AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    request: CreateReportRequest,
     *,
-    owner=None,
-    verifiable=True,
-    bound_override=None,
-):
+    owner: UUID | None = None,
+    verifiable: bool = True,
+    bound_override: RunCitations | None = None,
+) -> tuple[ReportResponse, GeneratedReport, ReportResponse]:
     settings = ReportSettings(
         report_storage_path=str(tmp_path), template_path="src/templates/reports"
     )
@@ -193,10 +202,10 @@ async def _generate(
     monkeypatch.setattr(routes, "get_session_factory", lambda: report_db)
     user_id, org_id = uuid4(), uuid4()
 
-    async def run_owner(_session, _run_id):
+    async def run_owner(_session: AsyncSession, _run_id: str) -> UUID:
         return owner or org_id
 
-    async def bound(*_args, **_kwargs):
+    async def bound(*_args: object, **_kwargs: object) -> RunCitations | None:
         if bound_override is not None:
             return bound_override
         return _run_citations() if verifiable else None
@@ -214,7 +223,139 @@ async def _generate(
         stored = await ReportRepository(session).get_report_with_formats(
             response.id, organization_id=org_id, user_id=user_id
         )
+    assert stored is not None
     return response, stored, ReportResponse.from_db_report(stored)
+
+
+async def test_fixture_citation_survives_different_claim_inventory_spans(
+    report_db: Callable[[], AsyncSession],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.core.evaluation.fixture_support import load_fixture_manifest
+
+    manifest = load_fixture_manifest(
+        "tests/e2e/fixtures/claim_support_manifest.json",
+        "ca111644fe0fa90b021f671b73aefeb57c6281b95973d934518ce08c36201022",
+    )
+    assert manifest is not None
+    entry = next(iter(manifest.entries.values()))
+    bound = _run_citations(
+        digest=entry.evidence_sha256,
+        metadata=manifest.metadata_candidates({"ev-1": entry.evidence_sha256}),
+    )
+    # The fixture evaluates prose spans while the report displays whole findings.
+    finding = BoundClaim(
+        claim_id="char:10-200",
+        text=f"Fixture synthesis begins. {entry.claim_text}",
+        source_evidence_ids=("ev-1",),
+    )
+    created, _, response = await _generate(
+        report_db,
+        tmp_path,
+        monkeypatch,
+        _request(run_id=RUN_ID, formats=["html", "markdown"]),
+        bound_override=replace(bound, claims=(finding,)),
+    )
+    (citation,) = response.citations
+    html = next((tmp_path / str(created.id)).glob("*.html")).read_text()
+    assert citation["in_text"] == (
+        "(Fixture Researcher, 2026) https://doi.org/10.5555/cerebro-fixture-001"
+    )
+    assert html.count(citation["in_text"]) == 1
+    assert "Related source (not cited)" in html
+    assert "Finding 1 · Not evaluated" in html
+    md = next((tmp_path / str(created.id)).glob("*.md")).read_text()
+    assert md.count("## Run citations") == 1
+    assert f"\n\n## Run citations\n\n- **Minted citation:** {citation['in_text']}" in md
+    assert f"- **Minted citation:** {citation['in_text']}" in md.splitlines()
+    assert (
+        f"\n## References\n\n- {citation['in_text']} {citation['source_uri']}\n" in md
+    )
+
+
+@pytest.mark.parametrize(
+    ("doi", "source_uri", "expected"),
+    [
+        (
+            "10.1000/paper",
+            "https://doi.org/10.1000/paper",
+            "(Lee, 2020) https://doi.org/10.1000/paper",
+        ),
+        (
+            "10.1000/paper",
+            "http://dx.doi.org/10.1000/PAPER",
+            "(Lee, 2020) https://doi.org/10.1000/paper",
+        ),
+        (
+            "10.1000/paper",
+            "javascript:alert(1)",
+            "(Lee, 2020) https://doi.org/10.1000/paper",
+        ),
+        (None, "https://example.org/paper", "(Lee, 2020) https://example.org/paper"),
+        (None, "https://doi.org/10.1000/rejected", "(Lee, 2020)"),
+        (None, "https://doi.org:443/10.1000/conflict", "(Lee, 2020)"),
+        (
+            "10.1000/paper",
+            "http://DX.DOI.ORG.:8080/10.1000/conflict",
+            "(Lee, 2020) https://doi.org/10.1000/paper",
+        ),
+        (
+            "10.1000/paper",
+            "HTTPS://example.org/paper",
+            "(Lee, 2020) https://doi.org/10.1000/paper https://example.org/paper",
+        ),
+        (None, "https://example.org/\n[link](https://evil.example)", "(Lee, 2020)"),
+    ],
+)
+async def test_run_reference_uses_only_distinct_safe_links(
+    doi: str | None, source_uri: str, expected: str
+) -> None:
+    from src.models.report import Report
+    from src.services.report_config import (
+        ReportFormatConfig,
+        ReportQualityConfig,
+        ReportTemplateConfig,
+    )
+    from src.services.report_output_generator import ReportOutputGenerator
+    from src.services.report_structure_builder import ReportStructureBuilder
+
+    settings = ReportSettings()
+    builder = ReportStructureBuilder(
+        ReportTemplateConfig(settings), ReportQualityConfig(settings)
+    )
+    report = Report(
+        id="report",
+        title="Report",
+        query="Query",
+        abstract=None,
+        executive_summary=None,
+    )
+    in_text = f"(Lee, 2020) https://doi.org/{doi}" if doi else "(Lee, 2020)"
+    await builder.process_citations(
+        report,
+        {
+            "citation_binding": "run_bound",
+            "bound_citations": [
+                {
+                    "citation_id": "citation",
+                    "authors": ["Lee"],
+                    "year": "2020",
+                    "doi": doi,
+                    "in_text": in_text,
+                    "source_uri": source_uri,
+                }
+            ],
+        },
+    )
+    (citation,) = report.citations
+    assert citation.rendered == expected
+    generator = ReportOutputGenerator(
+        settings, ReportFormatConfig(settings), ReportTemplateConfig(settings)
+    )
+    markdown = await generator.generate_markdown(report)
+    assert isinstance(markdown.content, str)
+    assert markdown.content.split("## References\n\n")[1].strip() == f"- {expected}"
 
 
 async def test_each_citation_maps_to_a_stored_evidence_digest(
@@ -309,6 +450,7 @@ async def test_a_caller_cannot_forge_run_bound_citations(
     html = next((tmp_path / str(created.id)).glob("*.html")).read_text()
     assert response.citation_binding == "unbound"
     assert response.citations == []
+    assert stored.configuration is not None
     assert stored.configuration["citation_run_id"] is None
     assert "FORGED" not in html
 
@@ -993,6 +1135,8 @@ async def test_run_only_report_transports_verified_structured_findings_and_rende
     assert "5 retrieved sources" in html
     assert "2 cited sources" in html
     assert "2 minted citations" in html
+    assert "Run citations" not in md
+    assert "**Minted citation:**" not in md
     for text_out in (html, md, report_json["executive_summary"] or ""):
         assert "Verified 6 structured findings" not in text_out
     assert (
@@ -1089,6 +1233,56 @@ async def test_caller_cannot_forge_run_claims_or_retrieved_count(
     assert "99 retrieved" not in html
     assert ">99<" not in html
     assert "Verified run artifact" not in html
+
+
+@pytest.mark.parametrize(
+    ("source_uri", "expected_href"),
+    [
+        ("https://example.org/paper", "https://example.org/paper"),
+        ("https://doi.org/10.1000/conflict", None),
+        ("https://doi.org:443/10.1000/conflict", None),
+        ("http://DX.DOI.ORG.:8080/10.1000/conflict", None),
+        ("HTTPS://example.org/paper", "https://example.org/paper"),
+    ],
+)
+def test_conflicting_doi_uses_source_uri_for_matched_and_run_citations(
+    source_uri: str, expected_href: str | None
+) -> None:
+    from src.services.report_structure_builder import _build_run_only_sections
+
+    partial = {
+        "evidence_id": "ev-1",
+        "status": "minted_partial",
+        "in_text": "(Lee, 2020)",
+        "doi": None,
+        "missing_fields": ["doi"],
+    }
+    sections = _build_run_only_sections(
+        {
+            "run_claims": [
+                {
+                    "claim_id": "c1",
+                    "text": "Finding.",
+                    "source_evidence_ids": ["ev-1", "ev-2"],
+                }
+            ],
+            "bound_citations": [
+                {**partial, "claim_id": "c1"},
+                {**partial, "claim_id": "unmatched"},
+            ],
+            "run_evidence": {
+                "ev-1": {"doi": "10.1000/conflict", "source_uri": source_uri},
+                "ev-2": {"doi": "10.1000/related"},
+            },
+        }
+    )
+    view = sections[0].metadata["run_report_view"]
+    finding = view["findings"][0]
+    assert finding["cited_sources"][0]["href"] == expected_href
+    assert finding["cited_sources"][0]["source_href"] == expected_href
+    assert view["fallback_citations"][0]["href"] == expected_href
+    assert view["fallback_citations"][0]["source_href"] == expected_href
+    assert finding["related_sources"][0]["href"] == "https://doi.org/10.1000/related"
 
 
 def test_markdown_finding_with_newlines_cannot_spoof_support_status() -> None:

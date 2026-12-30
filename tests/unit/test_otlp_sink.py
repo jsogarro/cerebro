@@ -16,6 +16,7 @@ from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 
+from src.core.otel import init_otel, shutdown_otel, trace_run_span, trace_worker_span
 from tests.e2e.otlp_sink import create_server
 
 
@@ -30,6 +31,53 @@ def sink_url(tmp_path: Path):
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_workflow_and_agent_spans_are_queryable_by_numeric_uuid(sink_url: str) -> None:
+    run_id = "abcdefab-1234-4321-9234-123456789012"
+    protected_id = "abcdefab-1234-4321-9234-987654321012"
+    exporter = OTLPSpanExporter(endpoint=f"{sink_url}/v1/traces")
+    assert init_otel(
+        span_exporter=exporter,
+        secret_values_provider=lambda: frozenset({protected_id}),
+        force_enable=True,
+    )
+    try:
+        with (
+            trace_run_span(run_id=run_id) as workflow,
+            trace_worker_span(run_id=run_id, agent_name="literature_review"),
+        ):
+            assert workflow is not None
+            workflow.set_attribute("note", run_id)
+        with trace_run_span(run_id=protected_id):
+            pass
+        with trace_run_span(run_id="reader@example.org"):
+            pass
+    finally:
+        shutdown_otel()
+
+    response = httpx.get(f"{sink_url}/spans", params={"run_id": run_id}, timeout=5.0)
+    response.raise_for_status()
+    spans = response.json()
+    assert {span["name"] for span in spans} == {
+        "invoke_workflow research_workflow",
+        "invoke_agent literature_review",
+    }
+    assert all(span["attributes"]["cerebro.run_id"] == run_id for span in spans)
+    assert all(span["attributes"]["gen_ai.conversation.id"] == run_id for span in spans)
+    assert len({span["trace_id"] for span in spans}) == 1
+    all_spans = httpx.get(f"{sink_url}/spans", timeout=5.0)
+    all_spans.raise_for_status()
+    assert len(all_spans.json()) == 4
+    assert protected_id not in all_spans.text
+    assert "reader@example.org" not in all_spans.text
+    assert any(
+        span["attributes"]["gen_ai.conversation.id"] == "[EMAIL]"
+        for span in all_spans.json()
+    )
+    assert "123456789012" not in next(
+        span["attributes"]["note"] for span in spans if "note" in span["attributes"]
+    )
 
 
 def test_exported_span_is_returned_with_its_attributes(sink_url: str) -> None:
