@@ -51,9 +51,9 @@ async def test_record_uses_the_built_request_and_response(metered):
         reasoning_effort="low",
     )
     metadata = {
-        "model_observed": "provider/served",
+        "model_observed": "m",
         "generation_id": "gen-1700000000-a1b2c3d4e5f6g7h8",
-        "upstream_provider": "upstream",
+        "upstream_provider": "deepseek",
         "upstream_cache_hit": False,
     }
     route = _structured_route(_response(metadata=metadata, seed_sent=41))
@@ -65,8 +65,9 @@ async def test_record_uses_the_built_request_and_response(metered):
     assert call_id
     if journal is not None:
         assert journal.events[-1] == ("settle_known", call_id)
+    model_fingerprint = "sha256:" + hashlib.sha256(b"m").hexdigest()
     assert record == {
-        "model_observed": metadata["model_observed"],
+        "model_observed": model_fingerprint,
         "upstream_provider": metadata["upstream_provider"],
         "upstream_cache_hit": metadata["upstream_cache_hit"],
         "generation_id_sha256": hashlib.sha256(
@@ -80,7 +81,7 @@ async def test_record_uses_the_built_request_and_response(metered):
         "temperature": None,
         "top_p": None,
         "reasoning_effort": "low",
-        "model_requested": "m",
+        "model_requested": model_fingerprint,
         "finish_reason": "completed",
         "prompt_sha256": hashlib.sha256(sent.prompt.encode()).hexdigest(),
     }
@@ -114,6 +115,40 @@ async def test_legacy_truncation_retry_records_each_assembled_request(monkeypatc
         assert record["upstream_cache_hit"] is None
 
 
+async def test_legacy_retry_keeps_prompt_derived_model_out_of_route_and_records(
+    monkeypatch,
+):
+    marker = "CASE-PRIVATE-731"
+    observer = GenerationObserver()
+    route = _structured_route(
+        _response(
+            content='{"a": 1}',
+            finish_reason="length",
+            model_name=marker,
+            metadata={"model_observed": marker},
+        ),
+        _response(content='{"a": 2}', metadata={"model_observed": marker}),
+        fail_closed=False,
+    )
+    worker = _Worker()
+    monkeypatch.setattr(worker, "_select_generation_route", lambda _: route)
+    result = await worker._generate_structured_with_routing(
+        f"Summarize case {marker}",
+        _Shape,
+        _task(**{GENERATION_OBSERVER_CONTEXT_KEY: observer}),
+    )
+    assert result.a == 2
+    first, retry = observer.payload()["records"]
+    assert marker not in json.dumps(retry)
+    assert retry["model_requested"] == first["model_requested"]
+    assert (
+        retry["model_observed"]
+        == "sha256:" + hashlib.sha256(marker.encode()).hexdigest()
+    )
+    _, retry_call = route.router.route_and_generate.await_args_list
+    assert retry_call.kwargs["routing_decision"]["primary_model"]["name"] == "m"
+
+
 async def test_ledger_only_task_carries_its_observer():
     observer = GenerationObserver()
     ledger = _ledger()
@@ -133,7 +168,8 @@ async def test_ledger_only_task_carries_its_observer():
 )
 async def test_no_record_when_no_provider_response(monkeypatch, unsent):
     observer = GenerationObserver()
-    ctx = ModelInvocationContext(observer=observer)
+    ledger = _ledger()
+    ctx = ModelInvocationContext(observer=observer, ledger=ledger, workflow_attempt=1)
     task = _task(**{MODEL_INVOCATION_CONTEXT_KEY: ctx})
     route = _structured_route(_response(success=False, request_unsent=True))
     if not unsent:
@@ -143,6 +179,7 @@ async def test_no_record_when_no_provider_response(monkeypatch, unsent):
     with pytest.raises(PlanProviderUnavailableError):
         await worker._generate_with_routing("p", task)
     assert observer.payload()["records"] == []
+    assert ledger.model_calls_by_attempt[1] == (0 if unsent else 1)
 
 
 @pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
@@ -174,9 +211,16 @@ async def test_observation_failure_preserves_settled_result(monkeypatch, error):
     assert "private prompt sentinel" not in str(warning)
 
 
-async def test_transport_retry_keeps_original_workflow_attempt():
+@pytest.mark.parametrize("assigned_attempt", [None, 1])
+async def test_transport_retry_keeps_original_workflow_attempt(assigned_attempt):
     observer = GenerationObserver()
-    ctx = ModelInvocationContext(observer=observer, max_attempts=2)
+    ledger = _ledger()
+    ctx = ModelInvocationContext(
+        observer=observer,
+        ledger=ledger,
+        workflow_attempt=assigned_attempt,
+        max_attempts=2,
+    )
     task = _task(**{MODEL_INVOCATION_CONTEXT_KEY: ctx})
     route = _structured_route(_response())
 
@@ -192,6 +236,7 @@ async def test_transport_retry_keeps_original_workflow_attempt():
     )
     [record] = observer.payload()["records"]
     assert record["attempt"] == 1
+    assert ledger.model_calls_by_attempt[assigned_attempt] == 1
 
 
 @pytest.mark.parametrize(
@@ -207,13 +252,9 @@ async def test_transport_retry_keeps_original_workflow_attempt():
             "generation_id": "x" * 257,
             "upstream_provider": "private prompt sentinel",
         },
-        dict.fromkeys(
-            ("model_observed", "upstream_provider", "generation_id"),
-            "PRIVATE_PROMPT_SENTINEL",
-        ),
         {
-            "model_observed": "vendor/PRIVATE_PROMPT_SENTINEL",
-            "upstream_provider": "provider-PRIVATE_PROMPT_SENTINEL",
+            "model_observed": "a" * 256,
+            "upstream_provider": ["upstream"],
             "generation_id": "gen-42",
         },
         None,
@@ -270,6 +311,66 @@ async def test_generation_record_hashes_provider_id(prompt, generation_id):
     assert (
         record["generation_id_sha256"]
         == hashlib.sha256(generation_id.encode("utf-8")).hexdigest()
+    )
+
+
+@pytest.mark.parametrize("served", ["m-2026-11-23", "gemini-2.5-flash"])
+async def test_served_model_mismatch_and_upstream_have_stable_fingerprints(
+    monkeypatch, served
+):
+    observer = GenerationObserver()
+    reported = {"model_observed": served, "upstream_provider": "DeepInfra"}
+    route = _structured_route(_response(metadata=reported))
+    monkeypatch.setitem(route.routing_decision["primary_model"], "name", "deepseek-v3")
+    await _Worker()._route_call(
+        route,
+        ModelRequest(prompt="deepseek-v3"),
+        _task(**{GENERATION_OBSERVER_CONTEXT_KEY: observer}),
+        route.routing_decision,
+    )
+    [record] = observer.payload()["records"]
+    assert record["model_observed"] == (
+        served
+        if served == "gemini-2.5-flash"
+        else "sha256:" + hashlib.sha256(served.encode()).hexdigest()
+    )
+    assert (
+        record["upstream_provider"]
+        == "sha256:" + hashlib.sha256(b"DeepInfra").hexdigest()
+    )
+    assert record["model_requested"] == "deepseek-v3"
+
+
+@pytest.mark.parametrize(
+    ("prompt", "observed", "upstream"),
+    [
+        ("CASE-PRIVATE-731", "CASE-PRIVATE-731", "CASE-PRIVATE-731"),
+        ("CASE-PRIVATE-731", "vendor/CASE-PRIVATE-731", "provider-CASE-PRIVATE-731"),
+        ("Summarize case CASE-PRIVATE-731", "CASE-PRIVATE-731", "CASE-PRIVATE-731"),
+    ],
+)
+async def test_partial_prompt_echo_is_omitted_from_observation(
+    prompt, observed, upstream
+):
+    observer = GenerationObserver()
+    route = _structured_route(
+        _response(metadata={"model_observed": observed, "upstream_provider": upstream})
+    )
+    await _Worker()._route_call(
+        route,
+        ModelRequest(prompt=prompt),
+        _task(**{GENERATION_OBSERVER_CONTEXT_KEY: observer}),
+        route.routing_decision,
+    )
+    [record] = observer.payload()["records"]
+    assert "CASE-PRIVATE-731" not in json.dumps(record)
+    assert (
+        record["model_observed"]
+        == "sha256:" + hashlib.sha256(observed.encode()).hexdigest()
+    )
+    assert (
+        record["upstream_provider"]
+        == "sha256:" + hashlib.sha256(upstream.encode()).hexdigest()
     )
 
 

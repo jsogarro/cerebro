@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from functools import lru_cache
-from typing import Any, Protocol
+from typing import Any, Protocol, TypedDict, Unpack
 
 from src.agents.analytics_agents import (
     DataAnalysisAgent,
@@ -40,7 +40,7 @@ from src.ai_brain.providers.deepseek_provider import DeepSeekProvider
 from src.ai_brain.providers.gemini_provider import GeminiProvider
 from src.ai_brain.providers.llama_provider import LlamaProvider
 from src.ai_brain.providers.openrouter_provider import OpenRouterProvider
-from src.ai_brain.router.routing_types import CollaborationMode
+from src.ai_brain.router.routing_types import CollaborationMode, RoutingExecutionPolicy
 from src.core.kernel import (
     RegistryEntry,
     TypedRegistry,
@@ -83,6 +83,7 @@ class ResearchWorkflowBackend(Protocol):
         *,
         authority_reference: ExecutionAuthorityReference | None = None,
         organization_id: str | None = None,
+        execution_policy: RoutingExecutionPolicy | None = None,
     ) -> str: ...
 
 
@@ -112,16 +113,25 @@ class AgentWorkflowBackend(Protocol):
     ) -> MixtureOfAgentsResponse: ...
 
 
-ResearchWorkflow = Callable[
-    [
-        ResearchWorkflowBackend,
-        ResearchProject,
-        dict[str, Any] | None,
-        ExecutionAuthorityReference | None,
-        str | None,
-    ],
-    Awaitable[str],
-]
+class _ExecutionPolicyKeyword(TypedDict, total=False):
+    execution_policy: RoutingExecutionPolicy | None
+
+
+class ResearchWorkflow(Protocol):
+    async def __call__(
+        self,
+        backend: ResearchWorkflowBackend,
+        project: ResearchProject,
+        context: dict[str, Any] | None,
+        authority_reference: ExecutionAuthorityReference | None,
+        organization_id: str | None = None,
+        **kwargs: Unpack[_ExecutionPolicyKeyword],
+    ) -> str: ...
+
+
+class _ResearchStartKeywords(_ExecutionPolicyKeyword, total=False):
+    authority_reference: ExecutionAuthorityReference
+    organization_id: str | None
 
 
 class DirectAgentWorkflow(Protocol):
@@ -164,17 +174,18 @@ async def execute_routed_research(
     context: dict[str, Any] | None,
     authority_reference: ExecutionAuthorityReference | None,
     organization_id: str | None = None,
+    *,
+    execution_policy: RoutingExecutionPolicy | None = None,
 ) -> str:
     """Preserve the routed-research workflow call shape."""
 
-    if authority_reference is None:
-        return await backend.start_research_execution(project, context)
-    return await backend.start_research_execution(
-        project,
-        context,
-        authority_reference=authority_reference,
-        organization_id=organization_id,
-    )
+    keywords: _ResearchStartKeywords = {}
+    if authority_reference is not None:
+        keywords["authority_reference"] = authority_reference
+        keywords["organization_id"] = organization_id
+    if execution_policy is not None:
+        keywords["execution_policy"] = execution_policy
+    return await backend.start_research_execution(project, context, **keywords)
 
 
 async def execute_direct_agent(

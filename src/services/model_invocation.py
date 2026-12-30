@@ -18,12 +18,13 @@ own reservation and journal row.
 import asyncio
 import hashlib
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Protocol
 
+from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from structlog import get_logger
 
@@ -39,9 +40,11 @@ from src.core.generation_record import (
     TRUNCATED_REASONS,
     GenerationObserver,
     GenerationRecord,
+    Identifier,
     ObserverFailureBoundary,
     exported_finish_reason,
 )
+from src.core.kernel.component_keys import PROVIDER_KEYS
 from src.core.otel import record_provider_span_outcome, trace_provider_span
 from src.core.tracing import end_model_attempt, start_model_attempt
 
@@ -464,8 +467,12 @@ async def _attempt(
         with trace_provider_span(call_id=call_id, attempt=n) as otel_span:
             usage = None
             try:
+                if ledger is not None:
+                    ledger.model_calls_by_attempt[ctx.workflow_attempt] += 1
                 response = await call(remaining)
             except UnbilledTransportError as exc:
+                if ledger is not None:
+                    ledger.model_calls_by_attempt[ctx.workflow_attempt] -= 1
                 usage = ReportedUsage(0, Decimal(0))
                 end_model_attempt(span, metadata={"outcome": type(exc).__name__})
                 record_provider_span_outcome(otel_span, outcome=type(exc).__name__)
@@ -476,6 +483,11 @@ async def _attempt(
                 raise
             try:
                 result = normalize_response(response, attempts=n)
+                if (
+                    ledger is not None
+                    and result.usage_certainty is UsageCertainty.UNSENT
+                ):
+                    ledger.model_calls_by_attempt[ctx.workflow_attempt] -= 1
                 usage = _usage(result)
             except Exception as exc:
                 # The provider answered, so the call may have been billed: a response
@@ -509,6 +521,19 @@ def _generation_id_sha256(value: object) -> str | None:
         return None
 
 
+_IDENTIFIER = TypeAdapter(Identifier)
+
+
+def _reported_identifier(value: object, trusted: Collection[str]) -> str | None:
+    try:
+        identifier = _IDENTIFIER.validate_python(value, strict=True)
+    except ValidationError:
+        return None
+    if identifier in trusted:
+        return identifier
+    return "sha256:" + hashlib.sha256(identifier.encode("utf-8")).hexdigest()
+
+
 def _observe(
     observer: GenerationObserver,
     attempt: int,
@@ -521,11 +546,6 @@ def _observe(
     if not isinstance(metadata, Mapping):
         metadata = {}
 
-    def identifier(value: object) -> str | None:
-        if not isinstance(value, str) or (request.prompt and request.prompt in value):
-            return None
-        return value
-
     observer.record(
         GenerationRecord(
             call_id=call_id,
@@ -536,9 +556,13 @@ def _observe(
             temperature=request.temperature,
             top_p=request.top_p,
             reasoning_effort=request.reasoning_effort,
-            model_requested=identifier(model_requested),
-            model_observed=identifier(metadata.get("model_observed")),
-            upstream_provider=identifier(metadata.get("upstream_provider")),
+            model_requested=_reported_identifier(model_requested, MODEL_PRICING),
+            model_observed=_reported_identifier(
+                metadata.get("model_observed"), MODEL_PRICING
+            ),
+            upstream_provider=_reported_identifier(
+                metadata.get("upstream_provider"), PROVIDER_KEYS
+            ),
             generation_id_sha256=_generation_id_sha256(metadata.get("generation_id")),
             upstream_cache_hit=metadata.get("upstream_cache_hit"),
             prompt_sha256=hashlib.sha256(request.prompt.encode("utf-8")).hexdigest(),

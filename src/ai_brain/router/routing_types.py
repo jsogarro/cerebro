@@ -69,6 +69,18 @@ class RoutingExecutionPolicy:
     provider_execution_allowed: bool = True
     generation: GenerationOverride | None = None
 
+    @property
+    def stateful_routing_disabled(self) -> bool:
+        return not self.adaptive_routing_allowed and not self.memory_routing_allowed
+
+    @property
+    def restricts_routing(self) -> bool:
+        return (
+            self.fixture_mode
+            or not self.adaptive_routing_allowed
+            or not self.memory_routing_allowed
+        )
+
     @classmethod
     def fixture(cls) -> RoutingExecutionPolicy:
         """Return the deterministic, credential-free fixture policy."""

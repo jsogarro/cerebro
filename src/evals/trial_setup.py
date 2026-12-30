@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from src.ai_brain.router.routing_types import RoutingStrategy
+from src.ai_brain.router.routing_types import RoutingExecutionPolicy, RoutingStrategy
 from src.api.services.component_catalog import build_application_component_registry
 from src.api.services.direct_execution_service import DirectExecutionService
 from src.api.services.execution_authority_resolver import (
@@ -100,6 +100,7 @@ class PinnedProposal:
     agent_allocation: _Allocation
     complexity_analysis: _Analysis
     optimization_result: _Optimization
+    stateful_routing_disabled: bool = False
 
 
 class PinnedPlanRouter:
@@ -109,8 +110,14 @@ class PinnedPlanRouter:
         self._model = _Model(model_route.provider, model_route.model)
 
     async def route(
-        self, query: str, context: dict[str, Any] | None = None, **_: Any
+        self,
+        query: str,
+        context: dict[str, Any] | None = None,
+        *,
+        execution_policy: RoutingExecutionPolicy | None = None,
+        **_: Any,
     ) -> PinnedProposal:
+        del query  # The authority pins the workers by domain alone.
         domains = tuple((context or {}).get("domains") or ())
         if len(domains) != 1 or domains[0] not in DOMAIN_WORKERS:
             raise LiveEnvironmentError(
@@ -124,6 +131,8 @@ class PinnedPlanRouter:
             ),
             complexity_analysis=_Analysis(domains=domains),
             optimization_result=_Optimization(primary_model=self._model),
+            stateful_routing_disabled=execution_policy is not None
+            and execution_policy.stateful_routing_disabled,
         )
 
     async def health_check(self) -> dict[str, Any]:

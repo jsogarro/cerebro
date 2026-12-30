@@ -3709,7 +3709,7 @@ class DirectExecutionService:
         shape = self._workflow_shape_for_binding(binding)
         run_id = binding.run.run_id
         with run_trace_scope(run_id), trace_plan_span(run_id):
-            if execution_policy is not None and execution_policy.fixture_mode:
+            if execution_policy is not None and execution_policy.restricts_routing:
                 return await self.masr_router.route(
                     query=project.query.text,
                     context=routing_context,
@@ -3940,6 +3940,8 @@ class DirectExecutionService:
             grammar_summary = await summarize_plan_grammar(
                 plan_result.output, timeout_s=PATH_A_GRAMMAR_TIMEOUT_S
             )
+            attempt = execution_status.retry_count + 1
+            counts = execution_status._budget_ledger.model_calls_by_attempt
             outcome = await self._persist_transition(
                 execution_status,
                 run_target=RunStatus.SUCCEEDED,
@@ -3950,6 +3952,11 @@ class DirectExecutionService:
                     execution_status,
                     workers_used=execution_status.workers_used,
                     grammar=grammar_summary,
+                    workflow_attempt=attempt,
+                    attempt_call_count=counts[attempt] if counts[None] == 0 else None,
+                    stateful_routing_disabled=getattr(
+                        routing_decision, "stateful_routing_disabled", False
+                    ),
                 ),
             )
             if outcome is DurableWriteOutcome.RECORDED:
