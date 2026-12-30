@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="{{ config.language }}">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{{ report.title }}</title>
+    <style>
+        body {
+            margin: 5vh auto;
+            max-width: 740px;
+            padding: 0 22px;
+            font: 18px/1.6 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+            color: #213747;
+            background: #fff;
+        }
+        h1 {
+            font: 44px/1.15 Georgia, "Times New Roman", serif;
+            font-weight: normal;
+            margin: 0 0 12px;
+            color: #213747;
+        }
+        p {
+            margin: 0 0 14px;
+        }
+        .meta {
+            color: #4f6370;
+            font-size: 15px;
+            margin: 0 0 12px;
+        }
+        .question {
+            font-size: 17px;
+            margin: 0 0 20px;
+        }
+        article {
+            border-top: 1px solid #ccd5da;
+            padding: 18px 0;
+        }
+        article small {
+            display: block;
+            font-size: 14px;
+            color: #38635f;
+            margin-bottom: 6px;
+        }
+        .caveat {
+            color: #4f6370;
+            font-size: 15px;
+        }
+        .source-line {
+            font-size: 16px;
+            margin: 6px 0 0;
+        }
+        .related-label {
+            color: #4f6370;
+            font-size: 14px;
+        }
+        a {
+            color: #166177;
+        }
+    </style>
+</head>
+<body>
+    <h1>{{ report.title }}</h1>
+    <p class="meta">{{ report_source_label }}{% if report.metadata.citation_run_id %} · Run {{ report.metadata.citation_run_id }}{% endif %}{% if run_report_view %} · {{ run_report_view.counts_line }}{% endif %}</p>
+    {% if report.query and report.query.strip() and report.query.strip() != report.title.strip() %}
+    <p class="question">{{ report.query }}</p>
+    {% endif %}
+    {% if run_report_view and run_report_view.findings %}
+    {% for item in run_report_view.findings %}
+    <article>
+        <small>Finding {{ loop.index }} · {{ item.status_label }}</small>
+        <p>{{ item.text }}</p>
+        {% if item.judge_note %}
+        <p class="caveat">{{ item.judge_note }}</p>
+        {% endif %}
+        {% if item.gap_note %}
+        <p class="caveat">{{ item.gap_note }}</p>
+        {% endif %}
+        {% for src in item.cited_sources %}
+        <p class="source-line">{% if src.href %}<a href="{{ src.href }}" rel="noopener noreferrer">{{ src.title }}</a>{% else %}{{ src.title }}{% endif %}{% if src.in_text and src.in_text != src.title %} {{ src.in_text }}{% endif %}{% if src.source_href and src.source_href != src.href %} · <a href="{{ src.source_href }}" rel="noopener noreferrer">Source</a>{% endif %}</p>
+        {% endfor %}
+        {% for src in item.related_sources %}
+        <p class="source-line"><span class="related-label">Related source (not cited):</span> {% if src.href %}<a href="{{ src.href }}" rel="noopener noreferrer">{{ src.title }}</a>{% else %}{{ src.title }}{% endif %}</p>
+        {% endfor %}
+    </article>
+    {% endfor %}
+    {% elif run_report_view %}
+    <article>
+        <p>{{ run_report_view.fallback_summary }}</p>
+        {% for src in run_report_view.fallback_citations %}
+        <p class="source-line">{% if src.href %}<a href="{{ src.href }}" rel="noopener noreferrer">{{ src.title }}</a>{% else %}{{ src.title }}{% endif %}{% if src.in_text and src.in_text != src.title %} {{ src.in_text }}{% endif %}{% if src.source_href and src.source_href != src.href %} · <a href="{{ src.source_href }}" rel="noopener noreferrer">Source</a>{% endif %}</p>
+        {% endfor %}
+        {% if run_report_view.fallback_gap_note %}
+        <p class="caveat">{{ run_report_view.fallback_gap_note }}</p>
+        {% endif %}
+    </article>
+    {% endif %}
+</body>
+</html>

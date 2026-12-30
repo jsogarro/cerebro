@@ -469,8 +469,7 @@
     
     {% if report.metadata.agents_used %}
     <div class="footnote">
-        <strong>Methodology Note:</strong> This research was conducted using automated analysis with the following AI agents: 
-        {{ report.metadata.agents_used | join(', ') }}. All findings have been systematically validated and cross-referenced.
+        <strong>Agents:</strong> {{ report.metadata.agents_used | join(', ') }}.
     </div>
     {% endif %}
     

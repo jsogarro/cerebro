@@ -35,7 +35,11 @@ from src.services.report_config import (
     create_template_config,
 )
 from src.services.report_output_generator import ReportOutputGenerator
-from src.services.report_source_projection import ReportSourceProjection
+from src.services.report_source_projection import (
+    EvaluationAvailability,
+    ReportSourceProjection,
+    SourceKind,
+)
 from src.services.report_structure_builder import ReportStructureBuilder
 
 logger = get_logger()
@@ -189,7 +193,19 @@ class ReportGenerator:
                 raise ReportGenerationError(
                     "Run-bound report requires its run citations to be bound"
                 )
-            return {**input_data, **run_citations}
+            merged = {**input_data, **run_citations}
+            if request.project_id is None:
+                has_eval = bool(run_citations.get("bound_citations")) or any(
+                    claim.get("support_status") is not None
+                    for claim in run_citations.get("run_claims", [])
+                )
+                merged["source_kind"] = SourceKind.RUN_BOUND.value
+                merged["evaluation_availability"] = (
+                    EvaluationAvailability.EVALUATED.value
+                    if has_eval
+                    else EvaluationAvailability.NOT_ATTEMPTED.value
+                )
+            return merged
         return await self.prepare_citations(input_data)
 
     def _validate_workflow_data(self, data: dict[str, Any]) -> dict[str, Any]:

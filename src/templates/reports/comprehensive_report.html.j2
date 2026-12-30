@@ -184,6 +184,7 @@
 {% endblock %}
 
 {% block content %}
+{% if not is_run_only %}
 <!-- Quality Metrics Dashboard -->
 <div class="quality-metrics">
     <h3>Research Quality Metrics</h3>
@@ -228,13 +229,14 @@
     </div>
     {% endif %}
 {% endfor %}
+{% endif %}
 
 <!-- Enhanced section rendering -->
 {% for section in report.sections %}
 <div id="section-{{ loop.index }}" class="section">
     <h{{ section.level + 1 }}>{{ section.title }}</h{{ section.level + 1 }}>
     
-    {% if section.title == "Key Findings" %}
+    {% if section.title == "Key Findings" and section.subsections %}
     <!-- Special rendering for findings -->
     <div class="findings-summary">
         {% for subsection in section.subsections %}
@@ -283,6 +285,12 @@
 
 {% block footer %}
 <footer class="report-footer">
+    {% if is_run_only %}
+    <p>Generated on {{ report.metadata.generated_at.strftime('%B %d, %Y at %H:%M UTC') }}</p>
+    {% if report.metadata.citation_run_id %}
+    <p>Run ID: {{ report.metadata.citation_run_id }}</p>
+    {% endif %}
+    {% else %}
     <div style="text-align: center; margin-bottom: 1rem;">
         <strong>Comprehensive Research Report</strong>
     </div>
@@ -297,5 +305,6 @@
         This report represents a comprehensive analysis using state-of-the-art AI research methodologies.
         Quality score reflects the reliability and completeness of the research findings.
     </p>
+    {% endif %}
 </footer>
 {% endblock %}

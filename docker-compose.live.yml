@@ -28,6 +28,8 @@ services:
       - DOCUMENT_REVISION_ENABLED=false
       - LIVE_SMOKE_ACK_SPEND=${LIVE_SMOKE_ACK_SPEND:-}
       - LIVE_SMOKE_MAX_USD=${LIVE_SMOKE_MAX_USD:?}
+      - LIVE_SMOKE_RESEARCH_ONLY=${LIVE_SMOKE_RESEARCH_ONLY:-0}
+      - LIVE_SMOKE_JUDGE_MAX_USD=${LIVE_SMOKE_JUDGE_MAX_USD:-}
       - LIVE_CONTROL_TOKEN=${LIVE_CONTROL_TOKEN:?}
       # The product's own daily cap, checked before every research and critique
       # dispatch, is the smoke's dollar ceiling.
