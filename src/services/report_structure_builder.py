@@ -5,10 +5,12 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from html import escape as html_escape
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from structlog import get_logger
 
+from src.core.acquisition.search_result import canonical_url
 from src.models.report import (
     Citation,
     Report,
@@ -132,15 +134,20 @@ def _run_bound_counts(input_data: Mapping[str, Any]) -> tuple[int, int] | None:
     return len(minted), distinct_evidence
 
 
-def _safe_http_url(url: object) -> str | None:
+def _safe_http_url(url: object, *, allow_doi: bool = False) -> str | None:
     if not isinstance(url, str):
         return None
-    cleaned = strip_control_chars(url).strip()
-    if cleaned.startswith(("https://", "http://")) and not any(
-        ch in cleaned for ch in ('"', "'", "<", ">", " ")
-    ):
-        return cleaned
-    return None
+    cleaned = url.strip()
+    if strip_control_chars(cleaned) != cleaned or not canonical_url(cleaned):
+        return None
+    parts = urlsplit(cleaned)
+    hostname = (parts.hostname or "").rstrip(".")
+    # Only the binder can supply a DOI for a citation, including through a resolver URL.
+    if not allow_doi and hostname in {"doi.org", "dx.doi.org"}:
+        return None
+    if any(ch in cleaned for ch in ('"', "'", "<", ">", " ")):
+        return None
+    return parts.scheme + cleaned[len(parts.scheme) :]
 
 
 def _safe_doi_url(doi: object) -> str | None:
@@ -204,7 +211,7 @@ def _source_link_item(
     in_text: str | None = None,
 ) -> dict[str, str | None]:
     doi_url = _safe_doi_url(doi)
-    source_url = _safe_http_url(source_uri)
+    source_url = _safe_http_url(source_uri, allow_doi=in_text is None)
     href = doi_url or source_url
     clean_title = strip_control_chars(title).strip() if isinstance(title, str) else ""
     clean_in_text = (
@@ -220,11 +227,7 @@ def _source_link_item(
 
 
 def _format_citation_ref(cit: Mapping[str, Any]) -> str:
-    in_text = _escape_untrusted_md(str(cit.get("in_text") or ""))
-    doi = cit.get("doi")
-    if isinstance(doi, str) and doi.strip():
-        return f"{in_text} (DOI: {_escape_untrusted_md(doi.strip())})"
-    return in_text
+    return _escape_untrusted_md(str(cit.get("in_text") or ""))
 
 
 def _humanize_gap_reason(raw_reason: str) -> str:
@@ -275,6 +278,19 @@ def _claim_gap_note(
     return _format_gap_summary(matched_gaps)
 
 
+def _citation_source(
+    citation: Mapping[str, Any], run_evidence: Mapping[str, Any]
+) -> dict[str, str | None]:
+    raw = run_evidence.get(str(citation.get("evidence_id") or ""))
+    evidence = raw if isinstance(raw, Mapping) else {}
+    return _source_link_item(
+        title=evidence.get("title"),
+        doi=citation.get("doi"),
+        source_uri=citation.get("source_uri") or evidence.get("source_uri"),
+        in_text=str(citation.get("in_text") or ""),
+    )
+
+
 def _build_claim_view(
     claim: Mapping[str, Any],
     matched_cits: list[Mapping[str, Any]],
@@ -297,18 +313,7 @@ def _build_claim_view(
         eid = str(cit.get("evidence_id") or "")
         if eid:
             cited_eids.add(eid)
-        raw_ev_meta = run_evidence.get(eid)
-        ev_meta: Mapping[str, Any] = (
-            raw_ev_meta if isinstance(raw_ev_meta, Mapping) else {}
-        )
-        cited_sources.append(
-            _source_link_item(
-                title=ev_meta.get("title"),
-                doi=cit.get("doi") or ev_meta.get("doi"),
-                source_uri=cit.get("source_uri") or ev_meta.get("source_uri"),
-                in_text=str(cit.get("in_text") or ""),
-            )
-        )
+        cited_sources.append(_citation_source(cit, run_evidence))
     related_sources: list[dict[str, str | None]] = []
     seen_related: set[str] = set()
     for raw_eid in claim.get("source_evidence_ids") or []:
@@ -435,8 +440,19 @@ def _build_run_only_sections(input_data: Mapping[str, Any]) -> list[ReportSectio
             )
             items.append(view)
             lines.extend(_render_claim_markdown(idx, view))
-        fallback_summary = ""
-        fallback_citations: list[dict[str, str | None]] = []
+        # A prose evaluator can cite a sentence within a structured finding.
+        # Keep its citation at run level without attributing it to the whole finding.
+        unmatched = [
+            c
+            for c in bound_citations
+            if str(c.get("claim_id") or "") not in rendered_ids
+        ]
+        fallback_summary = "Run citations" if unmatched else ""
+        if unmatched:
+            lines.extend(["", f"## {fallback_summary}", ""])
+        lines.extend(
+            f"- **Minted citation:** {_format_citation_ref(c)}" for c in unmatched
+        )
         fallback_gap_note: str | None = None
     else:
         fallback_summary = (
@@ -444,21 +460,7 @@ def _build_run_only_sections(input_data: Mapping[str, Any]) -> list[ReportSectio
             f"across {_plural(stats['minted_citations_count'], 'minted citation')} "
             f"(out of {_plural(stats['retrieved_evidence_count'], 'retrieved evidence source')})."
         )
-        fallback_citations = [
-            _source_link_item(
-                title=(
-                    evidence_map[str(c.get("evidence_id") or "")].get("title")
-                    if isinstance(
-                        evidence_map.get(str(c.get("evidence_id") or "")), Mapping
-                    )
-                    else None
-                ),
-                doi=c.get("doi"),
-                source_uri=c.get("source_uri"),
-                in_text=str(c.get("in_text") or ""),
-            )
-            for c in bound_citations
-        ]
+        unmatched = bound_citations
         fallback_gap_note = _format_gap_summary(gaps) if gaps else None
         lines = _render_fallback_run_lines(stats, bound_citations, gaps)
 
@@ -466,7 +468,7 @@ def _build_run_only_sections(input_data: Mapping[str, Any]) -> list[ReportSectio
         "counts_line": counts_line,
         "findings": items,
         "fallback_summary": fallback_summary,
-        "fallback_citations": fallback_citations,
+        "fallback_citations": [_citation_source(c, evidence_map) for c in unmatched],
         "fallback_gap_note": fallback_gap_note,
     }
     sections = [
@@ -918,11 +920,10 @@ class ReportStructureBuilder:
                 seen_refs.add(ref_key)
                 year = bound.get("year")
                 doi = bound.get("doi")
-                rendered_ref = (
-                    f"{bound['in_text']} — https://doi.org/{doi}"
-                    if isinstance(doi, str) and doi.strip()
-                    else f"{bound['in_text']} — {bound['source_uri']}"
-                )
+                source_url = _safe_http_url(bound["source_uri"])
+                rendered_ref = bound["in_text"]
+                if source_url:
+                    rendered_ref += f" {source_url}"
                 report.add_citation(
                     Citation(
                         id=bound["citation_id"],
@@ -934,7 +935,7 @@ class ReportStructureBuilder:
                         issue=None,
                         pages=None,
                         doi=doi,
-                        url=bound["source_uri"],
+                        url=source_url,
                         publisher=None,
                         location=None,
                         isbn=None,

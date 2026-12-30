@@ -71,6 +71,10 @@ GENAI_SEMCONV_SCHEMA_URL: Final[str] = (
 _MAX_ATTR_CHARS: Final[int] = 512
 _TRUTHY_ENV: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
 _SQL_VERB_RE: Final[re.Pattern[str]] = re.compile(r"^\s*([A-Za-z]+)")
+_RUN_ID_KEYS: Final = frozenset({"cerebro.run_id", "gen_ai.conversation.id"})
+_RUN_UUID: Final[re.Pattern[str]] = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+)
 
 _BLOCKED_ATTRIBUTE_KEYS: Final[frozenset[str]] = frozenset(
     {
@@ -220,7 +224,12 @@ def _sanitize_attributes(
                 if key_str.lower() in _URL_ATTRIBUTE_KEYS
                 else value
             )
-            clean[key_str] = _redact_string(candidate, known_secrets)
+            # Numeric UUID segments can match card and phone patterns. Keep
+            # credential scrubbing even for canonical run identifiers.
+            if key_str in _RUN_ID_KEYS and _RUN_UUID.fullmatch(candidate):
+                clean[key_str] = redact(candidate, known_secret_values=known_secrets)
+            else:
+                clean[key_str] = _redact_string(candidate, known_secrets)
         elif isinstance(value, bytes | bytearray):
             clean[key_str] = REDACTION_MARKER
         elif isinstance(value, Sequence) and not isinstance(value, str):
