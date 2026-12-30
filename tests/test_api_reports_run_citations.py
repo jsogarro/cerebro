@@ -324,7 +324,13 @@ async def test_run_reference_uses_only_distinct_safe_links(
     builder = ReportStructureBuilder(
         ReportTemplateConfig(settings), ReportQualityConfig(settings)
     )
-    report = Report(id="report", title="Report", query="Query")
+    report = Report(
+        id="report",
+        title="Report",
+        query="Query",
+        abstract=None,
+        executive_summary=None,
+    )
     in_text = f"(Lee, 2020) https://doi.org/{doi}" if doi else "(Lee, 2020)"
     await builder.process_citations(
         report,
