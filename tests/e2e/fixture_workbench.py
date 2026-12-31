@@ -15,6 +15,8 @@ import asyncio
 import hashlib
 import json
 import os
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -222,6 +224,7 @@ class _FixtureState:
     orig_async_handle_request: Any = None
     orig_sync_handle_request: Any = None
     orig_hardened_fetch: Any = None
+    orig_configured_providers: Any = None
 
 
 _STATE = _FixtureState()
@@ -650,11 +653,37 @@ async def _fixture_hardened_fetch(
     raise RuntimeError(f"Fixture source fetcher has no entry for {uri}")
 
 
+def _is_fixture_deepseek_provider(provider_cls: Any) -> bool:
+    return isinstance(provider_cls, type) and issubclass(
+        provider_cls, FixtureDeepSeekProvider
+    )
+
+
+def _fixture_configured_providers() -> dict[str, bool]:
+    """Treat the explicitly installed offline DeepSeek adapter as configured without API keys."""
+    base_fn = _STATE.orig_configured_providers
+    configured = dict(base_fn()) if base_fn is not None else {}
+    if _is_fixture_deepseek_provider(
+        component_catalog._PROVIDER_COMPONENTS.get("deepseek")
+    ) and bool(settings.DEEPSEEK_ENABLED):
+        configured["deepseek"] = True
+    return configured
+
+
 def install_fixture_workbench_adapters() -> None:
     """Register the deterministic provider and search seams for fixture runs."""
+    from src.api.routes import workflows as workflows_route
+    from src.api.services import direct_execution_service
+    from src.core import provider_readiness
+
     component_catalog._PROVIDER_COMPONENTS["deepseek"] = FixtureDeepSeekProvider
     component_catalog.get_default_component_registry.cache_clear()
     llm_worker_base._PLAN_ROUTERS.clear()
+    if _STATE.orig_configured_providers is None:
+        _STATE.orig_configured_providers = provider_readiness.configured_providers
+    provider_readiness.configured_providers = _fixture_configured_providers
+    direct_execution_service.configured_providers = _fixture_configured_providers
+    workflows_route.configured_providers = _fixture_configured_providers
     mcp_tool_specs.ResearchToolSet.academic_search = (  # type: ignore[assignment]
         _FIXTURE_ACADEMIC_SEARCH_PROPERTY
     )
@@ -666,6 +695,20 @@ def install_fixture_workbench_adapters() -> None:
         fetch_tool.HardenedHttpFetcher.__call__ = _fixture_hardened_fetch  # type: ignore[method-assign]
     if os.environ.get("FIXTURE_BLOCK_OUTBOUND") == "1":
         install_fixture_outbound_guard()
+
+
+def uninstall_fixture_provider_readiness() -> None:
+    """Restore original configured_providers bindings when tearing down unit tests."""
+    if _STATE.orig_configured_providers is not None:
+        from src.api.routes import workflows as workflows_route
+        from src.api.services import direct_execution_service
+        from src.core import provider_readiness
+
+        orig = _STATE.orig_configured_providers
+        provider_readiness.configured_providers = orig
+        direct_execution_service.configured_providers = orig
+        workflows_route.configured_providers = orig
+        _STATE.orig_configured_providers = None
 
 
 def uninstall_fixture_source_fetcher() -> None:
@@ -800,18 +843,58 @@ async def trigger_fixture_late_evaluation(
     organization_id: str,
     bypass_run_ids: set[str],
     session_context: Any,
+    late_eval_gate: LateEvaluationGate | None = None,
+    relay_wait_timeout_s: float = 10.0,
 ) -> tuple[int, dict[str, Any]]:
-    """Run deferred evaluation for a late-assessment fixture run."""
-    from sqlalchemy import select
+    """Release deferred evaluation for a late-assessment fixture run and wait for completion."""
+    from sqlalchemy import func, select
 
     from src.core.evaluation.dispatcher import EvaluationDispatcher
+    from src.core.evaluation.events import EVALUATION_DESTINATION
     from src.core.evaluation.registry import build_default_registry
     from src.models.db.artifact import AgentArtifact
+    from src.models.db.evaluation_result import AgentEvaluationResult
+    from src.models.db.run_event import AgentRunEventOutbox, EventDeliveryStatus
     from src.models.db.run_lifecycle import AgentRun
+    from src.repositories.tenant_scope import normalize_organization_id
+
+    org_uuid = normalize_organization_id(organization_id)
+
+    async def _latest_outbox_status() -> str | None:
+        async with session_context(session_factory, organization_id) as session:
+            return (
+                await session.execute(
+                    select(AgentRunEventOutbox.status)
+                    .where(
+                        AgentRunEventOutbox.organization_id == org_uuid,
+                        AgentRunEventOutbox.run_id == run_id,
+                        AgentRunEventOutbox.destination == EVALUATION_DESTINATION,
+                    )
+                    .order_by(AgentRunEventOutbox.id.desc())
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+
+    async def _recorded_evaluation_count() -> int:
+        async with session_context(session_factory, organization_id) as session:
+            count = (
+                await session.execute(
+                    select(func.count(AgentEvaluationResult.id)).where(
+                        AgentEvaluationResult.organization_id == org_uuid,
+                        AgentEvaluationResult.run_id == run_id,
+                    )
+                )
+            ).scalar_one()
+            return int(count or 0)
 
     async with session_context(session_factory, organization_id) as session:
         run_row = (
-            await session.execute(select(AgentRun).where(AgentRun.run_id == run_id))
+            await session.execute(
+                select(AgentRun).where(
+                    AgentRun.run_id == run_id,
+                    AgentRun.organization_id == org_uuid,
+                )
+            )
         ).scalar_one_or_none()
         if run_row is None or run_row.organization_id is None:
             return 404, {"detail": "run not found"}
@@ -825,6 +908,41 @@ async def trigger_fixture_late_evaluation(
         ).scalar_one_or_none()
         org_id = str(run_row.organization_id)
         artifact_id = report.artifact_id if report is not None else None
+        outbox_status = (
+            await session.execute(
+                select(AgentRunEventOutbox.status)
+                .where(
+                    AgentRunEventOutbox.organization_id == org_uuid,
+                    AgentRunEventOutbox.run_id == run_id,
+                    AgentRunEventOutbox.destination == EVALUATION_DESTINATION,
+                )
+                .order_by(AgentRunEventOutbox.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+
+    if late_eval_gate is not None:
+        late_eval_gate.release(run_id)
+
+    if outbox_status == EventDeliveryStatus.DELIVERED.value:
+        written = await _recorded_evaluation_count()
+        return 200, {"run_id": run_id, "written": written}
+
+    if outbox_status is not None and late_eval_gate is not None:
+        last_status: str | None = outbox_status
+        deadline = asyncio.get_running_loop().time() + max(0.0, relay_wait_timeout_s)
+        while True:
+            last_status = await _latest_outbox_status()
+            if last_status == EventDeliveryStatus.DELIVERED.value:
+                written = await _recorded_evaluation_count()
+                return 200, {"run_id": run_id, "written": written}
+            if asyncio.get_running_loop().time() >= deadline:
+                return 504, {
+                    "detail": "timed out waiting for outbox evaluation delivery",
+                    "run_id": run_id,
+                    "outbox_status": last_status,
+                }
+            await asyncio.sleep(0.05)
 
     bypass_run_ids.add(run_id)
     try:
@@ -842,6 +960,105 @@ async def trigger_fixture_late_evaluation(
         bypass_run_ids.discard(run_id)
 
     return 200, {"run_id": run_id, "written": written}
+
+
+def late_eval_wait_timeout_seconds() -> float:
+    """Return a bounded fixture wait strictly under OutboxRelay's handler timeout."""
+    return min(15.0, max(1.0, float(settings.OUTBOX_HANDLER_TIMEOUT_SECONDS) - 5.0))
+
+
+async def run_deferred_fixture_evaluation(
+    dispatcher: Any,
+    orig_evaluate_run: Callable[..., Awaitable[int]],
+    *args: Any,
+    bypass_run_ids: set[str],
+    late_eval_gate: LateEvaluationGate,
+    wait_timeout_s: float | None = None,
+    **kwargs: Any,
+) -> int:
+    """Defer late-assessment evaluation via a bounded gate until triggered."""
+    run_id = str(kwargs.get("run_id") or (args[0] if args else ""))
+    organization_id = kwargs.get("organization_id")
+    if (
+        run_id
+        and not late_eval_gate.is_released(run_id)
+        and await should_defer_fixture_evaluation(
+            dispatcher,
+            run_id,
+            bypass_run_ids,
+            organization_id=organization_id,
+        )
+    ):
+        timeout = (
+            late_eval_wait_timeout_seconds()
+            if wait_timeout_s is None
+            else wait_timeout_s
+        )
+        released = await late_eval_gate.wait_for_release(run_id, timeout_s=timeout)
+        if not released:
+            return 0
+    return await orig_evaluate_run(dispatcher, *args, **kwargs)
+
+
+@dataclass
+class _LateEvaluationWaiter:
+    release: asyncio.Event
+    waiters: int = 0
+
+
+class LateEvaluationGate:
+    """Test-only bounded wait gate for deferred late-assessment outbox delivery."""
+
+    def __init__(self, *, max_released_history: int = 256) -> None:
+        self._waiters: dict[str, _LateEvaluationWaiter] = {}
+        self._released: OrderedDict[str, None] = OrderedDict()
+        self._max_released_history = max_released_history
+
+    def is_released(self, run_id: str) -> bool:
+        return run_id in self._released
+
+    def has_waiter(self, run_id: str) -> bool:
+        entry = self._waiters.get(run_id)
+        return entry is not None and entry.waiters > 0
+
+    def release(self, run_id: str) -> bool:
+        """Mark run_id released and wake any waiting outbox delivery.
+
+        Returns True when at least one waiter was already waiting.
+        """
+        self._released[run_id] = None
+        self._released.move_to_end(run_id)
+        while len(self._released) > self._max_released_history:
+            self._released.popitem(last=False)
+        entry = self._waiters.get(run_id)
+        if entry is None:
+            return False
+        entry.release.set()
+        return entry.waiters > 0
+
+    async def wait_for_release(self, run_id: str, *, timeout_s: float = 15.0) -> bool:
+        """Wait until run_id is released or timeout_s elapses.
+
+        Returns True if released (including prior release), False on timeout.
+        Always cleans up its waiter entry so barriers cannot leak.
+        """
+        if run_id in self._released:
+            return True
+        entry = self._waiters.get(run_id)
+        if entry is None:
+            entry = _LateEvaluationWaiter(release=asyncio.Event())
+            self._waiters[run_id] = entry
+        entry.waiters += 1
+        try:
+            await asyncio.wait_for(entry.release.wait(), timeout=timeout_s)
+        except TimeoutError:
+            return False
+        else:
+            return True
+        finally:
+            entry.waiters -= 1
+            if entry.waiters <= 0 and self._waiters.get(run_id) is entry:
+                self._waiters.pop(run_id, None)
 
 
 @dataclass
@@ -907,10 +1124,14 @@ class ExcerptDelayBarrier:
 
 def is_fixture_workbench_installed() -> bool:
     """Return True only while all deterministic fixture adapters are active."""
+    from src.core import provider_readiness
+
     return (
-        component_catalog._PROVIDER_COMPONENTS.get("deepseek")
-        is FixtureDeepSeekProvider
+        _is_fixture_deepseek_provider(
+            component_catalog._PROVIDER_COMPONENTS.get("deepseek")
+        )
         and mcp_tool_specs.ResearchToolSet.academic_search
         is _FIXTURE_ACADEMIC_SEARCH_PROPERTY
         and mcp_tool_specs.ResearchToolSet.citation is _FIXTURE_CITATION_PROPERTY
+        and provider_readiness.configured_providers is _fixture_configured_providers
     )

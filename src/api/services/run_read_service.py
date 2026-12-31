@@ -15,9 +15,11 @@ import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.core.claims.materiality import (
@@ -40,12 +42,24 @@ from src.core.claims.run_provenance import (
     load_run_provenance_records,
 )
 from src.core.contracts import ArtifactStatus, RunEventCursor
+from src.core.evaluation.events import EVALUATION_DESTINATION, TERMINAL_RUN_EVENTS
 from src.core.evaluation.registry import cached_default_registry, evaluation_states
 from src.core.secret_settings import configured_secret_values
+from src.models.db.evaluation_result import AgentEvaluationResult
+from src.models.db.run_event import (
+    AgentRunEvent,
+    AgentRunEventOutbox,
+    EventDeliveryStatus,
+)
 from src.models.db.session import await_uninterruptible
 from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.claim_support_repository import ClaimSupportRepository
 from src.repositories.evaluation_result_repository import EvaluationResultRepository
+from src.repositories.model_call_reservation_repository import (
+    RunCostJournalSummary,
+    RunCostStatus,
+    get_run_cost_journal_summary,
+)
 from src.repositories.run_config_snapshot_repository import RunConfigSnapshotRepository
 from src.repositories.run_event_repository import RunEventRepository
 from src.repositories.run_lifecycle_repository import RunLifecycleRepository
@@ -85,15 +99,124 @@ _PUBLIC_FAILURE_CODES = frozenset(
         "BUDGET_EXCEEDED",
         "DAILY_SPEND_CAP_EXCEEDED",
         "DEADLINE_EXCEEDED",
+        "INSUFFICIENT_EVIDENCE",
+        "MISSING_CONFIGURATION",
         "PLAN_PROVIDER_UNAVAILABLE",
         "PROCESS_INTERRUPTED",
         "TASK_TIMEOUT",
+        "TIMEOUT",
+        "UNGROUNDED_ANSWER",
         "VERIFIER_FAILED",
         "VERIFIER_TIMEOUT",
         "WORKER_FAILED",
         "WORKER_TIMEOUT",
     }
 )
+
+TerminalOutcomeCode = Literal[
+    "COMPLETED",
+    "CANCELLED",
+    "MISSING_CONFIGURATION",
+    "INSUFFICIENT_EVIDENCE",
+    "UNGROUNDED_ANSWER",
+    "TIMEOUT",
+    "BUDGET_EXCEEDED",
+    "EXECUTION_FAILED",
+]
+EvaluationDeliveryState = Literal["disabled", "queued", "completed", "failed"]
+
+_BUDGET_OUTCOME_CODES = frozenset(
+    {"BUDGET_EXCEEDED", "DAILY_SPEND_CAP_EXCEEDED", "INSUFFICIENT_BUDGET"}
+)
+_CONFIG_OUTCOME_CODES = frozenset(
+    {
+        "MISSING_CONFIGURATION",
+        "CONFIGURATION_MISSING",
+        "PROVIDER_NOT_CONFIGURED",
+        "PLAN_PROVIDER_UNAVAILABLE",
+        "PROVIDER_UNAVAILABLE",
+    }
+)
+_EVIDENCE_OUTCOME_CODES = frozenset({"INSUFFICIENT_EVIDENCE", "NO_EVIDENCE"})
+_UNGROUNDED_OUTCOME_CODES = frozenset(
+    {
+        "UNGROUNDED_ANSWER",
+        "NO_GROUNDED_FINDING",
+        "UNGROUNDED_FINDINGS",
+        "ZERO_CONFIDENCE",
+    }
+)
+_TIMEOUT_OUTCOME_CODES = frozenset(
+    {
+        "TIMEOUT",
+        "WORKER_TIMEOUT",
+        "TASK_TIMEOUT",
+        "DEADLINE_EXCEEDED",
+        "VERIFIER_TIMEOUT",
+    }
+)
+_OUTCOME_CODE_GROUPS: tuple[tuple[frozenset[str], TerminalOutcomeCode], ...] = (
+    (_BUDGET_OUTCOME_CODES, "BUDGET_EXCEEDED"),
+    (_CONFIG_OUTCOME_CODES, "MISSING_CONFIGURATION"),
+    (_EVIDENCE_OUTCOME_CODES, "INSUFFICIENT_EVIDENCE"),
+    (_UNGROUNDED_OUTCOME_CODES, "UNGROUNDED_ANSWER"),
+    (_TIMEOUT_OUTCOME_CODES, "TIMEOUT"),
+)
+
+
+def _fmt_usd(value: Decimal) -> str:
+    """Format a USD Decimal without scientific notation at Postgres numeric(18,8) scale."""
+    return format(value.quantize(Decimal("0.00000001")), "f")
+
+
+def _extract_structured_codes(
+    *,
+    status_reason: str | None,
+    terminal_event_payload: Mapping[str, Any] | None,
+) -> set[str]:
+    codes: set[str] = set()
+    if isinstance(terminal_event_payload, Mapping):
+        failure_code = terminal_event_payload.get("failure_code")
+        if isinstance(failure_code, str) and failure_code.strip():
+            codes.add(failure_code.strip().upper())
+        failures = terminal_event_payload.get("failures")
+        if isinstance(failures, list):
+            for entry in failures:
+                if not isinstance(entry, Mapping):
+                    continue
+                for field in ("code", "reason"):
+                    val = entry.get(field)
+                    if isinstance(val, str) and val.strip():
+                        codes.add(val.strip().upper())
+    if isinstance(status_reason, str) and status_reason.strip():
+        codes.add(status_reason.strip().upper())
+    return codes
+
+
+def public_terminal_outcome_code(
+    *,
+    status: str,
+    status_reason: str | None = None,
+    terminal_event_type: str | None = None,
+    terminal_event_payload: Mapping[str, Any] | None = None,
+) -> TerminalOutcomeCode | None:
+    """Map a durable terminal run outcome to a finite, safe code without raw text."""
+    if status == "succeeded":
+        return "COMPLETED"
+    if status == "cancelled":
+        return "CANCELLED"
+    if status != "failed":
+        return None
+    if terminal_event_type == "run.budget_exceeded":
+        return "BUDGET_EXCEEDED"
+    codes = _extract_structured_codes(
+        status_reason=status_reason,
+        terminal_event_payload=terminal_event_payload,
+    )
+    for group, outcome in _OUTCOME_CODE_GROUPS:
+        if codes & group:
+            return outcome
+    return "EXECUTION_FAILED"
 
 
 def public_reason(reason: str | None) -> str | None:
@@ -217,6 +340,48 @@ class InvalidCursorError(ValueError):
     """The cursor is malformed or was issued for a different request."""
 
 
+class RunCostSummaryView(BaseModel):
+    """Lifetime tenant-scoped cost journal summary returned on run detail reads only."""
+
+    status: RunCostStatus
+    total_cost_usd: str | None = None
+    settled_known_cost_usd: str
+    settled_known_tokens: int
+    settled_unknown_reserved_cost_usd: str
+    settled_unknown_reserved_tokens: int
+    open_reserved_cost_usd: str
+    open_reserved_tokens: int
+    known_calls: int
+    unknown_calls: int
+    open_calls: int
+    released_unsent_calls: int
+    total_calls: int
+
+
+def _cost_summary_view(summary: RunCostJournalSummary) -> RunCostSummaryView:
+    return RunCostSummaryView(
+        status=summary.status,
+        total_cost_usd=(
+            _fmt_usd(summary.total_cost_usd)
+            if summary.total_cost_usd is not None
+            else None
+        ),
+        settled_known_cost_usd=_fmt_usd(summary.settled_known_cost_usd),
+        settled_known_tokens=summary.settled_known_tokens,
+        settled_unknown_reserved_cost_usd=_fmt_usd(
+            summary.settled_unknown_reserved_cost_usd
+        ),
+        settled_unknown_reserved_tokens=summary.settled_unknown_reserved_tokens,
+        open_reserved_cost_usd=_fmt_usd(summary.open_reserved_cost_usd),
+        open_reserved_tokens=summary.open_reserved_tokens,
+        known_calls=summary.known_calls,
+        unknown_calls=summary.unknown_calls,
+        open_calls=summary.open_calls,
+        released_unsent_calls=summary.released_unsent_calls,
+        total_calls=summary.total_calls,
+    )
+
+
 class RunSummary(BaseModel):
     run_id: str
     workflow_id: str
@@ -225,6 +390,7 @@ class RunSummary(BaseModel):
     routing_policy_version: str
     status: str
     status_reason: str | None
+    terminal_outcome_code: TerminalOutcomeCode | None = None
     objective: str | None
     dry_run: bool = False
     parent_run_id: str | None = None
@@ -233,6 +399,13 @@ class RunSummary(BaseModel):
     started_at: datetime | None
     completed_at: datetime | None
     cancellation_requested_at: datetime | None
+
+
+class RunDetail(RunSummary):
+    """Detail-only run projection carrying lifetime cost journal and evaluation delivery state."""
+
+    cost_summary: RunCostSummaryView
+    evaluation_delivery_state: EvaluationDeliveryState
 
 
 class RunPage(BaseModel):
@@ -449,6 +622,7 @@ class EvaluationCollection(Collection[EvaluationView]):
 
     evaluator_states: list[EvaluatorState]
     claim_supports: list[ClaimSupportView] = Field(default_factory=list)
+    evaluation_delivery_state: EvaluationDeliveryState = "disabled"
 
 
 class EventPage(BaseModel):
@@ -1052,6 +1226,78 @@ class RunReadService:
             raise RunNotFoundError(run_id)
         return run
 
+    async def _latest_terminal_events(
+        self, run_ids: Sequence[str]
+    ) -> dict[str, AgentRunEvent]:
+        if not run_ids:
+            return {}
+        rows = (
+            await self._session.execute(
+                select(AgentRunEvent)
+                .where(
+                    AgentRunEvent.organization_id == self._org,
+                    AgentRunEvent.run_id.in_(run_ids),
+                    AgentRunEvent.event_type.in_(TERMINAL_RUN_EVENTS),
+                )
+                .order_by(AgentRunEvent.run_id, AgentRunEvent.sequence.desc())
+            )
+        ).scalars()
+        latest: dict[str, AgentRunEvent] = {}
+        for event in rows:
+            if event.run_id not in latest:
+                latest[event.run_id] = event
+        return latest
+
+    async def _outbox_evaluation_delivery_state(
+        self, run_id: str
+    ) -> EvaluationDeliveryState | None:
+        outbox_row = (
+            await self._session.execute(
+                select(AgentRunEventOutbox)
+                .where(
+                    AgentRunEventOutbox.organization_id == self._org,
+                    AgentRunEventOutbox.run_id == run_id,
+                    AgentRunEventOutbox.destination == EVALUATION_DESTINATION,
+                )
+                .order_by(AgentRunEventOutbox.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if outbox_row is None:
+            return None
+        if outbox_row.status == EventDeliveryStatus.DELIVERED.value:
+            return "completed"
+        if outbox_row.status in {
+            EventDeliveryStatus.PENDING.value,
+            EventDeliveryStatus.IN_FLIGHT.value,
+        }:
+            return "queued"
+        if outbox_row.status == EventDeliveryStatus.FAILED.value:
+            from src.api.services.outbox_relay import is_outbox_row_dead_lettered
+
+            return "failed" if is_outbox_row_dead_lettered(outbox_row) else "queued"
+        return "failed"
+
+    async def _evaluation_delivery_state(
+        self, run_id: str, *, has_results: bool | None = None
+    ) -> EvaluationDeliveryState:
+        outbox_state = await self._outbox_evaluation_delivery_state(run_id)
+        if outbox_state is not None:
+            return outbox_state
+        if has_results is None:
+            existing = (
+                await self._session.execute(
+                    select(AgentEvaluationResult.id)
+                    .where(
+                        AgentEvaluationResult.organization_id == self._org,
+                        AgentEvaluationResult.run_id == run_id,
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            has_results = existing is not None
+        return "completed" if has_results else "disabled"
+
     async def _summaries(self, rows: list[Any]) -> list[RunSummary]:
         if not rows:
             return []
@@ -1062,6 +1308,8 @@ class RunReadService:
         snapshots = await self._snapshots.get_by_runs(
             run_ids, organization_id=self._org
         )
+        failed_run_ids = [row.run_id for row in rows if row.status == "failed"]
+        terminal_events = await self._latest_terminal_events(failed_run_ids)
         summaries: list[RunSummary] = []
         for row in rows:
             snap = snapshots.get(row.run_id)
@@ -1073,6 +1321,7 @@ class RunReadService:
             launch_meta = config.get("launch")
             launch_dict = launch_meta if isinstance(launch_meta, dict) else {}
             raw_parent = launch_dict.get("parent_run_id")
+            terminal_event = terminal_events.get(row.run_id)
             summaries.append(
                 RunSummary(
                     run_id=row.run_id,
@@ -1082,6 +1331,20 @@ class RunReadService:
                     routing_policy_version=row.routing_policy_version,
                     status=row.status,
                     status_reason=public_reason(row.status_reason),
+                    terminal_outcome_code=public_terminal_outcome_code(
+                        status=row.status,
+                        status_reason=row.status_reason,
+                        terminal_event_type=(
+                            terminal_event.event_type
+                            if terminal_event is not None
+                            else None
+                        ),
+                        terminal_event_payload=(
+                            terminal_event.payload
+                            if terminal_event is not None
+                            else None
+                        ),
+                    ),
                     objective=objectives.get(row.run_id),
                     dry_run=bool(launch_dict.get("dry_run", False)),
                     parent_run_id=raw_parent if isinstance(raw_parent, str) else None,
@@ -1120,8 +1383,18 @@ class RunReadService:
         )
         return RunPage(items=await self._summaries(page), next_cursor=next_cursor)
 
-    async def get_run(self, run_id: str) -> RunSummary:
-        return (await self._summaries([await self._require_run(run_id)]))[0]
+    async def get_run(self, run_id: str) -> RunDetail:
+        run = await self._require_run(run_id)
+        summary = (await self._summaries([run]))[0]
+        cost_journal = await get_run_cost_journal_summary(
+            self._session, self._org, run.run_id
+        )
+        delivery_state = await self._evaluation_delivery_state(run.run_id)
+        return RunDetail(
+            **summary.model_dump(),
+            cost_summary=_cost_summary_view(cost_journal),
+            evaluation_delivery_state=delivery_state,
+        )
 
     async def tasks(self, run_id: str, *, limit: int | None) -> Collection[TaskView]:
         await self._require_run(run_id)
@@ -1270,6 +1543,10 @@ class RunReadService:
     ) -> EvaluationCollection:
         await self._require_run(run_id)
         size = _limit(limit)
+        # Under READ COMMITTED, observing delivery before canonical evaluation
+        # and claim rows guarantees a "completed" state sees committed rows
+        # instead of reporting "completed" alongside stale empty results.
+        outbox_delivery_state = await self._outbox_evaluation_delivery_state(run_id)
         # States come from every canonical row, not the page: a later failure
         # beyond ``limit`` must still read as failed.
         canonical = await self._evaluations.list_evaluations_for_run(
@@ -1302,6 +1579,11 @@ class RunReadService:
         rows = canonical[:size]
         registry = await asyncio.to_thread(cached_default_registry)
         states = evaluation_states(registry, canonical)
+        delivery_state: EvaluationDeliveryState = (
+            outbox_delivery_state
+            if outbox_delivery_state is not None
+            else ("completed" if canonical else "disabled")
+        )
         return EvaluationCollection(
             items=[
                 EvaluationView(
@@ -1336,6 +1618,7 @@ class RunReadService:
                 _claim_support_view(row, claim_id=effective_claim_id)
                 for effective_claim_id, row in public_claims
             ],
+            evaluation_delivery_state=delivery_state,
         )
 
     async def event_history(
@@ -1460,6 +1743,7 @@ __all__ = [
     "ClaimSupportView",
     "Collection",
     "EvaluationCollection",
+    "EvaluationDeliveryState",
     "EvaluationView",
     "EvaluatorState",
     "EventPage",
@@ -1470,18 +1754,22 @@ __all__ = [
     "ReportUnresolvedRefView",
     "ResearchReportView",
     "ResolvedReportCitation",
+    "RunCostSummaryView",
+    "RunDetail",
     "RunEventView",
     "RunNotFoundError",
     "RunPage",
     "RunReadService",
     "RunSummary",
     "TaskView",
+    "TerminalOutcomeCode",
     "match_claim_rows_to_public_inventory",
     "public_claim_support_rows",
     "public_execution_errors",
     "public_reason",
     "public_report_content",
     "public_report_text",
+    "public_terminal_outcome_code",
     "public_verification_summary",
     "public_verifier_rounds",
     "resolve_run_citation_handle",

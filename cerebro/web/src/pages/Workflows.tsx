@@ -1,15 +1,22 @@
 import { useState, type ReactNode } from 'react';
 import { RefreshCw, ScrollText } from 'lucide-react';
+import { useLocation } from 'react-router-dom';
 import { useWorkflows } from '@/api/workflows';
 import type { Workflow } from '@/api/workbench';
 import { IssuesBanner } from '@/components/runs/IssuesBanner';
 import { WorkbenchStateNotice } from '@/components/runs/WorkbenchStateNotice';
 import { describeQueryError } from '@/components/runs/format';
 import { ControlledRunSetup } from '@/components/workflows/ControlledRunSetup';
+import {
+  parseWorkflowRecoveryState,
+  selectInitialWorkflow,
+} from '@/components/workflows/runSetupPreflight';
 import { WorkflowCard } from '@/components/workflows/WorkflowCard';
 import { Button } from '@/components/ui/button';
 
 export function Workflows() {
+  const location = useLocation();
+  const recoveryState = parseWorkflowRecoveryState(location.state);
   const query = useWorkflows();
   const contract = query.data;
   const [selectedWorkflow, setSelectedWorkflow] = useState<
@@ -17,15 +24,11 @@ export function Workflows() {
   >(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  const resolvedWorkflow =
-    contract?.items.find(
-      (workflow) =>
-        workflow.id === selectedWorkflow?.id &&
-        workflow.version === selectedWorkflow.version,
-    ) ??
-    contract?.items.find((workflow) => workflow.supportedModes.includes('fixture')) ??
-    contract?.items[0] ??
-    null;
+  const resolvedWorkflow = selectInitialWorkflow(
+    contract?.items ?? [],
+    selectedWorkflow,
+    recoveryState,
+  );
 
   let body: ReactNode;
 
@@ -128,7 +131,10 @@ export function Workflows() {
           <ControlledRunSetup
             key={`${resolvedWorkflow.id}@${resolvedWorkflow.version}`}
             workflow={resolvedWorkflow}
+            recoveryState={recoveryState}
             onSubmissionStateChange={setIsSubmitting}
+            onRefreshCatalog={() => void query.refetch()}
+            isRefreshingCatalog={query.isFetching}
           />
         ) : null}
       </div>

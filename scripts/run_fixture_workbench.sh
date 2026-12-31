@@ -31,8 +31,24 @@ fi
 RUN_SUFFIX="$$-$(date +%s)"
 FIXTURE_PROFILE="${FIXTURE_PROFILE:-all}"
 FIXTURE_NO_MANIFEST_V2_ENABLED="${FIXTURE_NO_MANIFEST_V2_ENABLED:-true}"
-FIXTURE_NO_MANIFEST_TAG="${FIXTURE_NO_MANIFEST_TAG:-@n6-reopen}"
-FIXTURE_LEGACY_LATE_TAG="${FIXTURE_LEGACY_LATE_TAG:-@n6-legacy-late}"
+DEFAULT_NO_MANIFEST_TAG="@n6-reopen"
+DEFAULT_LEGACY_LATE_TAG="@n6-legacy-late"
+FIXTURE_NO_MANIFEST_TAG="${FIXTURE_NO_MANIFEST_TAG:-${DEFAULT_NO_MANIFEST_TAG}}"
+FIXTURE_LEGACY_LATE_TAG="${FIXTURE_LEGACY_LATE_TAG:-${DEFAULT_LEGACY_LATE_TAG}}"
+
+GOLDEN_EXPECTED_TITLES=(
+    "backend is reachable"
+    "starts and inspects the fixture-backed Golden Run without intercepted workbench APIs"
+    "submits the browser form default fractional-cent ceiling to a positive-priced recording provider"
+)
+LEGACY_LATE_EXPECTED_TITLES=(
+    "@n6-legacy-late manifest-backed late assessment updates after deferred evaluation"
+)
+NO_MANIFEST_EXPECTED_TITLES=(
+    "@n6-reopen cold browser reopen, keyboard walkthrough, multi-passage and unresolved citations"
+    "@n6-reopen open source purge, expiry, and delayed response after invalidation"
+    "@n6-reopen contradictory, insufficient evidence, and provider failure cases"
+)
 PG_PORT="${FIXTURE_PG_PORT:-15432}"
 REDIS_PORT="${FIXTURE_REDIS_PORT:-16379}"
 API_PORT="${FIXTURE_API_PORT:-18000}"
@@ -130,23 +146,97 @@ export PYTHONPATH="${REPO_ROOT}"
 
 verify_playwright_report() {
     local report_path="$1"
-    "${PYTHON_BIN}" - "$report_path" <<'PY'
-import json, pathlib, sys
+    shift
+    "${PYTHON_BIN}" - "$report_path" "$@" <<'PY'
+from collections import Counter
+import json
+import pathlib
+import sys
 
 report = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+expected_titles = sys.argv[2:]
 stats = report.get("stats") or {}
 expected = int(stats.get("expected", 0))
 unexpected = int(stats.get("unexpected", 0))
 flaky = int(stats.get("flaky", 0))
 skipped = int(stats.get("skipped", 0))
 total = expected + unexpected + flaky
+
+def walk_suites(suites):
+    titles = []
+    spec_unexpected = 0
+    spec_flaky = 0
+    spec_skipped = 0
+    if not isinstance(suites, list):
+        return titles, spec_unexpected, spec_flaky, spec_skipped
+    for suite in suites:
+        if not isinstance(suite, dict):
+            continue
+        for spec in suite.get("specs") or []:
+            if not isinstance(spec, dict):
+                continue
+            title = spec.get("title")
+            if isinstance(title, str):
+                titles.append(title)
+            for test_entry in spec.get("tests") or []:
+                if not isinstance(test_entry, dict):
+                    continue
+                status = test_entry.get("status")
+                if status == "unexpected":
+                    spec_unexpected += 1
+                elif status == "flaky":
+                    spec_flaky += 1
+                elif status == "skipped":
+                    spec_skipped += 1
+        child_titles, child_unexpected, child_flaky, child_skipped = walk_suites(suite.get("suites") or [])
+        titles.extend(child_titles)
+        spec_unexpected += child_unexpected
+        spec_flaky += child_flaky
+        spec_skipped += child_skipped
+    return titles, spec_unexpected, spec_flaky, spec_skipped
+
 if total <= 0:
     print(f"ERROR: Playwright selected zero tests (stats={stats})", file=sys.stderr)
     sys.exit(1)
-if skipped > 0:
-    print(f"ERROR: Playwright reported {skipped} skipped test(s) (stats={stats})", file=sys.stderr)
+
+observed_titles, spec_unexpected, spec_flaky, spec_skipped = walk_suites(report.get("suites"))
+if unexpected > 0 or spec_unexpected > 0:
+    print(
+        f"ERROR: Playwright reported unexpected failure(s) (stats_unexpected={unexpected}, spec_unexpected={spec_unexpected}, stats={stats})",
+        file=sys.stderr,
+    )
     sys.exit(1)
-print(f"Verified Playwright selection: total={total}, passed={expected}, failed={unexpected}, skipped={skipped}")
+if flaky > 0 or spec_flaky > 0:
+    print(
+        f"ERROR: Playwright reported flaky test(s) (stats_flaky={flaky}, spec_flaky={spec_flaky}, stats={stats})",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+if skipped > 0 or spec_skipped > 0:
+    print(
+        f"ERROR: Playwright reported skipped test(s) (stats_skipped={skipped}, spec_skipped={spec_skipped}, stats={stats})",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+if expected_titles:
+    if not isinstance(report.get("suites"), list):
+        print("ERROR: Playwright report missing 'suites' list for exact title verification", file=sys.stderr)
+        sys.exit(1)
+    expected_counts = Counter(expected_titles)
+    observed_counts = Counter(observed_titles)
+    if observed_counts != expected_counts:
+        missing = sorted((expected_counts - observed_counts).elements())
+        extra = sorted((observed_counts - expected_counts).elements())
+        print(
+            f"ERROR: Playwright selection mismatch: missing={missing}, unexpected={extra}, observed={observed_titles}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+print(
+    f"Verified Playwright selection: total={total}, passed={expected}, failed={unexpected}, flaky={flaky}, skipped={skipped}"
+)
 PY
 }
 
@@ -342,14 +432,31 @@ EOF
         npx playwright test "${pw_args[@]}"
     ) || pw_exit=$?
 
+    local primary_expected_titles=()
+    if [[ "${profile_name}" == "legacy" && -z "${grep_tag}" ]]; then
+        primary_expected_titles=("${GOLDEN_EXPECTED_TITLES[@]}")
+    elif [[ "${profile_name}" == "no-manifest" && "${grep_tag}" == "${DEFAULT_NO_MANIFEST_TAG}" ]]; then
+        primary_expected_titles=("${NO_MANIFEST_EXPECTED_TITLES[@]}")
+    fi
+
     if [[ -f "${report_json}" ]]; then
-        verify_playwright_report "${report_json}" || return 1
+        if [[ ${#primary_expected_titles[@]} -gt 0 ]]; then
+            verify_playwright_report "${report_json}" "${primary_expected_titles[@]}" || return 1
+        else
+            verify_playwright_report "${report_json}" || return 1
+        fi
     elif [[ ${pw_exit} -eq 0 ]]; then
         echo "ERROR: Playwright did not write JSON report at ${report_json}" >&2
         return 1
     fi
 
     if [[ ${pw_exit} -eq 0 && -n "${extra_spec}" ]]; then
+        # Restart the API from this outer shell between Playwright invocations:
+        # local playwright-gate cleans up child servers spawned via PLAYWRIGHT_RESTART_CMD
+        # when the primary Playwright command exits.
+        echo "[${profile_name}] Restarting real FastAPI backend before additional Playwright suite..."
+        "${restart_helper}"
+
         local extra_report_json="${ARTIFACT_DIR}/playwright-${profile_name}-extra.json"
         local extra_args=("${extra_spec}" "--workers=1" "--retries=0" "--trace=retain-on-failure" "--reporter=list,json")
         if [[ -n "${extra_tag}" ]]; then
@@ -368,8 +475,17 @@ EOF
             npx playwright test "${extra_args[@]}"
         ) || pw_exit=$?
 
+        local extra_expected_titles=()
+        if [[ "${profile_name}" == "legacy" && "${extra_tag}" == "${DEFAULT_LEGACY_LATE_TAG}" ]]; then
+            extra_expected_titles=("${LEGACY_LATE_EXPECTED_TITLES[@]}")
+        fi
+
         if [[ -f "${extra_report_json}" ]]; then
-            verify_playwright_report "${extra_report_json}" || return 1
+            if [[ ${#extra_expected_titles[@]} -gt 0 ]]; then
+                verify_playwright_report "${extra_report_json}" "${extra_expected_titles[@]}" || return 1
+            else
+                verify_playwright_report "${extra_report_json}" || return 1
+            fi
         elif [[ ${pw_exit} -eq 0 ]]; then
             echo "ERROR: Playwright did not write JSON report at ${extra_report_json}" >&2
             return 1

@@ -19,7 +19,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Any, Protocol, cast
+from typing import Any, Literal, Protocol, cast
 
 from sqlalchemy import ColumnElement, CursorResult, case, func, select, text, update
 from sqlalchemy.exc import IntegrityError
@@ -383,6 +383,118 @@ async def list_org_run_spend_breakdown(
             )
         )
     return results
+
+
+RunCostStatus = Literal["known", "pending", "unknown", "absent"]
+
+
+@dataclass(frozen=True)
+class RunCostJournalSummary:
+    """Tenant-scoped lifetime cost journal summary for one owner."""
+
+    owner_kind: str
+    owner_id: str
+    status: RunCostStatus
+    settled_known_cost_usd: Decimal
+    settled_known_tokens: int
+    settled_unknown_reserved_cost_usd: Decimal
+    settled_unknown_reserved_tokens: int
+    open_reserved_cost_usd: Decimal
+    open_reserved_tokens: int
+    known_calls: int
+    unknown_calls: int
+    open_calls: int
+    released_unsent_calls: int
+
+    @property
+    def total_calls(self) -> int:
+        return (
+            self.known_calls
+            + self.unknown_calls
+            + self.open_calls
+            + self.released_unsent_calls
+        )
+
+    @property
+    def total_cost_usd(self) -> Decimal | None:
+        """Exact settled USD total only when every billed call settled known."""
+        return self.settled_known_cost_usd if self.status == "known" else None
+
+
+async def get_run_cost_journal_summary(
+    session: AsyncSession,
+    organization_id: uuid.UUID | str | None,
+    owner_id: str,
+    *,
+    owner_kind: str = "research_run",
+) -> RunCostJournalSummary:
+    """Compute a tenant-scoped lifetime cost summary for one owner.
+
+    Aggregates across all time (no UTC-day window) so runs spanning midnight
+    reconcile identically before and after reopening. Never substitutes daily
+    totals or estimated/reserved charges into ``total_cost_usd``.
+    """
+    if owner_kind not in OWNER_KINDS:
+        raise ValueError(f"unsupported journal owner {owner_kind!r}")
+    org = normalize_organization_id(organization_id)
+    rows = (
+        await session.execute(
+            select(
+                ModelCallReservation.settlement_state,
+                func.count(ModelCallReservation.id),
+                func.coalesce(func.sum(ModelCallReservation.reserved_tokens), 0),
+                func.coalesce(func.sum(ModelCallReservation.reserved_cost_usd), 0),
+                func.coalesce(func.sum(ModelCallReservation.actual_tokens), 0),
+                func.coalesce(func.sum(ModelCallReservation.actual_cost_usd), 0),
+            )
+            .where(
+                ModelCallReservation.organization_id == org,
+                ModelCallReservation.owner_kind == owner_kind,
+                ModelCallReservation.owner_id == owner_id,
+            )
+            .group_by(ModelCallReservation.settlement_state)
+        )
+    ).all()
+
+    by_state = {str(r[0]): r[1:] for r in rows}
+    known_states = {"settled_known", "settled_unknown", _OPEN, "released_unsent"}
+    has_unrecognized_state = any(state not in known_states for state in by_state)
+
+    zero = (0, 0, Decimal(0), 0, Decimal(0))
+    known = by_state.get("settled_known", zero)
+    unknown = by_state.get("settled_unknown", zero)
+    open_ = by_state.get(_OPEN, zero)
+    released = by_state.get("released_unsent", zero)
+
+    known_calls = int(known[0] or 0)
+    unknown_calls = int(unknown[0] or 0)
+    open_calls = int(open_[0] or 0)
+    released_calls = int(released[0] or 0)
+
+    if has_unrecognized_state or unknown_calls > 0:
+        status: RunCostStatus = "unknown"
+    elif open_calls > 0:
+        status = "pending"
+    elif known_calls > 0:
+        status = "known"
+    else:
+        status = "absent"
+
+    return RunCostJournalSummary(
+        owner_kind=owner_kind,
+        owner_id=owner_id,
+        status=status,
+        settled_known_cost_usd=Decimal(str(known[4] or 0)),
+        settled_known_tokens=int(known[3] or 0),
+        settled_unknown_reserved_cost_usd=Decimal(str(unknown[2] or 0)),
+        settled_unknown_reserved_tokens=int(unknown[1] or 0),
+        open_reserved_cost_usd=Decimal(str(open_[2] or 0)),
+        open_reserved_tokens=int(open_[1] or 0),
+        known_calls=known_calls,
+        unknown_calls=unknown_calls,
+        open_calls=open_calls,
+        released_unsent_calls=released_calls,
+    )
 
 
 async def reconcile_locked_owners(

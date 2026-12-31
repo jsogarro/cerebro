@@ -39,17 +39,17 @@ export const useCreateResearch = () => {
             if (!userId) {
                 toast({
                     title: 'Sign in required',
-                    description: 'No valid access token is stored, so the project cannot be created.',
+                    description: 'No valid access token is stored, so the draft project cannot be saved.',
                     variant: 'destructive',
                 });
-                throw new Error('Cannot create a research project without an access token.');
+                throw new Error('Cannot save a research draft without an access token.');
             }
             const backendPayload = {
-                title: payload.title,
+                title: payload.title.trim(),
                 user_id: userId,
                 // The form has no domain picker yet; "general" is the server's catch-all domain.
                 query: {
-                    text: payload.topic,
+                    text: payload.topic.trim(),
                     domains: ['general'],
                 }
             };

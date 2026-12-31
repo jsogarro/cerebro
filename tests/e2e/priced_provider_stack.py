@@ -30,7 +30,9 @@ os.environ.setdefault(
     "JWT_SECRET_KEY", "priced-stack-jwt-secret-key-32-bytes-test-only-01"
 )
 os.environ["CEREBRO_DISABLE_DOTENV"] = "true"
+os.environ.setdefault("DEEPSEEK_ENABLED", "true")
 os.environ["ENABLE_RATE_LIMITING"] = "false"
+os.environ["EVALUATION_DISPATCH_ENABLED"] = "false"
 os.environ["LANGFUSE_ENABLED"] = "false"
 os.environ["SOURCE_SNAPSHOT_DIR"] = str(_SNAPSHOT_DIR)
 os.environ["MCP_TOOL_PATH_ENABLED"] = "true"
@@ -38,6 +40,7 @@ os.environ["MCP_TOOL_PATH_ENABLED"] = "true"
 import uvicorn  # noqa: E402
 from fastapi import Request, Response  # noqa: E402
 from fastapi.responses import JSONResponse  # noqa: E402
+from sqlalchemy import update  # noqa: E402
 from sqlalchemy.ext.asyncio import (  # noqa: E402
     AsyncEngine,
     AsyncSession,
@@ -151,6 +154,36 @@ class _PositivePricedRecordingProvider(FixtureDeepSeekProvider):
         return resp
 
 
+class _SqliteJournaledExecutionService(DirectExecutionService):
+    """Assign a SQLite lease on admission so ModelCallReservationRepository journals calls."""
+
+    async def _admit_run_in_session(
+        self,
+        session: AsyncSession,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        (
+            fencing_token,
+            capability_grants,
+            pinned_versions,
+        ) = await super()._admit_run_in_session(session, *args, **kwargs)
+        if fencing_token is None:
+            queued_run = kwargs["queued_run"]
+            fencing_token = 1
+            await session.execute(
+                update(AgentRun)
+                .where(AgentRun.run_id == queued_run.run_id)
+                .values(
+                    owner_instance_id=self.owner_instance_id,
+                    lease_expires_at=datetime.now(UTC)
+                    + timedelta(seconds=self.lease_ttl_seconds),
+                    fencing_token=fencing_token,
+                )
+            )
+        return fencing_token, capability_grants, pinned_versions
+
+
 class _TestAuditLogger:
     async def log_event(self, **_kwargs: Any) -> str:
         return "audit-ok"
@@ -221,9 +254,9 @@ async def _configure_stack() -> tuple[AsyncEngine, DirectExecutionService]:
     )
     resolver = PersistedExecutionAuthorityResolver(session_factory=factory)
     router = MASRouter(
-        config=settings_to_router_config(get_settings(), fixture_mode=True)
+        config=settings_to_router_config(get_settings(), fixture_mode=False)
     )
-    exec_service = DirectExecutionService(
+    exec_service = _SqliteJournaledExecutionService(
         masr_router=router,
         supervisor_bridge=bridge,
         supervisor_factory=Mock(),

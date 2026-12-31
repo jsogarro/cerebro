@@ -2,7 +2,15 @@ import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import process from 'node:process';
 import { promisify } from 'node:util';
-import { expect, test, type Page, type TestInfo } from '@playwright/test';
+import {
+  expect,
+  test,
+  type Locator,
+  type Page,
+  type Request,
+  type Response,
+  type TestInfo,
+} from '@playwright/test';
 import { finishRuntime, observeRuntime } from '../helpers/runtime-observer';
 import {
   assertFixtureBackend,
@@ -10,7 +18,6 @@ import {
   registerAccount,
   sessionOutsideTrace,
   shot,
-  signInThroughUi,
   SIGNED_OUT,
   skipUnlessRealBackend,
 } from './helpers';
@@ -27,6 +34,7 @@ const FIXTURE_V2_CONTRADICTION_QUOTE =
 const FIXTURE_V2_METADATA_SENTINEL =
   'Metadata sentinel sentence must never appear as a material claim.';
 const OWNER_ISOLATION_OBJECTIVE = 'Tenant isolation check for Playwright';
+const LIVE_RUN_OBJECTIVE = 'Summarize recent literature on sleep and memory.';
 const RESTART_COMMAND = process.env.PLAYWRIGHT_RESTART_CMD ?? '';
 const execFileAsync = promisify(execFile);
 
@@ -178,6 +186,72 @@ async function waitForRunTerminalStatus(
   return finalStatus;
 }
 
+async function tabTo(page: Page, target: Locator, maxTabs = 120): Promise<void> {
+  await expect(target).toBeVisible({ timeout: 15_000 });
+  for (let step = 0; step < maxTabs; step += 1) {
+    const direction = await target.evaluate((el) => {
+      const active = document.activeElement;
+      if (el === active) return 'focused';
+      if (!active || active === document.body || active === document.documentElement) {
+        return 'Tab';
+      }
+      return el.compareDocumentPosition(active) & Node.DOCUMENT_POSITION_FOLLOWING
+        ? 'Shift+Tab'
+        : 'Tab';
+    });
+    if (direction === 'focused') return;
+    await page.keyboard.press(direction);
+  }
+  await expect(target).toBeFocused();
+}
+
+async function signInByKeyboard(
+  page: Page,
+  email: string,
+  password: string,
+): Promise<Response> {
+  const emailInput = page.getByLabel('Email');
+  const passwordInput = page.getByLabel('Password');
+  const signInButton = page.getByRole('button', { name: 'Sign in' });
+
+  await tabTo(page, emailInput);
+  await page.keyboard.type(email);
+  await tabTo(page, passwordInput);
+  await page.keyboard.type(password);
+  await tabTo(page, signInButton);
+
+  const [response] = await Promise.all([
+    page.waitForResponse(
+      (resp) =>
+        resp.request().method() === 'POST' &&
+        new URL(resp.url()).pathname === '/api/v1/auth/login',
+    ),
+    page.keyboard.press('Enter'),
+  ]);
+  return response;
+}
+
+async function enterLiveObjectiveByKeyboard(
+  page: Page,
+  objective: string,
+): Promise<Locator> {
+  const objectiveInput = page.getByLabel('Research objective');
+  await expect(objectiveInput).toBeVisible({ timeout: 15_000 });
+  await expect(objectiveInput).toHaveValue('');
+  await expect(page.getByText('Blocked — Research objective')).toBeVisible();
+  await expect(
+    page.getByRole('button', { name: 'Resolve blocked checks' }),
+  ).toBeDisabled();
+
+  await tabTo(page, objectiveInput);
+  await page.keyboard.type(objective);
+  await expect(objectiveInput).toHaveValue(objective);
+
+  const startButton = page.getByRole('button', { name: 'Start live run' });
+  await expect(startButton).toBeEnabled({ timeout: 15_000 });
+  return startButton;
+}
+
 async function expectRunDetailLedgers(page: Page, runId: string): Promise<void> {
   const artifactSection = page.locator('section[aria-labelledby="run-artifact-heading"]');
   await expect(
@@ -259,8 +333,7 @@ test.describe('real-backend workflows and runs', () => {
     await expect(
       page.getByRole('heading', { name: 'Workflow catalog', exact: true }),
     ).toBeVisible({ timeout: 15_000 });
-    const startButton = page.getByRole('button', { name: 'Start live run' });
-    await expect(startButton).toBeEnabled({ timeout: 15_000 });
+    const startButton = await enterLiveObjectiveByKeyboard(page, LIVE_RUN_OBJECTIVE);
     await shot(page, testInfo, 'workflows');
 
     await startButton.click();
@@ -421,14 +494,13 @@ test.describe('real-backend workflows and runs', () => {
 
     await page.goto('/app/workflows');
     await expect(page).toHaveURL(/\/login$/);
-    const loginResp = await signInThroughUi(page, account.email, account.password);
+    const loginResp = await signInByKeyboard(page, account.email, account.password);
     expect(loginResp.status()).toBe(200);
     await expect(page).toHaveURL(/\/app\/workflows$/, { timeout: 15_000 });
     await expect(
       page.getByRole('heading', { name: 'Workflow catalog', exact: true }),
     ).toBeVisible({ timeout: 15_000 });
-    const startButton = page.getByRole('button', { name: 'Start live run' });
-    await expect(startButton).toBeEnabled({ timeout: 15_000 });
+    const startButton = await enterLiveObjectiveByKeyboard(page, LIVE_RUN_OBJECTIVE);
 
     const excerptRequests: string[] = [];
     page.on('request', (req) => {
@@ -437,8 +509,17 @@ test.describe('real-backend workflows and runs', () => {
       }
     });
 
+    let launchToTerminalRequestCount = 0;
+    const onLaunchRequest = (req: Request) => {
+      if (new URL(req.url()).pathname.startsWith('/api/')) {
+        launchToTerminalRequestCount += 1;
+      }
+    };
+
+    await tabTo(page, startButton);
+    page.on('request', onLaunchRequest);
     const launchStartedAt = Date.now();
-    await startButton.click();
+    await page.keyboard.press('Enter');
     await expect(page).toHaveURL(/\/app\/runs\/[^/]+$/, { timeout: 15_000 });
     const runId = decodeURIComponent(new URL(page.url()).pathname.split('/').pop() ?? '');
     expect(runId).toBeTruthy();
@@ -447,6 +528,8 @@ test.describe('real-backend workflows and runs', () => {
       timeout: 90_000,
     });
     const launchToTerminalMs = Date.now() - launchStartedAt;
+    page.off('request', onLaunchRequest);
+    expect(launchToTerminalRequestCount).toBeGreaterThan(0);
 
     const artifactSheet = page.locator('article.run-artifact-sheet');
     await expect(artifactSheet).toBeVisible({ timeout: 30_000 });
@@ -488,6 +571,61 @@ test.describe('real-backend workflows and runs', () => {
     await expect(citedSection).not.toContainText(uncitedItem.content_sha256);
     await expect(artifactSheet.getByText('Supported', { exact: true })).toHaveCount(0);
 
+    // Verify N7/N8 backend cost_summary and completed no-manifest evaluation delivery state match UI.
+    // EVALUATION_DISPATCH_ENABLED=true without a claim-support manifest dispatches claims.coverage
+    // (which abstains) while leaving claim support verdicts unassessed (not_attempted).
+    const evalSection = page.locator('section[aria-labelledby="run-evaluation-heading"]');
+    await expect(evalSection).toBeVisible({ timeout: 30_000 });
+    await expect(evalSection).toContainText('claims.coverage', { timeout: 30_000 });
+    await expect(evalSection).toContainText(/abstained/i);
+    await expect(evalSection).not.toContainText('Disabled · Unexamined');
+    await expect(evalSection).not.toContainText('Queued');
+    await expect(evalSection).not.toContainText('Delivery failed');
+    await expect(evalSection).not.toContainText('fixture.claim_support');
+    await expect(evalSection).not.toContainText(/passed/i);
+    await expect(artifactSheet).toContainText('absent_evidence_reason not_attempted');
+
+    const runDetailResp = await fetch(
+      `${backendUrl}/api/v1/runs/${encodeURIComponent(runId)}`,
+      { headers: { Authorization: `Bearer ${account.accessToken}` } },
+    );
+    expect(runDetailResp.status).toBe(200);
+    const runDetailBody = (await runDetailResp.json()) as {
+      status?: string;
+      evaluation_delivery_state?: string;
+      cost_summary?: {
+        status: string;
+        total_cost_usd: string | null;
+        settled_known_cost_usd: string;
+        known_calls: number;
+        open_calls: number;
+        unknown_calls: number;
+        total_calls: number;
+      };
+    };
+    expect(runDetailBody.status).toBe('succeeded');
+    expect(runDetailBody.evaluation_delivery_state).toBe('completed');
+    expect(runDetailBody.cost_summary?.status).toBe('known');
+    expect(runDetailBody.cost_summary?.total_cost_usd).not.toBeNull();
+    expect(Number(runDetailBody.cost_summary?.total_cost_usd)).toBe(0);
+    expect(runDetailBody.cost_summary?.total_cost_usd).toBe(
+      runDetailBody.cost_summary?.settled_known_cost_usd,
+    );
+    expect(runDetailBody.cost_summary?.known_calls).toBeGreaterThanOrEqual(1);
+    expect(runDetailBody.cost_summary?.total_calls).toBe(
+      runDetailBody.cost_summary?.known_calls,
+    );
+    expect(runDetailBody.cost_summary?.open_calls).toBe(0);
+    expect(runDetailBody.cost_summary?.unknown_calls).toBe(0);
+
+    const costJournal = page.locator('section[aria-label="Recorded cost journal"]');
+    await expect(costJournal).toBeVisible();
+    await expect(costJournal).toContainText('Recorded (true zero)');
+    await expect(costJournal).toContainText('$0.00 (recorded)');
+    await expect(costJournal).not.toContainText('Cost unknown');
+    await expect(costJournal).not.toContainText('Pending settlement');
+    await expect(costJournal).not.toContainText('No cost journal records');
+
     // Zero excerpt requests of any kind before activation.
     expect(excerptRequests).toHaveLength(0);
 
@@ -508,7 +646,7 @@ test.describe('real-backend workflows and runs', () => {
     await expect(f1CiteShared).toBeVisible();
     await expect(f2Cite1).toBeVisible();
 
-    await f1Cite1.focus();
+    await tabTo(page, f1Cite1);
     await page.keyboard.press('Enter');
     const drawer = artifactSheet.locator('section[aria-label*="Cited passage"]');
     await expect(drawer).toBeVisible({ timeout: 15_000 });
@@ -519,13 +657,13 @@ test.describe('real-backend workflows and runs', () => {
     expect(p1Locator).toBeTruthy();
 
     const returnBtn = drawer.getByRole('button', { name: /Return to citation/ });
-    await returnBtn.focus();
+    await tabTo(page, returnBtn);
     await page.keyboard.press('Enter');
     await expect(drawer).toHaveCount(0);
     await expect(f1Cite1).toBeFocused();
 
     // Keyboard-only open Finding 2 Passage 2 (distinct locator under the same source).
-    await f2Cite1.focus();
+    await tabTo(page, f2Cite1);
     await page.keyboard.press('Enter');
     await expect(drawer).toBeVisible({ timeout: 15_000 });
     await expect(drawer).toContainText(FIXTURE_V2_PASSAGE_2_QUOTE);
@@ -535,7 +673,7 @@ test.describe('real-backend workflows and runs', () => {
     expect(p2Locator).toBeTruthy();
     expect(p2Locator).not.toBe(p1Locator);
 
-    await f1CiteShared.focus();
+    await tabTo(page, f1CiteShared);
     await page.keyboard.press('Enter');
     await expect(drawer).toContainText(FIXTURE_V2_SHARED_QUOTE);
     await attachN6Screenshot(page, testInfo, 'n6-before-restart');
@@ -575,7 +713,7 @@ test.describe('real-backend workflows and runs', () => {
     try {
       await coldPage.goto('/app/runs');
       await expect(coldPage).toHaveURL(/\/login$/);
-      const coldLoginResp = await signInThroughUi(
+      const coldLoginResp = await signInByKeyboard(
         coldPage,
         account.email,
         account.password,
@@ -584,7 +722,9 @@ test.describe('real-backend workflows and runs', () => {
       await expect(coldPage).toHaveURL(/\/app\/runs$/, { timeout: 15_000 });
       const runRow = coldPage.locator('tbody tr', { hasText: runId });
       await expect(runRow).toBeVisible({ timeout: 15_000 });
-      await runRow.getByRole('link', { name: /Open run/ }).click();
+      const reopenLink = runRow.getByRole('link', { name: /Open run/ });
+      await tabTo(coldPage, reopenLink);
+      await coldPage.keyboard.press('Enter');
       await expect(coldPage).toHaveURL(
         new RegExp(`/app/runs/${encodeURIComponent(runId)}$`),
         { timeout: 15_000 },
@@ -601,20 +741,22 @@ test.describe('real-backend workflows and runs', () => {
       await expect(coldFindings.nth(2)).toContainText('Unresolved reference:');
       expect(coldExcerptRequests).toHaveLength(0);
 
-      await coldFindings
+      const coldCite1 = coldFindings
         .nth(0)
         .getByRole('button', { name: /Inspect citation:/ })
-        .nth(0)
-        .click();
+        .nth(0);
+      await tabTo(coldPage, coldCite1);
+      await coldPage.keyboard.press('Enter');
       const coldDrawer = coldSheet.locator('section[aria-label*="Cited passage"]');
       await expect(coldDrawer).toContainText(FIXTURE_V2_PASSAGE_1_QUOTE);
       expect(coldExcerptRequests).toHaveLength(1);
 
-      await coldFindings
+      const coldCite2 = coldFindings
         .nth(1)
         .getByRole('button', { name: /Inspect citation:/ })
-        .nth(0)
-        .click();
+        .nth(0);
+      await tabTo(coldPage, coldCite2);
+      await coldPage.keyboard.press('Enter');
       await expect(coldDrawer).toContainText(FIXTURE_V2_PASSAGE_2_QUOTE);
       expect(coldExcerptRequests).toHaveLength(2);
       await attachN6Screenshot(coldPage, testInfo, 'n6-after-cold-reopen');
@@ -636,6 +778,7 @@ test.describe('real-backend workflows and runs', () => {
           runId,
           reportSha256: beforeReport.content_sha256,
           launchToTerminalMs,
+          requestCount: launchToTerminalRequestCount,
           modelCallsBeforeRestart: beforeStatus.model_call_count,
           modelCallsAfterRestart: finalStatus.model_call_count,
           externalRequestCount: finalStatus.external_request_count,
@@ -902,15 +1045,25 @@ test.describe('real-backend workflows and runs', () => {
     expect(status.claim_support_fixture_manifest_sha256_set).toBe(true);
 
     const account = await sessionOutsideTrace(context, backendUrl, 'pw_n6_late');
-    const runId = await launchApiRun(
-      account.accessToken,
-      'Summarize recent literature on sleep and memory [fixture:late-assessment]',
-      'n6-late',
-    );
-    expect(await waitForRunTerminalStatus(account.accessToken, runId)).toBe('succeeded');
-
     const runtime = observeRuntime(page);
-    await page.goto(`/app/runs/${encodeURIComponent(runId)}`);
+
+    await page.goto('/app/workflows');
+    await expect(
+      page.getByRole('heading', { name: 'Workflow catalog', exact: true }),
+    ).toBeVisible({ timeout: 15_000 });
+    const startButton = await enterLiveObjectiveByKeyboard(
+      page,
+      'Summarize recent literature on sleep and memory [fixture:late-assessment]',
+    );
+    await startButton.focus();
+    await page.keyboard.press('Enter');
+    await expect(page).toHaveURL(/\/app\/runs\/[^/]+$/, { timeout: 15_000 });
+    const runId = decodeURIComponent(new URL(page.url()).pathname.split('/').pop() ?? '');
+    expect(runId).toBeTruthy();
+
+    await expect(page.getByText('Completed', { exact: true }).first()).toBeVisible({
+      timeout: 90_000,
+    });
     const artifactSheet = page.locator('article.run-artifact-sheet');
     await expect(artifactSheet).toBeVisible({ timeout: 30_000 });
     await expect(artifactSheet).toContainText(FIXTURE_ARTIFACT_QUOTE);
@@ -956,6 +1109,16 @@ test.describe('real-backend workflows and runs', () => {
     await expect(
       artifactSheet.getByText('Supported', { exact: true }).first(),
     ).toBeVisible({ timeout: 30_000 });
+
+    const afterRunResp = await fetch(
+      `${backendUrl}/api/v1/runs/${encodeURIComponent(runId)}`,
+      { headers: { Authorization: `Bearer ${account.accessToken}` } },
+    );
+    expect(afterRunResp.status).toBe(200);
+    const afterRunBody = (await afterRunResp.json()) as {
+      evaluation_delivery_state?: string;
+    };
+    expect(afterRunBody.evaluation_delivery_state).toBe('completed');
 
     const statusAfter = await fetchDetailedFixtureStatus();
     expect(statusAfter.external_request_count).toBe(0);

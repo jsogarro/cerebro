@@ -19,16 +19,16 @@ test.describe('API client contract', () => {
         expect((await request).headers()['authorization']).toBe(`Bearer ${TOKEN}`);
     });
 
-    test('creates a research project in the shape the server validates', async ({ page }) => {
+    test('creates a research draft in the shape the server validates', async ({ page }) => {
         await mockApi(page);
         await page.goto('/app/research');
-        await page.getByRole('button', { name: 'New Research' }).click();
+        await page.getByRole('button', { name: 'New Research Draft' }).click();
         await page.getByLabel('Title').fill('Grid study');
         await page.getByLabel('Topic / Objective').fill('How resilient is the grid?');
         const request = page.waitForRequest(
             (req) => req.method() === 'POST' && req.url().endsWith('/api/v1/research/projects'),
         );
-        await page.getByRole('button', { name: 'Start Research' }).click();
+        await page.getByRole('button', { name: 'Save Draft' }).click();
         expect((await request).postDataJSON()).toMatchObject({
             title: 'Grid study',
             user_id: USER_ID,
@@ -140,9 +140,9 @@ test.describe('API client contract', () => {
         await page.goto('/app/research');
         // The route guard keeps a signed-out visitor out, so the token is lost after the page loads.
         await page.evaluate(() => window.localStorage.removeItem('cerebro.access_token'));
-        await page.getByRole('button', { name: 'New Research' }).click();
+        await page.getByRole('button', { name: 'New Research Draft' }).click();
         await page.getByLabel('Title').fill('No token');
-        await page.getByRole('button', { name: 'Start Research' }).click();
+        await page.getByRole('button', { name: 'Save Draft' }).click();
         await expect(page.getByText('Sign in required', { exact: true })).toBeVisible();
         expect(posted).toBe(false);
     });

@@ -433,6 +433,7 @@ async def _run_literature_worker(
     )
     monkeypatch.setattr(bridge_module.settings, "MULTI_PROVIDER_ROUTING_ENABLED", False)
     monkeypatch.setattr(ModelRouter, "route_and_generate", _forbid_live_provider)
+    register_stub_gemini(monkeypatch)
     monkeypatch.setattr(LiteratureReviewAgent, "_send_with_routing", _wrapped_generate)
 
     gemini = AsyncMock()

@@ -1462,6 +1462,9 @@ async def test_mcp_start_research_end_to_end_canary(
             "src.models.db.session.get_maintenance_session_factory", lambda: factory
         )
         monkeypatch.setattr(
+            des_module, "configured_providers", lambda: {"openrouter": True}
+        )
+        monkeypatch.setattr(
             des_module, "configure_direct_execution_service", lambda **_kw: service
         )
         monkeypatch.setattr(
@@ -1686,6 +1689,10 @@ async def test_mcp_start_research_injection_drill_t3(
                 fail_closed=True,
             )
 
+        monkeypatch.setattr(
+            "src.api.services.direct_execution_service.configured_providers",
+            lambda: {"openrouter": True},
+        )
         monkeypatch.setattr(LLMWorkerAgentBase, "_build_plan_route", _fake_plan_route)
 
         resolver = PersistedExecutionAuthorityResolver(session_factory=factory)

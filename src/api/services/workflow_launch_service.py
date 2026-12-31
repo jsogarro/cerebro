@@ -15,6 +15,7 @@ unsupported domain/shape).
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -44,6 +45,10 @@ from src.api.services.direct_execution_service import (
     DirectExecutionService,
     RunAdmissionError,
     RunAlreadyAdmittedError,
+    attach_session_transaction_callbacks,
+    check_initial_budget_affordability,
+    ensure_provider_configured,
+    is_fixture_execution,
 )
 from src.api.services.execution_authority_resolver import (
     MINTED_AUTHORITY_VERSION_PREFIX,
@@ -54,7 +59,11 @@ from src.api.services.workflow_catalog import (
     ExecutableWorkflowCatalog,
     WorkflowCatalogEntry,
 )
-from src.core.budget import BudgetExceededError, DailySpendCapExceededError
+from src.core.budget import (
+    BudgetExceededError,
+    DailySpendCapExceededError,
+    check_plan_fits,
+)
 from src.core.config import settings
 from src.core.contracts import (
     COLLABORATION_MODE_SUPPORT,
@@ -452,7 +461,7 @@ def compute_hierarchical_catalog_cost(
             or "research"
         )
         analysis_for_opt = cast(
-            ComplexityAnalysis,
+            "ComplexityAnalysis",
             complexity_analysis
             if complexity_analysis is not None
             else SimpleNamespace(level=complexity_level),
@@ -576,6 +585,45 @@ def compute_launch_digest(
 _STOCK_QUESTION_WORKFLOWS = frozenset({("research.single-worker", "1")})
 
 
+class _InFlightLaunchCancelledError(Exception):
+    """Internal signal that the leading in-flight launch was cancelled or rolled back."""
+
+
+@dataclass(slots=True)
+class _InFlightWorkflowLaunch:
+    """In-flight launch claim keyed by ``(organization_id, idempotency_key)``."""
+
+    future: asyncio.Future[WorkflowLaunchResult]
+    launch_digest: str
+    requester: str
+    project_id: str | None
+    session_owned: bool
+    admitted: AdmittedExecution | None = None
+    session_cleanup: Callable[[], None] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _LaunchAttempt:
+    """Validated inputs for admitting a new workflow launch."""
+
+    request: WorkflowLaunchRequest
+    selection: WorkflowLaunchSelection
+    tenant_context: TenantContext
+    normalized_org_str: str
+    parent_run_id: str | None
+    execution_service: DirectExecutionService
+    project: ResearchProject | None
+    context: dict[str, Any] | None
+    execution_policy: RoutingExecutionPolicy | None
+    fixture_result: dict[str, Any] | None
+    session: AsyncSession | None
+
+
+def _discard_unretrieved_launch_error(future: asyncio.Future[Any]) -> None:
+    if future.done() and not future.cancelled():
+        future.exception()
+
+
 class WorkflowLaunchService:
     """Resolve, authorize, and durably launch governed workflows."""
 
@@ -604,6 +652,10 @@ class WorkflowLaunchService:
         self._run_id_factory: Callable[[], str] = run_id_factory or (
             lambda: str(uuid.uuid4())
         )
+        self._in_flight_launches: dict[tuple[str, str], _InFlightWorkflowLaunch] = {}
+        self._admitted_in_flight_claims: dict[
+            tuple[str, str], tuple[tuple[str, str], _InFlightWorkflowLaunch]
+        ] = {}
 
     @property
     def catalog(self) -> ExecutableWorkflowCatalog:
@@ -690,12 +742,11 @@ class WorkflowLaunchService:
     ) -> WorkflowLaunchResult:
         """Validate, route once, and durably admit a governed workflow run.
 
-        Reuses ``agent_runs`` tenant/idempotency uniqueness as the race arbiter:
-        pre-checks ``(organization_id, idempotency_key)`` and on uniqueness
-        collision rolls back, reads the winning snapshot, and compares the
-        canonical launch digest (matching returns the winning handle without
-        scheduling; mismatch or missing/unreadable fingerprint fails closed
-        with 409).
+        Coalesces concurrent identical requests by ``(organization_id,
+        idempotency_key)`` after authorization and digest validation but before
+        reserving local capacity, waiting for commit outside locks. Across
+        processes, ``agent_runs`` tenant/idempotency uniqueness remains the
+        authoritative arbiter.
 
         When ``session`` is provided, all writes flush inside the caller's
         transaction without committing or dispatching; the caller commits and
@@ -706,20 +757,10 @@ class WorkflowLaunchService:
         caller can roll back its entire surrounding transaction (for example, a
         paired ``ResearchProject`` insert) before resolving or retrying.
         """
-        if not tenant_context.user_id or not tenant_context.user_id.strip():
-            raise _reject(
-                "AUTHENTICATION_REQUIRED", 401, "authenticated requester is required"
-            )
-        if (
-            not tenant_context.organization_id
-            or not tenant_context.organization_id.strip()
-        ):
-            raise _reject(
-                "TENANT_CONTEXT_REQUIRED",
-                403,
-                "authenticated tenant organization is required",
-            )
-
+        has_db = session is not None or self._session_factory is not None
+        normalized_org_str = self._validate_launch_context(
+            tenant_context, has_db=has_db
+        )
         explicit_project_id = str(project.id) if project is not None else None
         selection = self.select(
             request,
@@ -727,52 +768,203 @@ class WorkflowLaunchService:
             idempotency_key=idempotency_key,
             project_id=explicit_project_id,
         )
-
-        if self._execution_service is None:
+        execution_service = self._execution_service
+        if execution_service is None:
             raise RuntimeError("WorkflowLaunchService requires an execution_service")
 
         parent_run_id = _canonical_parent_run_id(request.parent_run_id)
-        has_db = session is not None or self._session_factory is not None
-        normalized_org_str = tenant_context.organization_id
-        if has_db:
-            try:
-                normalized_org_str = str(
-                    normalize_organization_id(tenant_context.organization_id)
-                )
-            except (ValueError, TypeError) as exc:
-                raise _reject(
-                    "TENANT_CONTEXT_INVALID",
-                    403,
-                    "authenticated tenant organization is invalid",
-                ) from exc
+        in_flight_key = (normalized_org_str, selection.idempotency_key)
+        claim, coalesced = await self._acquire_or_wait_in_flight(
+            key=in_flight_key,
+            selection=selection,
+            requester=tenant_context.user_id,
+            explicit_project_id=explicit_project_id,
+            session_owned=session is not None,
+        )
+        if coalesced is not None:
+            return coalesced
 
-        # 1. Scoped idempotency pre-check and optional parent eligibility check.
+        attempt = _LaunchAttempt(
+            request=request,
+            selection=selection,
+            tenant_context=tenant_context,
+            normalized_org_str=normalized_org_str,
+            parent_run_id=parent_run_id,
+            execution_service=execution_service,
+            project=project,
+            context=context,
+            execution_policy=execution_policy,
+            fixture_result=fixture_result,
+            session=session,
+        )
+        try:
+            result = await self._admit_new_launch(attempt)
+        except asyncio.CancelledError:
+            if claim is not None:
+                self._settle_in_flight(
+                    in_flight_key, claim, error=_InFlightLaunchCancelledError()
+                )
+            raise
+        except BaseException as exc:
+            if claim is not None:
+                self._settle_in_flight(in_flight_key, claim, error=exc)
+            raise
+        else:
+            if claim is not None:
+                defer_until_commit = (
+                    session is not None
+                    and not result.replayed
+                    and self._attach_in_flight_session_listeners(
+                        session, key=in_flight_key, claim=claim, result=result
+                    )
+                )
+                if defer_until_commit and result.admitted is not None:
+                    claim.admitted = result.admitted
+                    self._admitted_in_flight_claims[
+                        (result.admitted.run_id, result.admitted.execution_id)
+                    ] = (in_flight_key, claim)
+                if not defer_until_commit:
+                    self._settle_in_flight(in_flight_key, claim, result=result)
+            return result
+
+    @staticmethod
+    def _detach_claim_session_cleanup(claim: _InFlightWorkflowLaunch) -> None:
+        cleanup = claim.session_cleanup
+        claim.session_cleanup = None
+        if cleanup is not None:
+            cleanup()
+
+    def _clear_claim_admitted_index(self, claim: _InFlightWorkflowLaunch) -> None:
+        admitted = claim.admitted
+        claim.admitted = None
+        if admitted is None:
+            return
+        admitted_key = (admitted.run_id, admitted.execution_id)
+        indexed = self._admitted_in_flight_claims.get(admitted_key)
+        if indexed is not None and indexed[1] is claim:
+            self._admitted_in_flight_claims.pop(admitted_key, None)
+
+    def _settle_in_flight(
+        self,
+        key: tuple[str, str],
+        claim: _InFlightWorkflowLaunch,
+        *,
+        result: WorkflowLaunchResult | None = None,
+        error: BaseException | None = None,
+    ) -> None:
+        self._detach_claim_session_cleanup(claim)
+        self._clear_claim_admitted_index(claim)
+        if self._in_flight_launches.get(key) is claim:
+            self._in_flight_launches.pop(key, None)
+        if claim.future.done():
+            return
+        if error is not None:
+            claim.future.set_exception(error)
+        elif result is not None:
+            claim.future.set_result(result)
+        else:
+            claim.future.set_exception(_InFlightLaunchCancelledError())
+
+    def _complete_in_flight_session_event(
+        self,
+        key: tuple[str, str],
+        claim: _InFlightWorkflowLaunch,
+        *,
+        outcome: WorkflowLaunchResult | None = None,
+        error: BaseException | None = None,
+    ) -> None:
+        claim.session_cleanup = None
+        self._clear_claim_admitted_index(claim)
+        if self._in_flight_launches.get(key) is claim:
+            self._in_flight_launches.pop(key, None)
+        if claim.future.done():
+            return
+        if error is not None:
+            claim.future.set_exception(error)
+        elif outcome is not None:
+            claim.future.set_result(outcome)
+
+    def _attach_in_flight_session_listeners(
+        self,
+        session: AsyncSession,
+        *,
+        key: tuple[str, str],
+        claim: _InFlightWorkflowLaunch,
+        result: WorkflowLaunchResult,
+    ) -> bool:
+        self._detach_claim_session_cleanup(claim)
+
+        def _on_commit() -> None:
+            self._complete_in_flight_session_event(key, claim, outcome=result)
+
+        def _on_abandon() -> None:
+            self._complete_in_flight_session_event(
+                key, claim, error=_InFlightLaunchCancelledError()
+            )
+
+        cleanup = attach_session_transaction_callbacks(
+            session,
+            on_commit=_on_commit,
+            on_abandon=_on_abandon,
+        )
+        if cleanup is None:
+            return False
+        claim.session_cleanup = cleanup
+        return True
+
+    async def _precheck_launch(
+        self,
+        *,
+        selection: WorkflowLaunchSelection,
+        organization_id: str,
+        parent_run_id: str | None,
+        session: AsyncSession | None,
+    ) -> WorkflowLaunchResult | None:
         if session is not None:
-            existing = await self._precheck_in_session(
+            return await self._precheck_in_session(
                 session,
                 selection=selection,
-                organization_id=normalized_org_str,
+                organization_id=organization_id,
                 parent_run_id=parent_run_id,
             )
-            if existing is not None:
-                return existing
-        elif self._session_factory is not None:
+        if self._session_factory is not None:
             factory = cast("Callable[[], AsyncSession]", self._session_factory)
-            async with tenant_session(factory, normalized_org_str) as read_session:
-                existing = await self._precheck_in_session(
+            async with tenant_session(factory, organization_id) as read_session:
+                return await self._precheck_in_session(
                     read_session,
                     selection=selection,
-                    organization_id=normalized_org_str,
+                    organization_id=organization_id,
                     parent_run_id=parent_run_id,
                 )
-            if existing is not None:
-                return existing
-        elif parent_run_id is not None:
-            self._check_in_memory_parent(
-                parent_run_id, organization_id=normalized_org_str
-            )
+        if parent_run_id is not None:
+            self._check_in_memory_parent(parent_run_id, organization_id=organization_id)
+        return None
 
-        # 2. Propose routing ONCE constrained to the catalog entry's shape.
+    async def _admit_new_launch(
+        self,
+        attempt: _LaunchAttempt,
+    ) -> WorkflowLaunchResult:
+        request = attempt.request
+        selection = attempt.selection
+        tenant_context = attempt.tenant_context
+        normalized_org_str = attempt.normalized_org_str
+        parent_run_id = attempt.parent_run_id
+        execution_service = attempt.execution_service
+        project = attempt.project
+        context = attempt.context
+        execution_policy = attempt.execution_policy
+        fixture_result = attempt.fixture_result
+        session = attempt.session
+
+        existing = await self._precheck_launch(
+            selection=selection,
+            organization_id=normalized_org_str,
+            parent_run_id=parent_run_id,
+            session=session,
+        )
+        if existing is not None:
+            return existing
+
         entry = selection.entry
         normalized_objective = request.objective.strip()
         effective_project = project or ResearchProject(
@@ -795,11 +987,10 @@ class WorkflowLaunchService:
             "workflow_id": entry.workflow.workflow_definition_id,
             "workflow_version": entry.workflow.workflow_version,
         }
-        routing_context = dict(launch_context)
         try:
-            proposal = await self._execution_service.masr_router.route(
+            proposal = await execution_service.masr_router.route(
                 query=normalized_objective,
-                context=routing_context,
+                context=dict(launch_context),
                 execution_policy=execution_policy,
                 shape=self._shape_for_request(entry, request),
             )
@@ -810,7 +1001,6 @@ class WorkflowLaunchService:
                 "query does not fit the selected workflow",
             ) from exc
 
-        # 3. Build a run-specific trusted binding from the catalog + proposal.
         binding = self._build_binding(
             entry=entry,
             selection=selection,
@@ -819,6 +1009,29 @@ class WorkflowLaunchService:
             requester=tenant_context.user_id,
             objective=normalized_objective,
         )
+        fixture_mode = is_fixture_execution(
+            execution_policy=execution_policy,
+            fixture_result=fixture_result,
+            masr_router=execution_service.masr_router,
+        )
+        if not fixture_mode:
+            ensure_provider_configured(binding.provider_model_policy.primary.provider)
+        try:
+            check_plan_fits(selection.budget, len(binding.workers))
+            check_initial_budget_affordability(
+                selection.budget,
+                routing_decision=proposal,
+                worker_count=len(binding.workers),
+                model_name=binding.provider_model_policy.primary.model,
+                require_positive_when_unpriced=not fixture_mode,
+            )
+        except BudgetExceededError as exc:
+            raise _reject(
+                exc.code,
+                422,
+                "request does not satisfy workflow budget or topology constraints",
+            ) from exc
+
         admitted_report_version = (
             REPORT_VERSION_V2
             if (
@@ -844,10 +1057,9 @@ class WorkflowLaunchService:
             launch_context[REPORT_VERSION_CONTEXT_KEY] = REPORT_VERSION_V2
             snapshot_metadata[REPORT_VERSION_CONTEXT_KEY] = REPORT_VERSION_V2
 
-        # 4. Converge on DirectExecutionService's trusted admission path.
         caller_owned_session = session is not None
         try:
-            admitted = await self._execution_service.admit_trusted_execution(
+            admitted = await execution_service.admit_trusted_execution(
                 effective_project,
                 binding,
                 proposal,
@@ -859,10 +1071,6 @@ class WorkflowLaunchService:
                 dispatch=not caller_owned_session,
             )
         except RunAlreadyAdmittedError:
-            # Cross-process or concurrent collision on (tenant_id, idempotency_key).
-            # Read the committed winning row & snapshot in a fresh session and
-            # compare launch_digest; fail closed with 409 on any mismatch or
-            # unreadable fingerprint.
             return await self._resolve_collision(
                 selection=selection,
                 organization_id=normalized_org_str,
@@ -901,6 +1109,78 @@ class WorkflowLaunchService:
             replayed=False,
             admitted=admitted if caller_owned_session else None,
         )
+
+    def _validate_launch_context(
+        self,
+        tenant_context: TenantContext,
+        *,
+        has_db: bool,
+    ) -> str:
+        if not tenant_context.user_id or not tenant_context.user_id.strip():
+            raise _reject(
+                "AUTHENTICATION_REQUIRED", 401, "authenticated requester is required"
+            )
+        if (
+            not tenant_context.organization_id
+            or not tenant_context.organization_id.strip()
+        ):
+            raise _reject(
+                "TENANT_CONTEXT_REQUIRED",
+                403,
+                "authenticated tenant organization is required",
+            )
+        if not has_db:
+            return tenant_context.organization_id
+        try:
+            return str(normalize_organization_id(tenant_context.organization_id))
+        except (ValueError, TypeError) as exc:
+            raise _reject(
+                "TENANT_CONTEXT_INVALID",
+                403,
+                "authenticated tenant organization is invalid",
+            ) from exc
+
+    async def _acquire_or_wait_in_flight(
+        self,
+        *,
+        key: tuple[str, str],
+        selection: WorkflowLaunchSelection,
+        requester: str,
+        explicit_project_id: str | None,
+        session_owned: bool,
+    ) -> tuple[_InFlightWorkflowLaunch | None, WorkflowLaunchResult | None]:
+        while True:
+            existing = self._in_flight_launches.get(key)
+            if existing is None:
+                future: asyncio.Future[WorkflowLaunchResult] = (
+                    asyncio.get_running_loop().create_future()
+                )
+                future.add_done_callback(_discard_unretrieved_launch_error)
+                claim = _InFlightWorkflowLaunch(
+                    future=future,
+                    launch_digest=selection.launch_digest,
+                    requester=requester,
+                    project_id=explicit_project_id,
+                    session_owned=session_owned,
+                )
+                self._in_flight_launches[key] = claim
+                return claim, None
+            if (
+                session_owned
+                and explicit_project_id is not None
+                and existing.project_id is not None
+                and explicit_project_id != existing.project_id
+            ):
+                return None, None
+            if existing.requester != requester or not hmac.compare_digest(
+                existing.launch_digest, selection.launch_digest
+            ):
+                raise WorkflowIdempotencyConflictError
+            try:
+                winner = await asyncio.shield(existing.future)
+            except _InFlightLaunchCancelledError:
+                continue
+            return None, replace(winner, replayed=True, admitted=None)
 
     async def _precheck_in_session(
         self,
@@ -941,13 +1221,13 @@ class WorkflowLaunchService:
             parent_run_id, organization_id=organization_id
         )
         if parent_row is None:
-            raise WorkflowParentNotFoundError()
+            raise WorkflowParentNotFoundError
         try:
             parent_status = RunStatus(parent_row.status)
         except ValueError as exc:
-            raise WorkflowParentActiveError() from exc
+            raise WorkflowParentActiveError from exc
         if parent_status not in TERMINAL_RUN_STATUSES:
-            raise WorkflowParentActiveError()
+            raise WorkflowParentActiveError
 
     def _check_in_memory_parent(
         self, parent_run_id: str, *, organization_id: str
@@ -961,9 +1241,9 @@ class WorkflowLaunchService:
             ):
                 continue
             if execution.status not in _TERMINAL_EXECUTION_STATUSES:
-                raise WorkflowParentActiveError()
+                raise WorkflowParentActiveError
             return
-        raise WorkflowParentNotFoundError()
+        raise WorkflowParentNotFoundError
 
     async def resolve_idempotent_replay(
         self,
@@ -1041,7 +1321,7 @@ class WorkflowLaunchService:
         organization_id: str,
     ) -> WorkflowLaunchResult:
         if self._session_factory is None:
-            raise WorkflowIdempotencyConflictError()
+            raise WorkflowIdempotencyConflictError
         factory = cast("Callable[[], AsyncSession]", self._session_factory)
         async with tenant_session(factory, organization_id) as read_session:
             existing_run = await RunLifecycleRepository(
@@ -1074,22 +1354,22 @@ class WorkflowLaunchService:
             organization_id=organization_id,
         )
         if snapshot is None or not isinstance(snapshot.configuration, dict):
-            raise WorkflowIdempotencyConflictError()
+            raise WorkflowIdempotencyConflictError
         launch_meta = snapshot.configuration.get("launch")
         if not isinstance(launch_meta, dict):
-            raise WorkflowIdempotencyConflictError()
+            raise WorkflowIdempotencyConflictError
         stored_digest = launch_meta.get("launch_digest")
         if not isinstance(stored_digest, str) or not hmac.compare_digest(
             stored_digest, selection.launch_digest
         ):
-            raise WorkflowIdempotencyConflictError()
+            raise WorkflowIdempotencyConflictError
 
         tasks = await RunLifecycleRepository(session).get_tasks_for_run(
             existing_run.run_id,
             organization_id=organization_id,
         )
         if not tasks:
-            raise WorkflowIdempotencyConflictError()
+            raise WorkflowIdempotencyConflictError
         task_row = tasks[0]
         task_input = task_row.input if isinstance(task_row.input, dict) else {}
         stored_parent = launch_meta.get("parent_run_id")
@@ -1157,12 +1437,8 @@ class WorkflowLaunchService:
             )
 
         output_schema = workflow.model_dump(mode="json")["output_schema"]
-        worker_ids = (
-            entry.worker_ids
-            if entry.worker_ids
-            else tuple(
-                f"worker-{idx}" for idx in range(1, len(policy.worker_types) + 1)
-            )
+        worker_ids = entry.worker_ids or tuple(
+            f"worker-{idx}" for idx in range(1, len(policy.worker_types) + 1)
         )
         workers = tuple(
             WorkerAssignment(
@@ -1200,9 +1476,7 @@ class WorkflowLaunchService:
             fallback_mode=FallbackMode.FAIL_CLOSED,
             fallbacks=(),
             provider_allowlist=policy.provider_allowlist,
-            model_allowlist=(
-                policy.model_allowlist if policy.model_allowlist else (model_name,)
-            ),
+            model_allowlist=(policy.model_allowlist or (model_name,)),
         )
         run = Run(
             run_id=run_id,
@@ -1262,6 +1536,21 @@ class WorkflowLaunchService:
         if self._execution_service is None:
             raise RuntimeError("WorkflowLaunchService requires an execution_service")
         return self._execution_service.schedule_admitted_execution(result.admitted)
+
+    def release_admitted(self, result: WorkflowLaunchResult | None) -> None:
+        """Release local capacity reserved for an abandoned unscheduled launch."""
+        if result is None or result.replayed or result.admitted is None:
+            return
+        if self._execution_service is not None:
+            self._execution_service.release_admitted_execution(result.admitted)
+        admitted_key = (result.admitted.run_id, result.admitted.execution_id)
+        indexed = self._admitted_in_flight_claims.get(admitted_key)
+        if indexed is None:
+            return
+        key, claim = indexed
+        if claim.admitted is not result.admitted:
+            return
+        self._settle_in_flight(key, claim, error=_InFlightLaunchCancelledError())
 
     async def get_execution_status(
         self, execution_id: str, *, organization_id: str

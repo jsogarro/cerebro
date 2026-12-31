@@ -117,6 +117,10 @@ def register_stub_gemini(monkeypatch: pytest.MonkeyPatch) -> None:
     # Evict routers cached earlier in the same test before the stub was active.
     llm_worker_base._PLAN_ROUTERS.clear()
     monkeypatch.setattr(ModelRouter, "_initialize_providers", initialize)
+    monkeypatch.setattr(
+        "src.api.services.direct_execution_service.configured_providers",
+        lambda: {"gemini": True},
+    )
 
 
 # Mirrors ``tests/test_direct_execution_service.py``'s ``_FakeRoutingDecision``

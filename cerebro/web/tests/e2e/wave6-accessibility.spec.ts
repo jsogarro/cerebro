@@ -153,6 +153,18 @@ test.describe('Wave 6 responsive and accessibility hardening', () => {
 
     await costBudget.fill('1');
     await expect(costBudget).toHaveAttribute('aria-invalid', 'false');
+    await expect(page.getByText('Ready — Provider readiness')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Start live run' })).toBeEnabled();
+
+    await installWorkflowsContractApi(page, { catalog: 'blocked' });
+    await page.goto('/app/workflows');
+    const liveObjective = page.getByLabel('Research objective');
+    await expect(liveObjective).toHaveValue('');
+    await expect(liveObjective).toHaveAttribute('aria-invalid', 'true');
+    await expect(liveObjective).toHaveAttribute('aria-describedby', 'controlled-objective-hint');
+    await expect(page.getByRole('button', { name: 'Resolve blocked checks' })).toBeDisabled();
+    await liveObjective.fill('Compare liquidity stress tests across US banks.');
+    await expect(liveObjective).toHaveAttribute('aria-invalid', 'false');
     await expect(page.getByRole('button', { name: 'Start live run' })).toBeEnabled();
   });
 

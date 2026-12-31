@@ -31,6 +31,7 @@ from enum import StrEnum
 from typing import Any, cast
 
 from fastapi import HTTPException, Request, status
+from sqlalchemy import event as sa_event
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from structlog import get_logger
 from tenacity import (
@@ -43,9 +44,12 @@ from tenacity import (
 from src.agents.llm_worker_base import PlanProviderUnavailableError
 from src.core.budget import (
     BUDGET_LEDGER_CONTEXT_KEY,
+    MIN_WORKER_CALL_TOKENS,
+    BudgetDimension,
     BudgetExceededError,
     BudgetLedger,
     DailySpendCapExceededError,
+    DailySpendSnapshot,
     check_daily_spend_cap,
     get_daily_budget_alert_tracker,
 )
@@ -58,6 +62,7 @@ from src.core.claims.research_report import (
     stamp_v2_report_payload,
 )
 from src.core.config import settings
+from src.core.contracts import ExecutionBudget
 from src.core.contracts.generation import GENERATION_OVERRIDE_CONTEXT_KEY
 from src.core.contracts.pinning import PinnedComponentKind
 from src.core.evaluation.events import EXPERIMENT_OUTCOME_DESTINATION
@@ -70,6 +75,7 @@ from src.core.observability import (
     run_reconciliation_failures_total,
     run_recovery_skipped_total,
 )
+from src.core.provider_readiness import configured_providers
 from src.core.run_pins import collect_run_pins
 from src.core.telemetry import count_tokens, telemetry_enabled
 from src.core.tracing import run_trace_id
@@ -105,6 +111,7 @@ from src.services.grammar_check import (
 )
 from src.services.model_invocation import (
     MODEL_INVOCATION_CONTEXT_KEY,
+    MODEL_PRICING,
     ModelInvocationContext,
 )
 from src.services.prompts.agent_prompts import (
@@ -277,6 +284,208 @@ class RunIdempotencyConflictError(RunAdmissionError):
     """An idempotency key is already durably bound to a different run."""
 
     code = "IDEMPOTENCY_CONFLICT"
+
+
+class ExecutionCapacitySaturatedError(RuntimeError):
+    """Process-local concurrent execution limit has been reached."""
+
+    code = "CAPACITY_SATURATED"
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        super().__init__(f"Maximum concurrent executions ({limit}) reached")
+
+
+class ProviderNotConfiguredError(RuntimeError):
+    """Selected model provider is not configured for live execution."""
+
+    code = "PROVIDER_NOT_CONFIGURED"
+
+    def __init__(self, provider: str) -> None:
+        self.provider = provider
+        super().__init__(f"Model provider {provider!r} is not configured")
+
+
+def is_fixture_execution(
+    *,
+    execution_policy: RoutingExecutionPolicy | None,
+    fixture_result: dict[str, Any] | None,
+    masr_router: Any | None,
+) -> bool:
+    """Return True when execution is explicitly running in deterministic fixture mode."""
+    if fixture_result is not None:
+        return True
+    if execution_policy is not None and execution_policy.fixture_mode:
+        return True
+    return getattr(masr_router, "fixture_mode", False) is True
+
+
+def ensure_provider_configured(provider: str) -> None:
+    """Refuse live execution when the selected provider is unconfigured."""
+    if not configured_providers().get(provider, False):
+        raise ProviderNotConfiguredError(provider)
+
+
+def minimum_initial_cost_usd(
+    routing_decision: Any = None,
+    *,
+    worker_count: int,
+    model_name: str | None = None,
+) -> Decimal | None:
+    """Compute authoritative governed pricing lower bound for initial worker calls.
+
+    Uses ``MODEL_PRICING`` output rates for the minimum output token reserve
+    (``min(MIN_WORKER_CALL_TOKENS, pricing.max_output_tokens)``) per worker.
+    Zero-priced local models return ``Decimal(0)``; unpriced models return
+    ``None``.
+    """
+    resolved_model = model_name
+    if not isinstance(resolved_model, str) or not resolved_model.strip():
+        optimization = getattr(routing_decision, "optimization_result", None)
+        primary_model = getattr(optimization, "primary_model", None)
+        resolved_model = getattr(primary_model, "name", None)
+    if not isinstance(resolved_model, str) or not resolved_model.strip():
+        return None
+    pricing = MODEL_PRICING.get(resolved_model.strip())
+    if pricing is None:
+        return None
+    output_tokens = min(MIN_WORKER_CALL_TOKENS, pricing.max_output_tokens)
+    per_call_min = Decimal(output_tokens) * pricing.output_usd_per_token
+    if not per_call_min.is_finite() or per_call_min < 0:
+        return None
+    return per_call_min * Decimal(max(worker_count, 1))
+
+
+def check_initial_budget_affordability(
+    budget: ExecutionBudget,
+    *,
+    routing_decision: Any = None,
+    worker_count: int,
+    model_name: str | None = None,
+    require_positive_when_unpriced: bool = False,
+) -> Decimal | None:
+    """Refuse before dispatch when initial budget cannot afford the minimum calls."""
+    min_cost = minimum_initial_cost_usd(
+        routing_decision,
+        worker_count=worker_count,
+        model_name=model_name,
+    )
+    if min_cost is not None and min_cost > 0 and budget.max_cost_usd < min_cost:
+        raise BudgetExceededError(
+            BudgetDimension.COST,
+            limit=budget.max_cost_usd,
+            used=Decimal(0),
+            requested=min_cost,
+            detail="initial budget cannot afford minimum workflow model calls",
+        )
+    if require_positive_when_unpriced and min_cost is None and budget.max_cost_usd <= 0:
+        raise BudgetExceededError(
+            BudgetDimension.COST,
+            limit=budget.max_cost_usd,
+            used=Decimal(0),
+            requested=Decimal(0),
+            detail="initial budget cannot afford live model calls",
+        )
+    return min_cost
+
+
+class _SessionTransactionTracker:
+    """Track a caller-owned SQLAlchemy transaction to root commit or non-commit end."""
+
+    def __init__(
+        self,
+        sync_session: Any,
+        *,
+        loop: asyncio.AbstractEventLoop,
+        on_commit: Callable[[], None],
+        on_abandon: Callable[[], None],
+    ) -> None:
+        self._sync_session = sync_session
+        self._loop = loop
+        self._on_commit_cb = on_commit
+        self._on_abandon_cb = on_abandon
+        get_nested = getattr(sync_session, "get_nested_transaction", None)
+        get_root = getattr(sync_session, "get_transaction", None)
+        self._tracked_tx: Any = (get_nested() if callable(get_nested) else None) or (
+            get_root() if callable(get_root) else None
+        )
+        self._settled = False
+
+    def detach(self) -> None:
+        for event_name, fn in (
+            ("after_commit", self.on_commit),
+            ("after_transaction_end", self.on_transaction_end),
+        ):
+            if sa_event.contains(self._sync_session, event_name, fn):
+                sa_event.remove(self._sync_session, event_name, fn)
+
+    def _finish(self, callback: Callable[[], None]) -> None:
+        self._settled = True
+        callback()
+        if not self._loop.is_closed():
+            self._loop.call_soon(self.detach)
+
+    def on_commit(self, sess: Any) -> None:
+        if self._settled:
+            return
+        in_nested = bool(getattr(sess, "in_nested_transaction", lambda: False)())
+        if self._tracked_tx is None:
+            if not in_nested:
+                self._finish(self._on_commit_cb)
+            return
+        current_tx = (
+            sess.get_nested_transaction() if in_nested else sess.get_transaction()
+        )
+        if current_tx is not self._tracked_tx:
+            return
+        parent = getattr(self._tracked_tx, "parent", None)
+        if getattr(self._tracked_tx, "nested", False) and parent is not None:
+            self._tracked_tx = parent
+            return
+        self._finish(self._on_commit_cb)
+
+    def on_transaction_end(self, _sess: Any, transaction: Any) -> None:
+        if self._settled:
+            return
+        # SQLAlchemy internal flush subtransactions have nested=False with a
+        # non-None parent; only a true root (nested=False and parent is None)
+        # or the exact tracked savepoint ending without commit is abandonment.
+        is_true_root = (
+            not getattr(transaction, "nested", False)
+            and getattr(transaction, "parent", None) is None
+        )
+        if self._tracked_tx is None:
+            if is_true_root:
+                self._finish(self._on_abandon_cb)
+            return
+        if transaction is self._tracked_tx or is_true_root:
+            self._finish(self._on_abandon_cb)
+
+
+def attach_session_transaction_callbacks(
+    session: Any,
+    *,
+    on_commit: Callable[[], None],
+    on_abandon: Callable[[], None],
+) -> Callable[[], None] | None:
+    """Track the caller-owned transaction to root commit or non-commit end.
+
+    Handles explicit rollback, ``session.close()`` / task cancellation before
+    commit (which skips ``after_rollback`` and only fires
+    ``after_transaction_end``), and nested savepoints.
+    """
+    sync_session = getattr(session, "sync_session", None)
+    if sync_session is None:
+        return None
+    tracker = _SessionTransactionTracker(
+        sync_session,
+        loop=asyncio.get_running_loop(),
+        on_commit=on_commit,
+        on_abandon=on_abandon,
+    )
+    sa_event.listen(sync_session, "after_commit", tracker.on_commit)
+    sa_event.listen(sync_session, "after_transaction_end", tracker.on_transaction_end)
+    return tracker.detach
 
 
 class RunAlreadyAdmittedError(RuntimeError):
@@ -673,6 +882,8 @@ class DirectExecutionService:
 
         # Execution tracking
         self.active_executions: dict[str, ExecutionStatus] = {}
+        self._reserved_execution_ids: set[str] = set()
+        self._session_reservation_cleanups: dict[str, Callable[[], None]] = {}
 
         # Service configuration
         self.max_concurrent_executions = 50
@@ -997,6 +1208,7 @@ class DirectExecutionService:
         now: datetime,
         snapshot_metadata: Mapping[str, Any] | None = None,
         routing_decision: MASRRoutingDecision | None = None,
+        requested_initial_cost_usd: Decimal = Decimal(0),
     ) -> tuple[int | None, tuple[CapabilityGrant, ...], PinnedVersions]:
         """Write every admission row and acquire the P03 ownership lease inside ``session``."""
         repo = RunLifecycleRepository(session)
@@ -1018,6 +1230,7 @@ class DirectExecutionService:
         check_daily_spend_cap(
             daily_spend.as_snapshot(),
             daily_limit_usd=daily_limit,
+            requested_cost_usd=requested_initial_cost_usd,
         )
         await repo.record_run_transition(
             queued_run, organization_id=binding.run.tenant_id
@@ -1105,6 +1318,7 @@ class DirectExecutionService:
         snapshot_metadata: Mapping[str, Any] | None = None,
         routing_decision: MASRRoutingDecision | None = None,
         session: Any | None = None,
+        requested_initial_cost_usd: Decimal = Decimal(0),
     ) -> None:
         """Persist the admitted run, its task, its attempt, and its config snapshot.
 
@@ -1152,6 +1366,7 @@ class DirectExecutionService:
                 now=now,
                 snapshot_metadata=snapshot_metadata,
                 routing_decision=routing_decision,
+                requested_initial_cost_usd=requested_initial_cost_usd,
             )
             execution_status.run_id = queued_run.run_id
             execution_status._fencing_token = fencing_token
@@ -1189,6 +1404,7 @@ class DirectExecutionService:
                         now=now,
                         snapshot_metadata=snapshot_metadata,
                         routing_decision=routing_decision,
+                        requested_initial_cost_usd=requested_initial_cost_usd,
                     )
                     await own_session.commit()
                 except BaseException:
@@ -3575,6 +3791,90 @@ class DirectExecutionService:
                 "cannot determine whether idempotency key was already admitted"
             ) from exc
 
+    def _in_flight_execution_count(self) -> int:
+        """Count active in-flight executions plus reserved pre-dispatch slots."""
+        active_in_flight = sum(
+            1
+            for execution in self.active_executions.values()
+            if execution.status in ("pending", "running") and not execution.restored
+        )
+        return active_in_flight + len(self._reserved_execution_ids)
+
+    def _reserve_capacity(self, execution_id: str) -> None:
+        """Reserve one local capacity slot synchronously before yielding to I/O."""
+        if self._in_flight_execution_count() >= self.max_concurrent_executions:
+            raise ExecutionCapacitySaturatedError(self.max_concurrent_executions)
+        self._reserved_execution_ids.add(execution_id)
+
+    def _detach_session_reservation_cleanup(self, execution_id: str) -> None:
+        cleanup = self._session_reservation_cleanups.pop(execution_id, None)
+        if cleanup is not None:
+            cleanup()
+
+    def release_capacity_reservation(self, execution_id: str) -> None:
+        """Release an uncommitted or abandoned local capacity reservation."""
+        self._detach_session_reservation_cleanup(execution_id)
+        self._reserved_execution_ids.discard(execution_id)
+
+    def release_admitted_execution(self, admitted: AdmittedExecution | None) -> None:
+        """Release local capacity reserved for an unscheduled admission."""
+        if admitted is None or admitted.replayed:
+            return
+        self.release_capacity_reservation(admitted.execution_id)
+
+    def _attach_session_rollback_cleanup(self, session: Any, execution_id: str) -> None:
+        """Release reserved capacity automatically if a caller-owned session ends uncommitted."""
+        self._detach_session_reservation_cleanup(execution_id)
+
+        def _on_commit() -> None:
+            self._session_reservation_cleanups.pop(execution_id, None)
+
+        def _on_abandon() -> None:
+            self._session_reservation_cleanups.pop(execution_id, None)
+            self._reserved_execution_ids.discard(execution_id)
+
+        cleanup = attach_session_transaction_callbacks(
+            session,
+            on_commit=_on_commit,
+            on_abandon=_on_abandon,
+        )
+        if cleanup is not None:
+            self._session_reservation_cleanups[execution_id] = cleanup
+
+    async def _precheck_daily_spend_cap(
+        self,
+        organization_id: str,
+        *,
+        requested_cost_usd: Decimal,
+        session: Any | None,
+    ) -> None:
+        """Refuse unaffordable daily spend before compiling, admitting, or reserving."""
+        if session is None and not self.session_factory:
+            return
+        daily_limit = Decimal(str(settings.COST_DAILY_BUDGET_LIMIT))
+        if daily_limit <= 0 or (
+            requested_cost_usd > 0 and requested_cost_usd > daily_limit
+        ):
+            check_daily_spend_cap(
+                DailySpendSnapshot(),
+                daily_limit_usd=daily_limit,
+                requested_cost_usd=requested_cost_usd,
+            )
+            return
+        now = datetime.now(UTC)
+        if session is not None:
+            daily_spend = await get_org_daily_spend(session, organization_id, now=now)
+        else:
+            async with self._tenant_session(organization_id) as check_session:
+                daily_spend = await get_org_daily_spend(
+                    check_session, organization_id, now=now
+                )
+        check_daily_spend_cap(
+            daily_spend.as_snapshot(),
+            daily_limit_usd=daily_limit,
+            requested_cost_usd=requested_cost_usd,
+        )
+
     async def admit_trusted_execution(
         self,
         project: ResearchProject,
@@ -3608,82 +3908,120 @@ class DirectExecutionService:
                 "cannot dispatch before a caller-owned session commits; pass "
                 "dispatch=False and call schedule_admitted_execution after commit"
             )
-        execution_plan = self.execution_plan_compiler.compile(
-            routing_decision,
-            binding,
+        fixture_mode = is_fixture_execution(
+            execution_policy=execution_policy,
+            fixture_result=fixture_result,
+            masr_router=self.masr_router,
         )
-        self.supervisor_bridge.admit_execution_plan(execution_plan)
-
-        execution_id = str(uuid.uuid4())
-
-        # Check capacity. ``active_executions`` also retains finished runs so
-        # their status and results stay readable; only in-flight ones count.
-        in_flight = sum(
-            1
-            for execution in self.active_executions.values()
-            if execution.status in ("pending", "running") and not execution.restored
-        )
-        if in_flight >= self.max_concurrent_executions:
-            raise RuntimeError(
-                f"Maximum concurrent executions ({self.max_concurrent_executions}) reached"
+        real_bridge = isinstance(self.supervisor_bridge, MASRSupervisorBridge)
+        if not fixture_mode and real_bridge:
+            ensure_provider_configured(
+                binding.provider_model_policy.primary.provider,
             )
-
-        execution_status = ExecutionStatus(
-            execution_id=execution_id,
-            project_id=str(project.id),
-            status="pending",
-            current_phase="initialization",
-            execution_plan=execution_plan,
-            organization_id=binding.run.tenant_id,
-            _generation_observer=(
-                None
-                if execution_policy and execution_policy.fixture_mode
-                else GenerationObserver()
-            ),
-        )
-
-        await self._admit_run(
-            execution_status,
-            binding,
-            project,
-            snapshot_metadata=snapshot_metadata,
+        min_initial_cost = check_initial_budget_affordability(
+            binding.budget,
             routing_decision=routing_decision,
+            worker_count=len(binding.workers),
+            model_name=binding.provider_model_policy.primary.model,
+            require_positive_when_unpriced=not fixture_mode and real_bridge,
+        )
+        requested_initial_cost = (
+            Decimal(0) if fixture_mode else (min_initial_cost or Decimal(0))
+        )
+        await self._precheck_daily_spend_cap(
+            binding.run.tenant_id,
+            requested_cost_usd=requested_initial_cost,
             session=session,
         )
 
-        admitted = AdmittedExecution(
-            execution_id=execution_id,
-            run_id=binding.run.run_id,
-            project_id=str(project.id),
-            status=(
-                execution_status._run.status.value
-                if execution_status._run is not None
-                else RunStatus.QUEUED.value
-            ),
-            replayed=False,
-            _execution_status=execution_status,
-            _project=project,
-            _context=context,
-            _execution_policy=execution_policy,
-            _fixture_result=fixture_result,
-            _routing_decision=routing_decision,
-            _execution_plan=execution_plan,
-        )
-        if dispatch:
-            self.schedule_admitted_execution(admitted)
+        execution_id = str(uuid.uuid4())
+        self._reserve_capacity(execution_id)
+
+        try:
+            execution_plan = self.execution_plan_compiler.compile(
+                routing_decision,
+                binding,
+            )
+            self.supervisor_bridge.admit_execution_plan(execution_plan)
+
+            execution_status = ExecutionStatus(
+                execution_id=execution_id,
+                project_id=str(project.id),
+                status="pending",
+                current_phase="initialization",
+                execution_plan=execution_plan,
+                organization_id=binding.run.tenant_id,
+                _generation_observer=(
+                    None
+                    if execution_policy and execution_policy.fixture_mode
+                    else GenerationObserver()
+                ),
+            )
+
+            await self._admit_run(
+                execution_status,
+                binding,
+                project,
+                snapshot_metadata=snapshot_metadata,
+                routing_decision=routing_decision,
+                session=session,
+                requested_initial_cost_usd=requested_initial_cost,
+            )
+
+            admitted = AdmittedExecution(
+                execution_id=execution_id,
+                run_id=binding.run.run_id,
+                project_id=str(project.id),
+                status=(
+                    execution_status._run.status.value
+                    if execution_status._run is not None
+                    else RunStatus.QUEUED.value
+                ),
+                replayed=False,
+                _execution_status=execution_status,
+                _project=project,
+                _context=context,
+                _execution_policy=execution_policy,
+                _fixture_result=fixture_result,
+                _routing_decision=routing_decision,
+                _execution_plan=execution_plan,
+            )
+            if dispatch:
+                self.schedule_admitted_execution(admitted)
+            elif session is not None:
+                self._attach_session_rollback_cleanup(session, execution_id)
+        except BaseException:
+            self.release_capacity_reservation(execution_id)
+            raise
         return admitted
 
-    def schedule_admitted_execution(self, admitted: AdmittedExecution) -> str:
-        """Start background execution for a committed, owned admission winner.
+    def _rollback_failed_schedule(
+        self,
+        execution_id: str,
+        execution_status: ExecutionStatus,
+        *,
+        prev_run_mapping: str | None,
+        task: asyncio.Task[None] | None,
+    ) -> None:
+        self.release_capacity_reservation(execution_id)
+        if self.active_executions.pop(execution_id, None) is execution_status:
+            self.execution_stats["total_executions"] -= 1
+            self.execution_stats["concurrent_executions"] -= 1
+        if execution_status.run_id is not None:
+            if prev_run_mapping is None:
+                self._execution_ids_by_run_id.pop(execution_status.run_id, None)
+            else:
+                self._execution_ids_by_run_id[execution_status.run_id] = (
+                    prev_run_mapping
+                )
+        self._workflow_tasks.pop(execution_id, None)
+        if task is not None:
+            self._background_tasks.discard(task)
+            task.cancel()
 
-        Must be called only after the admission transaction has committed.
-        Duplicate/replayed handles or already-scheduled executions are never
-        dispatched a second time.
-        """
-        if admitted.replayed or admitted._execution_status is None:
-            return admitted.execution_id
-        execution_id = admitted.execution_id
-        execution_status = admitted._execution_status
+    def _already_scheduled_execution_id(
+        self, execution_id: str, execution_status: ExecutionStatus
+    ) -> str | None:
         run_id = execution_status.run_id
         existing_for_run = (
             self._execution_ids_by_run_id.get(run_id) if run_id is not None else None
@@ -3701,39 +4039,83 @@ class DirectExecutionService:
             )
         ):
             return existing_for_run or execution_id
+        return None
+
+    def schedule_admitted_execution(self, admitted: AdmittedExecution) -> str:
+        """Start background execution for a committed, owned admission winner.
+
+        Must be called only after the admission transaction has committed.
+        Duplicate/replayed handles or already-scheduled executions are never
+        dispatched a second time.
+        """
+        if admitted.replayed or admitted._execution_status is None:
+            return admitted.execution_id
+        execution_id = admitted.execution_id
+        execution_status = admitted._execution_status
+        already = self._already_scheduled_execution_id(execution_id, execution_status)
+        if already is not None:
+            self.release_capacity_reservation(execution_id)
+            return already
+        if self.closed:
+            self.release_capacity_reservation(execution_id)
+            raise RuntimeError("Direct execution service is closed")
         if (
             self.session_factory is not None
             and execution_status._run is None
             and admitted.project_id
         ):
+            self.release_capacity_reservation(execution_id)
             raise RuntimeError(
                 "cannot schedule execution without a committed durable run"
             )
-
-        self.active_executions[execution_id] = execution_status
-        if execution_status.run_id is not None:
-            self._execution_ids_by_run_id[execution_status.run_id] = execution_id
-        self.execution_stats["total_executions"] += 1
-        self.execution_stats["concurrent_executions"] += 1
+        if (
+            execution_id not in self._reserved_execution_ids
+            and self._in_flight_execution_count() >= self.max_concurrent_executions
+        ):
+            raise ExecutionCapacitySaturatedError(self.max_concurrent_executions)
 
         assert admitted._project is not None
-        task = asyncio.create_task(
-            self._execute_research_workflow(
-                admitted._project,
-                execution_status,
-                admitted._context,
-                admitted._execution_policy,
-                admitted._fixture_result,
-                admitted._routing_decision,
-                admitted._execution_plan,
-            )
+        task: asyncio.Task[None] | None = None
+        prev_run_mapping = (
+            self._execution_ids_by_run_id.get(execution_status.run_id)
+            if execution_status.run_id is not None
+            else None
         )
-        self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
-        self._workflow_tasks[execution_id] = task
-        task.add_done_callback(lambda _t: self._workflow_tasks.pop(execution_id, None))
-        if execution_status._fencing_token is not None:
-            self._start_lease_heartbeat(execution_status, task)
+        try:
+            task = asyncio.create_task(
+                self._execute_research_workflow(
+                    admitted._project,
+                    execution_status,
+                    admitted._context,
+                    admitted._execution_policy,
+                    admitted._fixture_result,
+                    admitted._routing_decision,
+                    admitted._execution_plan,
+                )
+            )
+            self._detach_session_reservation_cleanup(execution_id)
+            self._reserved_execution_ids.discard(execution_id)
+            self.active_executions[execution_id] = execution_status
+            if execution_status.run_id is not None:
+                self._execution_ids_by_run_id[execution_status.run_id] = execution_id
+            self.execution_stats["total_executions"] += 1
+            self.execution_stats["concurrent_executions"] += 1
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+            self._workflow_tasks[execution_id] = task
+            task.add_done_callback(
+                lambda _t: self._workflow_tasks.pop(execution_id, None)
+            )
+            if execution_status._fencing_token is not None:
+                self._start_lease_heartbeat(execution_status, task)
+        except BaseException:
+            self._rollback_failed_schedule(
+                execution_id,
+                execution_status,
+                prev_run_mapping=prev_run_mapping,
+                task=task,
+            )
+            raise
 
         logger.info(
             f"Started direct execution {execution_id} for project {admitted._project.id}"
@@ -4800,6 +5182,10 @@ class DirectExecutionService:
         if self.closed:
             return
         self.closed = True
+        for cleanup in list(self._session_reservation_cleanups.values()):
+            cleanup()
+        self._session_reservation_cleanups.clear()
+        self._reserved_execution_ids.clear()
         if self._pending_terminal_outcomes:
             # Last chance to record an outcome this process is about to
             # forget. Best-effort: if it still fails, the durable record

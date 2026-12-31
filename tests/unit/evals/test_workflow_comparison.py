@@ -166,6 +166,10 @@ def _wired_comparison_bridge(
     )
     decision = {"primary_model": {"provider": "deepseek", "name": "deepseek-chat"}}
     monkeypatch.setattr(
+        "src.api.services.direct_execution_service.configured_providers",
+        lambda: {"deepseek": True},
+    )
+    monkeypatch.setattr(
         LLMWorkerAgentBase,
         "_build_plan_route",
         lambda self, policy: _GenerationRoute(router, decision, True),
@@ -693,6 +697,10 @@ async def test_harness_compares_baseline_against_verified_synthesis_with_real_to
         ),
     )
     decision = {"primary_model": {"provider": "deepseek", "name": "deepseek-chat"}}
+    monkeypatch.setattr(
+        "src.api.services.direct_execution_service.configured_providers",
+        lambda: {"deepseek": True},
+    )
     monkeypatch.setattr(
         LLMWorkerAgentBase,
         "_build_plan_route",

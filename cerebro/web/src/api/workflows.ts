@@ -4,19 +4,41 @@ import {
   adaptOperationalMetrics,
   isRecord,
   listPayload,
-  normalizeToken,
-  parseExecutionMode,
-  parseNonNegativeDecimal,
   presentation,
   readRecord,
   readString,
   readStringArray,
   type CollectionContract,
-  type ExecutionMode,
   type ResourceContract,
   type Workflow,
-  type WorkflowMaturity,
 } from './workbench';
+import {
+  namedReferences,
+  parseBudgetSummary,
+  parseCostCeiling,
+  parseMaturity,
+  parseProviderSummary,
+  parseReadinessSummary,
+  phaseNames,
+  resolveWorkflowModes,
+  type WorkflowBudgetSummary,
+  type WorkflowProviderSummary,
+  type WorkflowReadinessStatus,
+  type WorkflowReadinessSummary,
+} from './workflowParsers';
+
+export type {
+  WorkflowBudgetSummary,
+  WorkflowProviderSummary,
+  WorkflowReadinessStatus,
+  WorkflowReadinessSummary,
+};
+
+export interface CatalogWorkflow extends Workflow {
+  providerSummary: WorkflowProviderSummary | null;
+  readiness: WorkflowReadinessSummary | null;
+  budget: WorkflowBudgetSummary | null;
+}
 
 export interface WorkflowDto {
   workflow_id: unknown;
@@ -33,6 +55,8 @@ export interface WorkflowDto {
   maturity?: unknown;
   supported_modes?: unknown;
   max_cost_usd?: unknown;
+  readiness?: unknown;
+  budget?: unknown;
   limitations?: unknown;
   typical_metrics?: unknown;
 }
@@ -43,78 +67,16 @@ export const workflowKeys = {
   detail: (workflowId: string) => [...workflowKeys.all, 'detail', workflowId] as const,
 };
 
-function parseMaturity(value: unknown): {
-  maturity: WorkflowMaturity;
-  raw: string | null;
-} {
-  if (typeof value !== 'string') return { maturity: 'unknown', raw: null };
-  const normalized = normalizeToken(value);
-  if (normalized === 'experimental' || normalized === 'preview' || normalized === 'stable') {
-    return { maturity: normalized, raw: null };
-  }
-  return { maturity: 'unknown', raw: value };
+interface RequiredWorkflowIdentity {
+  id: string;
+  version: string;
+  name: string;
+  description: string;
 }
 
-function parseCostCeiling(value: unknown): {
-  value: string | null;
-  invalid: boolean;
-} {
-  if (value === undefined || value === null) return { value: null, invalid: false };
-  const parsed = parseNonNegativeDecimal(value);
-  if (parsed !== null) return { value: parsed, invalid: false };
-  return { value: null, invalid: true };
-}
-
-function parseModes(value: unknown): {
-  modes: ExecutionMode[];
-  hasUnknown: boolean;
-} {
-  if (!Array.isArray(value)) return { modes: [], hasUnknown: value !== undefined };
-  const modes: ExecutionMode[] = [];
-  let hasUnknown = false;
-  for (const item of value) {
-    const parsed = parseExecutionMode(item);
-    if (parsed.mode === 'unknown') {
-      hasUnknown = true;
-      continue;
-    }
-    if (!modes.includes(parsed.mode)) modes.push(parsed.mode);
-  }
-  return { modes, hasUnknown };
-}
-
-function phaseNames(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return value.flatMap((phase) => {
-    if (typeof phase === 'string') return [phase];
-    if (!isRecord(phase)) return [];
-    const name = readString(phase, 'name') ?? readString(phase, 'phase');
-    return name === null ? [] : [name];
-  });
-}
-
-function namedReferences(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return value.flatMap((item) => {
-    if (typeof item === 'string') return [item];
-    if (!isRecord(item)) return [];
-    const name =
-      readString(item, 'id') ??
-      readString(item, 'name') ??
-      readString(item, 'type') ??
-      readString(item, 'schema');
-    return name === null ? [] : [name];
-  });
-}
-
-export function adaptWorkflow(value: unknown): ResourceContract<Workflow> {
-  if (!isRecord(value)) {
-    return {
-      value: null,
-      presentation: presentation.malformed(['Workflow payload is not an object.']),
-    };
-  }
-
+function readRequiredIdentity(
+  value: Record<string, unknown>,
+): { identity: RequiredWorkflowIdentity | null; issues: string[] } {
   const issues: string[] = [];
   const id = readString(value, 'workflow_id') ?? readString(value, 'id');
   const version = readString(value, 'version') ?? readString(value, 'workflow_version');
@@ -124,51 +86,78 @@ export function adaptWorkflow(value: unknown): ResourceContract<Workflow> {
   if (version === null) issues.push('version is missing or invalid.');
   if (name === null) issues.push('name is missing or invalid.');
   if (description === null) issues.push('description is missing or invalid.');
-
   if (id === null || version === null || name === null || description === null) {
-    return { value: null, presentation: presentation.malformed(issues) };
+    return { identity: null, issues };
+  }
+  return { identity: { id, version, name, description }, issues };
+}
+
+function collectWorkflowIssues(params: {
+  inputSchema: Record<string, unknown> | null;
+  hasRawMaturity: boolean;
+  isMaturityUnknown: boolean;
+  hasUnknownModes: boolean;
+  invalidMaxCost: boolean;
+  invalidReadiness: boolean;
+  invalidBudget: boolean;
+}): string[] {
+  const issues: string[] = [];
+  if (params.inputSchema === null) issues.push('input_schema is unavailable.');
+  if (params.hasRawMaturity && params.isMaturityUnknown) issues.push('maturity is unknown.');
+  if (params.hasUnknownModes) issues.push('One or more execution modes are unknown.');
+  if (params.invalidMaxCost) issues.push('max_cost_usd is invalid.');
+  if (params.invalidReadiness) issues.push('readiness is malformed.');
+  if (params.invalidBudget) issues.push('budget is invalid.');
+  return issues;
+}
+
+export function adaptWorkflow(value: unknown): ResourceContract<CatalogWorkflow> {
+  if (!isRecord(value)) {
+    return {
+      value: null,
+      presentation: presentation.malformed(['Workflow payload is not an object.']),
+    };
+  }
+
+  const required = readRequiredIdentity(value);
+  if (required.identity === null) {
+    return { value: null, presentation: presentation.malformed(required.issues) };
   }
 
   const maturity = parseMaturity(value.maturity);
-  const rawModes = value.supported_modes ?? value.modes;
-  const modes =
-    rawModes !== undefined
-      ? parseModes(rawModes)
-      : typeof value.supports_dry_run === 'boolean'
-        ? {
-            modes: (value.supports_dry_run
-              ? ['fixture', 'live']
-              : ['live']) as ExecutionMode[],
-            hasUnknown: false,
-          }
-        : parseModes(rawModes);
+  const modes = resolveWorkflowModes(value);
   const inputSchema = readRecord(value, 'input_schema');
-  if (inputSchema === null) issues.push('input_schema is unavailable.');
-  if (value.maturity !== undefined && maturity.maturity === 'unknown') {
-    issues.push('maturity is unknown.');
-  }
-  if (modes.hasUnknown) issues.push('One or more execution modes are unknown.');
-
   const maxCost = parseCostCeiling(value.max_cost_usd);
-  if (maxCost.invalid) issues.push('max_cost_usd is invalid.');
+  const providerPolicyRecord = readRecord(value, 'provider_policy');
+  const readiness = parseReadinessSummary(value.readiness);
+  const budget = parseBudgetSummary(value.budget);
+  const issues = collectWorkflowIssues({
+    inputSchema,
+    hasRawMaturity: value.maturity !== undefined,
+    isMaturityUnknown: maturity.maturity === 'unknown',
+    hasUnknownModes: modes.hasUnknown,
+    invalidMaxCost: maxCost.invalid,
+    invalidReadiness: readiness.invalid,
+    invalidBudget: budget.invalid,
+  });
 
   return {
     value: {
-      id,
-      version,
-      name,
-      description,
+      ...required.identity,
       inputSchema: inputSchema ?? {},
       phases: phaseNames(value.phases ?? value.task_types),
       requiredTools: namedReferences(value.required_tools),
-      providerPolicy: readRecord(value, 'provider_policy'),
+      providerPolicy: providerPolicyRecord,
+      providerSummary: parseProviderSummary(providerPolicyRecord),
+      readiness: readiness.summary,
+      budget: budget.summary,
       evidencePolicy: readRecord(value, 'evidence_policy'),
       artifactSchemas: namedReferences(value.artifact_schemas),
       evaluators: namedReferences(value.evaluators),
       maturity: maturity.maturity,
       rawMaturity: maturity.raw,
       supportedModes: modes.modes,
-      maxCostUsd: maxCost.value,
+      maxCostUsd: maxCost.value ?? budget.summary?.maxCostUsd ?? null,
       limitations: readStringArray(value, 'limitations'),
       typicalMetrics: adaptOperationalMetrics(value.typical_metrics),
     },
@@ -176,7 +165,7 @@ export function adaptWorkflow(value: unknown): ResourceContract<Workflow> {
   };
 }
 
-export function adaptWorkflowCollection(value: unknown): CollectionContract<Workflow> {
+export function adaptWorkflowCollection(value: unknown): CollectionContract<CatalogWorkflow> {
   const payload = listPayload(value, ['items', 'workflows', 'results']);
   if (payload === null) {
     return {
@@ -185,12 +174,14 @@ export function adaptWorkflowCollection(value: unknown): CollectionContract<Work
     };
   }
 
-  const items: Workflow[] = [];
+  const items: CatalogWorkflow[] = [];
   const issues: string[] = [];
   payload.forEach((item, index) => {
     const adapted = adaptWorkflow(item);
     if (adapted.value !== null) items.push(adapted.value);
-    adapted.presentation.issues.forEach((issue) => issues.push(`Item ${index + 1}: ${issue}`));
+    for (const issue of adapted.presentation.issues) {
+      issues.push(`Item ${String(index + 1)}: ${issue}`);
+    }
   });
 
   if (payload.length === 0) {
@@ -202,14 +193,14 @@ export function adaptWorkflowCollection(value: unknown): CollectionContract<Work
   return { items, presentation: presentation.ready(issues) };
 }
 
-export async function fetchWorkflows(): Promise<CollectionContract<Workflow>> {
+export async function fetchWorkflows(): Promise<CollectionContract<CatalogWorkflow>> {
   const { data } = await apiClient.get<unknown>('/workflows', { handleErrorLocally: true });
   return adaptWorkflowCollection(data);
 }
 
 export async function fetchWorkflow(
   workflowId: string,
-): Promise<ResourceContract<Workflow>> {
+): Promise<ResourceContract<CatalogWorkflow>> {
   const { data } = await apiClient.get<unknown>(`/workflows/${encodeURIComponent(workflowId)}`);
   return adaptWorkflow(data);
 }
