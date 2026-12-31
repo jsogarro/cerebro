@@ -301,6 +301,10 @@ async def test_workflow_launch_service_executes_test_only_debate_and_multi_domai
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(settings, "MULTI_DOMAIN_MERGE_STRATEGY", "concat")
+    monkeypatch.setattr(
+        "src.api.services.direct_execution_service.configured_providers",
+        lambda: {"deepseek": True},
+    )
     bridge, prompts = _wired_bridge(
         monkeypatch,
         {

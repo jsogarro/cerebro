@@ -9,6 +9,7 @@ import pytest
 
 from src.agents.models import AgentResult
 from src.ai_brain.providers import ModelRouter, OpenRouterProvider
+from src.api.services import direct_execution_service
 from src.api.services.direct_execution_service import DirectExecutionService
 from src.api.services.execution_authority_resolver import (
     PersistedExecutionAuthorityResolver,
@@ -104,16 +105,21 @@ async def run_trial(service, resolver, policy, index, monkeypatch):
         monkeypatch.setattr(worker_class, "execute", execute_worker)
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
         provider.client = client
-        execution = await compose_application_research_kernel(service).execute(
-            project,
-            execution_policy=policy,
-            organization_id=organization,
-            authority_reference=ExecutionAuthorityReference(
-                authority_id=authority.authority_id,
-                authority_version=authority.authority_version,
-            ),
-        )
-        await asyncio.gather(*service._background_tasks, return_exceptions=True)
+        with monkeypatch.context() as readiness_patch:
+            readiness_patch.setattr(
+                "src.api.services.direct_execution_service.configured_providers",
+                lambda: {ROUTE.provider: True},
+            )
+            execution = await compose_application_research_kernel(service).execute(
+                project,
+                execution_policy=policy,
+                organization_id=organization,
+                authority_reference=ExecutionAuthorityReference(
+                    authority_id=authority.authority_id,
+                    authority_version=authority.authority_version,
+                ),
+            )
+            await asyncio.gather(*service._background_tasks, return_exceptions=True)
     assert wire_seeds == [expected] * len(authority.workers)
     status = service.active_executions[execution]
     assert status.status == "completed", status.errors
@@ -130,6 +136,7 @@ async def test_two_trials_each_reach_their_mock_transport(monkeypatch):
     service = DirectExecutionService(
         masr_router=PinnedPlanRouter(ROUTE), execution_authority_resolver=resolver
     )
+    original_configured_providers = direct_execution_service.configured_providers
     try:
         for index in range(2):
             await run_trial(
@@ -138,6 +145,10 @@ async def test_two_trials_each_reach_their_mock_transport(monkeypatch):
                 independent_trial_policy("run", index),
                 index,
                 monkeypatch,
+            )
+            assert (
+                direct_execution_service.configured_providers
+                is original_configured_providers
             )
     finally:
         await service.close()

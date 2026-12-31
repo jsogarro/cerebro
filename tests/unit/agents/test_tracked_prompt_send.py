@@ -1431,6 +1431,10 @@ class TestPlanPathCompletesWithAdmittedPins:
                 )
 
         monkeypatch.setattr(
+            "src.api.services.direct_execution_service.configured_providers",
+            lambda: {"gemini": True},
+        )
+        monkeypatch.setattr(
             LLMWorkerAgentBase,
             "_select_generation_route",
             lambda _self, _task: _GenerationRoute(

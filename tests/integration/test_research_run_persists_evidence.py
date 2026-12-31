@@ -53,6 +53,7 @@ from src.models.research_project import (
     ResearchQuery,
     ResearchScope,
 )
+from tests.integration.test_direct_execution_run_persistence import register_stub_gemini
 
 pytestmark = [pytest.mark.integration]
 
@@ -225,6 +226,7 @@ async def _run_to_completion(
     monkeypatch.setattr(bridge_module.settings, "MULTI_PROVIDER_ROUTING_ENABLED", False)
     # Network edges: no test may reach a real model provider.
     monkeypatch.setattr(ModelRouter, "route_and_generate", _forbidden_provider_call)
+    register_stub_gemini(monkeypatch)
     model_call = AsyncMock(side_effect=_analysis_for_prompt)
     monkeypatch.setattr(LiteratureReviewAgent, "_send_with_routing", model_call)
     # Non-None, so the run takes the production branch an LLM deployment takes.
