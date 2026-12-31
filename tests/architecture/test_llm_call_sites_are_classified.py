@@ -108,6 +108,11 @@ GOVERNED = [
         "_generate_tracked_with_routing",
     ),
     (
+        "agents/literature_review_agent.py",
+        "LiteratureReviewAgent._generate_tracked_v2_with_routing",
+        "_generate_tracked_with_routing",
+    ),
+    (
         "agents/llm_worker_base.py",
         "LLMWorkerAgentBase._route_call.call",
         "route_and_generate",
