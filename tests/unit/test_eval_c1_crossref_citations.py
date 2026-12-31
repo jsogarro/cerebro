@@ -40,6 +40,7 @@ from src.models.db.claim_support import AgentClaimSupport
 from src.models.db.evidence import AgentEvidence
 from src.models.db.research_project import ProjectStatus, ResearchProject
 from src.models.db.research_result import ResearchResult
+from src.models.db.run_config_snapshot import AgentRunConfigSnapshot
 from src.models.db.run_lifecycle import AgentRun, AgentRunTask, AgentTaskAttempt
 from src.models.db.tool_invocation import AgentToolInvocation
 from src.models.db.workflow_checkpoint import WorkflowCheckpoint
@@ -152,6 +153,7 @@ async def test_live_owner_check_scopes_session_for_rls(
             Base.metadata.create_all,
             tables=[
                 AgentRun.__table__,
+                Base.metadata.tables[AgentRunConfigSnapshot.__tablename__],
                 AgentRunTask.__table__,
                 AgentTaskAttempt.__table__,
                 AgentArtifact.__table__,
@@ -397,6 +399,7 @@ async def test_coverage_minted_counts_total_not_truncated_sample(
             Base.metadata.create_all,
             tables=[
                 AgentRun.__table__,
+                Base.metadata.tables[AgentRunConfigSnapshot.__tablename__],
                 AgentRunTask.__table__,
                 AgentTaskAttempt.__table__,
                 AgentArtifact.__table__,
@@ -529,6 +532,7 @@ async def test_live_owner_check_excludes_separate_budget_classes_from_agent_tool
             Base.metadata.create_all,
             tables=[
                 AgentRun.__table__,
+                Base.metadata.tables[AgentRunConfigSnapshot.__tablename__],
                 AgentRunTask.__table__,
                 AgentTaskAttempt.__table__,
                 AgentArtifact.__table__,
@@ -662,6 +666,7 @@ async def test_minted_title_comes_from_cited_evidence_not_crossref(
             Base.metadata.create_all,
             tables=[
                 AgentRun.__table__,
+                Base.metadata.tables[AgentRunConfigSnapshot.__tablename__],
                 AgentRunTask.__table__,
                 AgentTaskAttempt.__table__,
                 AgentArtifact.__table__,
@@ -917,6 +922,7 @@ async def test_minted_rows_deduped_by_doi_before_max_citations_cut(
             Base.metadata.create_all,
             tables=[
                 AgentRun.__table__,
+                Base.metadata.tables[AgentRunConfigSnapshot.__tablename__],
                 AgentRunTask.__table__,
                 AgentTaskAttempt.__table__,
                 AgentArtifact.__table__,
@@ -1132,6 +1138,7 @@ async def test_offline_dry_check_dedupes_by_doi_before_max_citations_cut(
 
 _LIVE_SCHEMA_TABLES = [
     AgentRun.__table__,
+    Base.metadata.tables[AgentRunConfigSnapshot.__tablename__],
     AgentRunTask.__table__,
     AgentTaskAttempt.__table__,
     AgentArtifact.__table__,

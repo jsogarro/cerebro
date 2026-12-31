@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import process from 'node:process';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type TestInfo } from '@playwright/test';
 import { finishRuntime, observeRuntime } from '../helpers/runtime-observer';
 import {
   assertFixtureBackend,
@@ -215,6 +215,25 @@ async function expectRunDetailLedgers(page: Page, runId: string): Promise<void> 
       name: 'Operational provenance is unavailable',
     }),
   ).toHaveCount(0);
+}
+
+async function attachN6Screenshot(
+  target: Page,
+  testInfo: TestInfo,
+  name: string,
+): Promise<void> {
+  const body = await target.screenshot({
+    fullPage: true,
+    mask: [
+      target.locator('#login-password'),
+      target.locator('#login-totp'),
+      target.locator('input[type="password"]'),
+    ],
+  });
+  await testInfo.attach(`screenshot-${name}`, {
+    body,
+    contentType: 'image/png',
+  });
 }
 
 test.use({ video: 'on' });
@@ -515,7 +534,7 @@ test.describe('real-backend workflows and runs', () => {
     await f1CiteShared.focus();
     await page.keyboard.press('Enter');
     await expect(drawer).toContainText(FIXTURE_V2_SHARED_QUOTE);
-    await shot(page, testInfo, 'n6-before-restart');
+    await attachN6Screenshot(page, testInfo, 'n6-before-restart');
 
     // Record report hash, spans, and model call count before restart.
     const beforeReport = await fetchRunResearchReport(account.accessToken, runId);
@@ -593,7 +612,7 @@ test.describe('real-backend workflows and runs', () => {
         .click();
       await expect(coldDrawer).toContainText(FIXTURE_V2_PASSAGE_2_QUOTE);
       expect(coldExcerptRequests).toHaveLength(2);
-      await shot(coldPage, testInfo, 'n6-after-cold-reopen');
+      await attachN6Screenshot(coldPage, testInfo, 'n6-after-cold-reopen');
 
       const afterReport = await fetchRunResearchReport(account.accessToken, runId);
       expect(afterReport.content_sha256).toBe(beforeReport.content_sha256);
