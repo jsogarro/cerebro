@@ -1,5 +1,36 @@
 # Reports
 
+## Inspect a literature review
+
+A saved run keeps its findings in a `research_report` artifact. **V1 is the
+default.** A literature review includes ranked sources, key findings and their
+source references, research gaps, methods and a quality assessment.
+
+To enable **v2**, set `RESEARCH_REPORT_V2_ENABLED=true` in the
+[API configuration](02-configuration.md) before starting a new run. V2 applies
+only to a single `literature_review` worker with no workflow edges or supervisor.
+Cerebro records the version when it accepts the run. Changing the setting
+leaves saved reports intact.
+
+Open the run in **Runs** and select **Inspect citation** beside a finding.
+V2 loads the cited passage on demand and checks it against the stored evidence.
+You can inspect multiple passages for one finding and return to its citations
+after reopening the run.
+
+- **Unresolved** means a reference could not be matched to a specific passage.
+- **Unavailable** means the report or passage cannot be verified or retrieved,
+  for example after the source expires or is deleted.
+- **Unassessed** means the claim has no completed support assessment
+  (`not_attempted`). A citation can be resolved even when a claim is unassessed.
+
+Checking a passage verifies its source. Whether the passage supports the
+finding still requires review.
+
+## Generate a separate report
+
+The [request model](#request-model) lists report types, citation styles and
+download formats. These options are separate from the version of the saved run.
+
 The reports subsystem renders structured research reports into HTML, Markdown, JSON, PDF, LaTeX and DOCX, stores them per tenant and serves them through `/api/v1/reports`. A request creates a database row, queues a background task and returns immediately; the task builds the report and stores its formats.
 
 ## Summary

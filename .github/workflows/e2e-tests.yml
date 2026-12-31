@@ -215,3 +215,10 @@ jobs:
       if: always()
       run: |
         docker compose -f docker-compose.yml -f docker-compose.e2e.yml down -v
+
+    - name: Run Playwright @n6-reopen against no-manifest fixture workbench
+      timeout-minutes: 5
+      env:
+        CI: 'true'
+      run: |
+        FIXTURE_PROFILE=no-manifest bash scripts/run_fixture_workbench.sh

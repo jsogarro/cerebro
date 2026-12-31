@@ -1,5 +1,12 @@
 # Cerebro
 
+**Cerebro is in alpha and under active development.**
+
+Start with an evidence-backed literature review. A run searches academic
+sources and saves findings with their references. With opt-in v2 reports,
+you can reopen a run and inspect the passages cited by each finding.
+See [Reports](docs/reference/11-reports.md) for setup and export options.
+
 > An open-source workbench for building, running and evaluating
 > source-grounded AI research workflows.
 

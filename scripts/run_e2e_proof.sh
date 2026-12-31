@@ -21,7 +21,7 @@ run_internal_phase() {
             local rc=0
             PLAYWRIGHT_JSON_OUTPUT_NAME="${staging}/playwright/results.json" \
             PLAYWRIGHT_JUNIT_OUTPUT_NAME="${staging}/junit/playwright.xml" \
-                npx playwright test "${specs[@]}" --retries=0 --trace=on --reporter=list,json,junit || rc=$?
+                npx playwright test "${specs[@]}" --grep-invert "@n6-reopen" --retries=0 --trace=on --reporter=list,json,junit || rc=$?
             if [[ -d "${web_dir}/test-results/real-backend/screenshots" ]]; then
                 cp -f "${web_dir}/test-results/real-backend/screenshots"/*.png "${staging}/playwright/screenshots/" 2>/dev/null || true
             fi

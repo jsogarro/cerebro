@@ -16,7 +16,7 @@ These documents describe the implemented system: the FastAPI application, the ex
 | [Durable runs and events](reference/08-durable-runs-and-events.md) | Run, task and attempt records, the append-only event log, the outbox relay, SSE and WebSocket run streams |
 | [Tool boundary, capabilities and evidence](reference/09-tool-boundary-and-evidence.md) | `ToolBoundary`, capability grants, the budget ledger, source snapshots, evidence rows and claim support |
 | [LLM providers](reference/10-llm-providers.md) | `GeminiService`, the provider package, the model router and the optional multi-provider route |
-| [Reports](reference/11-reports.md) | Report generation, output formats, storage and the `/api/v1/reports` routes |
+| [Reports](reference/11-reports.md) | Saved run reports (v1 by default and opt-in v2 passage inspection), plus report types, formats, citation styles and storage through `/api/v1/reports` |
 | [Uploaded documents](reference/11a-documents.md) | Document upload routes, limits, retention and the dark-launch settings |
 | [Security, audit and observability](reference/12-security-audit-observability.md) | Audit trail, security headers, log redaction, Prometheus metrics and Langfuse tracing |
 | [CLI and web clients](reference/13-cli-and-web-clients.md) | The `research-cli` commands and the six-page React workbench (workflows, runs, memory, research, agents and costs) |
