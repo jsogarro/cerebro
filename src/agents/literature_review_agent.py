@@ -15,7 +15,7 @@ import uuid
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Final
 from urllib.parse import urlsplit
 
@@ -54,6 +54,7 @@ from src.core.acquisition.passages import (
 from src.core.acquisition.search_result import (
     DEFAULT_MAX_PROMPT_SOURCES,
     BoundedSelectionResult,
+    DisplayedPassageBinding,
     PromptSourceEntry,
     RetrievedSource,
     SelectionReason,
@@ -62,7 +63,9 @@ from src.core.acquisition.search_result import (
     render_fulltext_source_block,
     render_prompt_ref,
     render_selection_sources,
+    render_selection_sources_v2,
     select_bounded_sources,
+    snapshot_artifact_id_for_evidence,
     source_ref,
 )
 from src.core.acquisition.snapshots import (
@@ -78,6 +81,7 @@ from src.core.budget import (
     estimate_prompt_tokens,
 )
 from src.core.capabilities import PINNED_VERSIONS_CONTEXT_KEY
+from src.core.claims.research_report import build_worker_report_findings
 from src.core.config import settings
 from src.core.constants import LONG_TERM_CACHE_TTL
 from src.core.contracts.pinning import PinnedComponentKind, PinnedVersions
@@ -93,12 +97,18 @@ from src.core.library.withhold import (
 )
 from src.core.observability import record_literature_selection
 from src.core.tools import RenderedPrompt, ToolOutcomeStatus
+from src.core.tools.errors import PromptBindingRefusedError
 from src.models.research_project import ResearchDepth
 from src.services.parsers.json_parser import parse_json_response
 from src.services.prompts import agent_prompts
 from src.services.prompts.agent_prompts import (
+    REPORT_VERSION_CONTEXT_KEY,
+    REPORT_VERSION_PIN_COMPONENT_ID,
+    REPORT_VERSION_V1,
+    REPORT_VERSION_V2,
     get_agent_prompt_pin,
     get_agent_prompt_version,
+    get_report_version_pin,
 )
 
 logger = get_logger()
@@ -218,6 +228,51 @@ def _classify_fetch_result(result: dict[str, Any]) -> tuple[str, str | None]:
 def _source_ref(source: dict[str, Any]) -> str | None:
     """A stable identity for a source with no recorded evidence."""
     return source_ref(source)
+
+
+def _trusted_source_snapshots(merged_sources: Mapping[str, Any]) -> dict[str, str]:
+    """Build a trusted ``evidence_id -> snapshot_artifact_id`` map from recording metadata."""
+    recording = merged_sources.get("source_evidence")
+    if not isinstance(recording, Mapping):
+        return {}
+    outcomes = recording.get("sources")
+    if not isinstance(outcomes, Sequence) or isinstance(outcomes, (str, bytes)):
+        return {}
+    raw_sources = merged_sources.get("sources")
+    source_list = (
+        raw_sources
+        if isinstance(raw_sources, Sequence)
+        and not isinstance(raw_sources, (str, bytes))
+        else ()
+    )
+    snapshots: dict[str, str] = {}
+    for outcome in outcomes:
+        if not isinstance(outcome, Mapping):
+            continue
+        raw_ev = outcome.get("evidence_id")
+        if not isinstance(raw_ev, str) or not raw_ev.strip():
+            continue
+        ev_id = raw_ev.strip()
+        explicit = outcome.get("snapshot_artifact_id")
+        if isinstance(explicit, str) and explicit.strip():
+            snapshots[ev_id] = explicit.strip()
+            continue
+        idx = outcome.get("index")
+        if (
+            isinstance(idx, int)
+            and not isinstance(idx, bool)
+            and 0 <= idx < len(source_list)
+            and isinstance(source_list[idx], Mapping)
+            and source_list[idx].get("retrieved_from") == "library_upload"
+        ):
+            continue
+        if (
+            derived := snapshot_artifact_id_for_evidence(
+                ev_id, artifact_prefix="snapshot-"
+            )
+        ) is not None:
+            snapshots[ev_id] = derived
+    return snapshots
 
 
 @dataclass(frozen=True, slots=True)
@@ -442,6 +497,7 @@ class ValidatedFindings:
     findings_grounded: int
     refs_not_shown: int
     refs_unknown: int
+    refs_ambiguous: int = 0
 
 
 def _normalize_ref(value: str) -> str:
@@ -517,9 +573,100 @@ def _collect_cited_sources(
     return sources_cited
 
 
+@dataclass(slots=True)
+class _V2RefAccumulator:
+    accepted_refs: list[str] = field(default_factory=list)
+    accepted_evidence_ids: list[str] = field(default_factory=list)
+    accepted_tokens: list[str] = field(default_factory=list)
+    accepted_bindings: list[dict[str, Any]] = field(default_factory=list)
+    unresolved_refs: list[dict[str, Any]] = field(default_factory=list)
+    seen_refs: set[str] = field(default_factory=set)
+    seen_evidence_ids: set[str] = field(default_factory=set)
+    seen_tokens: set[str] = field(default_factory=set)
+    cited_norm: set[str] = field(default_factory=set)
+
+    def accept(self, binding: DisplayedPassageBinding) -> None:
+        if binding.token not in self.seen_tokens:
+            self.seen_tokens.add(binding.token)
+            self.accepted_tokens.append(binding.token)
+            self.accepted_bindings.append(binding.as_dict())
+        if binding.source_ref not in self.seen_refs:
+            self.seen_refs.add(binding.source_ref)
+            self.accepted_refs.append(binding.source_ref)
+        norm_source = render_prompt_ref(binding.source_ref)
+        if norm_source:
+            self.cited_norm.add(norm_source)
+        if binding.evidence_id and binding.evidence_id not in self.seen_evidence_ids:
+            self.seen_evidence_ids.add(binding.evidence_id)
+            self.accepted_evidence_ids.append(binding.evidence_id)
+
+
+def _evaluate_finding_refs_v2(
+    raw_refs: list[Any],
+    bindings_by_token: dict[str, DisplayedPassageBinding],
+    bindings_by_source_ref: dict[str, list[DisplayedPassageBinding]],
+    eligible_by_ref: dict[str, dict[str, Any]],
+) -> tuple[
+    list[str],
+    list[str],
+    list[str],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    set[str],
+    int,
+    int,
+    int,
+]:
+    acc = _V2RefAccumulator()
+    not_shown = 0
+    unknown = 0
+    ambiguous = 0
+
+    for raw_ref in raw_refs:
+        norm = _normalize_ref(raw_ref) if isinstance(raw_ref, str) else ""
+        if not norm:
+            unknown += 1
+            continue
+        binding = bindings_by_token.get(norm)
+        if binding is None and norm in bindings_by_source_ref:
+            candidates = bindings_by_source_ref[norm]
+            if len(candidates) == 1:
+                binding = candidates[0]
+            else:
+                ambiguous += 1
+                acc.unresolved_refs.append(
+                    {
+                        "ref": norm,
+                        "reason": "ambiguous_source_ref",
+                        "candidate_tokens": [c.token for c in candidates],
+                    }
+                )
+                continue
+        if binding is not None:
+            acc.accept(binding)
+        elif norm in eligible_by_ref:
+            not_shown += 1
+        else:
+            unknown += 1
+
+    return (
+        acc.accepted_refs,
+        acc.accepted_evidence_ids,
+        acc.accepted_tokens,
+        acc.accepted_bindings,
+        acc.unresolved_refs,
+        acc.cited_norm,
+        not_shown,
+        unknown,
+        ambiguous,
+    )
+
+
 def validate_literature_findings(
     raw_findings: Any,
     selection: BoundedSelectionResult,
+    *,
+    passage_bindings: Sequence[DisplayedPassageBinding] | None = None,
 ) -> ValidatedFindings:
     """Accept only findings citing at least one ref shown in ``selection.prompt_entries``."""
     shown_by_ref: dict[str, list[PromptSourceEntry]] = defaultdict(list)
@@ -534,6 +681,15 @@ def validate_literature_findings(
         if isinstance(raw_ref, str) and (norm := render_prompt_ref(raw_ref)):
             eligible_by_ref.setdefault(norm, source)
 
+    bindings_by_token: dict[str, DisplayedPassageBinding] = {}
+    bindings_by_source_ref: dict[str, list[DisplayedPassageBinding]] = defaultdict(list)
+    if passage_bindings is not None:
+        for binding in passage_bindings:
+            bindings_by_token[_normalize_ref(binding.token)] = binding
+            norm_src = render_prompt_ref(binding.source_ref)
+            if norm_src:
+                bindings_by_source_ref[norm_src].append(binding)
+
     items = raw_findings if isinstance(raw_findings, list) else []
     key_findings: list[str] = []
     finding_sources: list[dict[str, Any]] = []
@@ -542,6 +698,7 @@ def validate_literature_findings(
     findings_total = 0
     refs_not_shown = 0
     refs_unknown = 0
+    refs_ambiguous = 0
 
     for item in items:
         findings_total += 1
@@ -550,6 +707,52 @@ def validate_literature_findings(
             ungrounded_findings.append({"finding": "", "reason": "malformed_finding"})
             continue
         text, raw_refs = parsed
+        if passage_bindings is not None:
+            (
+                accepted_refs,
+                evidence_ids,
+                accepted_tokens,
+                accepted_bindings,
+                unresolved_refs,
+                cited_norm,
+                not_shown,
+                unknown,
+                ambiguous,
+            ) = _evaluate_finding_refs_v2(
+                raw_refs,
+                bindings_by_token,
+                bindings_by_source_ref,
+                eligible_by_ref,
+            )
+            refs_not_shown += not_shown
+            refs_unknown += unknown
+            refs_ambiguous += ambiguous
+            cited_norm_refs.update(cited_norm)
+            if accepted_tokens:
+                key_findings.append(text)
+                finding_sources.append(
+                    {
+                        "finding": text,
+                        "refs": accepted_refs,
+                        "evidence_ids": evidence_ids,
+                        "passage_tokens": accepted_tokens,
+                        "passage_bindings": accepted_bindings,
+                        "unresolved_refs": unresolved_refs,
+                    }
+                )
+            else:
+                reason = (
+                    "ambiguous_ref"
+                    if ambiguous
+                    else (
+                        "ref_not_shown"
+                        if not_shown
+                        else ("ref_unknown" if unknown else "missing_ref")
+                    )
+                )
+                ungrounded_findings.append({"finding": text, "reason": reason})
+            continue
+
         accepted_refs, evidence_ids, cited_norm, not_shown, unknown = (
             _evaluate_finding_refs(raw_refs, shown_by_ref, eligible_by_ref)
         )
@@ -585,6 +788,7 @@ def validate_literature_findings(
         findings_grounded=len(key_findings),
         refs_not_shown=refs_not_shown,
         refs_unknown=refs_unknown,
+        refs_ambiguous=refs_ambiguous,
     )
 
 
@@ -606,6 +810,75 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
 
     def _build_prompt(self, input_data: dict[str, Any]) -> str:  # type: ignore[override]
         return agent_prompts.generate_literature_agent_prompt(input_data)
+
+    def _build_prompt_v2(self, input_data: dict[str, Any]) -> str:
+        return agent_prompts.generate_literature_agent_prompt_v2(input_data)
+
+    def _resolve_admitted_report_version(self, task: AgentTask) -> str:
+        context = task.context or {}
+        pinned, requires_pins = self._resolve_task_pins(task)
+        ctx_rv = context.get(REPORT_VERSION_CONTEXT_KEY)
+        pin_rv = (
+            pinned.version_of(
+                PinnedComponentKind.POLICY, REPORT_VERSION_PIN_COMPONENT_ID
+            )
+            if isinstance(pinned, PinnedVersions)
+            else None
+        )
+        if ctx_rv not in (None, REPORT_VERSION_V1, REPORT_VERSION_V2):
+            raise PromptBindingRefusedError(
+                f"unsupported research_report_version in task context: {ctx_rv!r}"
+            )
+        if pin_rv not in (None, REPORT_VERSION_V1, REPORT_VERSION_V2):
+            raise PromptBindingRefusedError(
+                f"unsupported research_report_version in pinned_versions: {pin_rv!r}"
+            )
+        if ctx_rv is not None and pin_rv is not None and ctx_rv != pin_rv:
+            raise PromptBindingRefusedError(
+                f"task research_report_version {ctx_rv!r} contradicts pinned version {pin_rv!r}"
+            )
+        effective_rv = pin_rv or ctx_rv or REPORT_VERSION_V1
+        if effective_rv == REPORT_VERSION_V2 and requires_pins:
+            expected_pin = get_report_version_pin(REPORT_VERSION_V2)
+            if not isinstance(pinned, PinnedVersions):
+                raise PromptBindingRefusedError(
+                    "report v2 refused: run-bound task carries no admitted pinned_versions"
+                )
+            if (
+                pinned.version_of(
+                    PinnedComponentKind.POLICY, REPORT_VERSION_PIN_COMPONENT_ID
+                )
+                != expected_pin.version
+                or pinned.content_hash_of(
+                    PinnedComponentKind.POLICY, REPORT_VERSION_PIN_COMPONENT_ID
+                )
+                != expected_pin.content_sha256
+            ):
+                raise PromptBindingRefusedError(
+                    "report v2 refused: admitted pinned_versions does not honor research-report:version=v2"
+                )
+        return effective_rv
+
+    async def _generate_tracked_v2_with_routing(
+        self, task: AgentTask, enhanced_input: dict[str, Any]
+    ) -> tuple[str | None, float, RenderedPrompt | None]:
+        return await self._generate_tracked_with_routing(
+            task,
+            enhanced_input,
+            builder=self._build_prompt_v2,
+            report_version=REPORT_VERSION_V2,
+        )
+
+    async def _lookup_cached_result(
+        self, task: AgentTask, *, identity: ToolCallIdentity
+    ) -> tuple[str | None, AgentResult | None]:
+        if not self._should_use_result_cache(task, identity=identity):
+            return None, None
+        cache_key = self._generate_cache_key(task, identity=identity)
+        cached_result = await self.get_cached_result(cache_key)
+        if cached_result:
+            self.log_info(f"Using cached result for task {task.id}")
+        return cache_key, cached_result
 
     async def execute(self, task: AgentTask) -> AgentResult:
         """
@@ -631,14 +904,13 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                 )
 
             call_identity = self._resolve_call_identity(task)
+            report_version = self._resolve_admitted_report_version(task)
 
-            cache_key: str | None = None
-            if self._should_use_result_cache(task, identity=call_identity):
-                cache_key = self._generate_cache_key(task, identity=call_identity)
-                cached_result = await self.get_cached_result(cache_key)
-                if cached_result:
-                    self.log_info(f"Using cached result for task {task.id}")
-                    return cached_result
+            cache_key, cached_result = await self._lookup_cached_result(
+                task, identity=call_identity
+            )
+            if cached_result:
+                return cached_result
 
             identity_token = _CURRENT_CALL_IDENTITY.set(call_identity)
             try:
@@ -735,12 +1007,30 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                     )
                 # Everything below sees only what the analysis was allowed to use.
                 grounded = {**merged_sources, "sources": selected}
-                full_text = await self._fetch_full_text_sources(selection, task)
+                source_snapshots: dict[str, str] = (
+                    _trusted_source_snapshots(merged_sources)
+                    if report_version == REPORT_VERSION_V2
+                    else {}
+                )
+                full_text = await self._fetch_full_text_sources(
+                    selection,
+                    task,
+                    snapshots_out=source_snapshots
+                    if report_version == REPORT_VERSION_V2
+                    else None,
+                )
                 selection = await self._apply_full_text_passages(
-                    selection, full_text, query, task
+                    selection,
+                    full_text,
+                    query,
+                    task,
+                    upload_texts=upload_texts,
                 )
                 selection = await self._recheck_live_uploads(
-                    selection, upload_texts, call_identity=call_identity
+                    selection,
+                    upload_texts,
+                    call_identity=call_identity,
+                    task=task,
                 )
                 selected = selection.eligible_sources
                 grounded = {**merged_sources, "sources": selected}
@@ -769,26 +1059,39 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                     and entry.evidence_id
                     and entry.evidence_id in upload_texts
                 ]
+                passage_bindings: tuple[DisplayedPassageBinding, ...] | None = None
                 try:
-                    (
-                        literature_analysis_dict,
-                        rendered_prompt,
-                    ) = (
-                        await self._analyze_literature_with_prompt(
-                            task.input_data,
-                            merged_sources,
+                    if report_version == REPORT_VERSION_V2:
+                        (
+                            literature_analysis_dict,
+                            rendered_prompt,
+                            passage_bindings,
+                        ) = await self._analyze_literature_with_prompt_v2(
                             task,
                             selection=selection,
-                            upload_texts=upload_texts,
+                            upload_texts=upload_texts or None,
+                            source_snapshots=source_snapshots,
                         )
-                        if upload_texts
-                        else await self._analyze_literature_with_prompt(
-                            task.input_data,
-                            merged_sources,
-                            task,
-                            selection=selection,
+                    else:
+                        (
+                            literature_analysis_dict,
+                            rendered_prompt,
+                        ) = (
+                            await self._analyze_literature_with_prompt(
+                                task.input_data,
+                                merged_sources,
+                                task,
+                                selection=selection,
+                                upload_texts=upload_texts,
+                            )
+                            if upload_texts
+                            else await self._analyze_literature_with_prompt(
+                                task.input_data,
+                                merged_sources,
+                                task,
+                                selection=selection,
+                            )
                         )
-                    )
                 except LiteratureAnalysisError as error:
                     return self._finalize_turn_result(
                         self._failed_result(
@@ -806,6 +1109,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                 validated = validate_literature_findings(
                     literature_analysis_dict.get("key_findings"),
                     selection,
+                    passage_bindings=passage_bindings,
                 )
                 raw_gaps = literature_analysis_dict.get("research_gaps", [])
                 raw_methods = literature_analysis_dict.get("methodologies_used", [])
@@ -853,6 +1157,8 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                     "refs_not_shown": validated.refs_not_shown,
                     "refs_unknown": validated.refs_unknown,
                 }
+                if report_version == REPORT_VERSION_V2:
+                    diagnostics["refs_ambiguous"] = validated.refs_ambiguous
                 if not key_findings:
                     return self._finalize_turn_result(
                         self._failed_result(
@@ -938,6 +1244,14 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                 "data_source": merged_sources["data_source"],
                 "mcp_integration_status": self._get_mcp_status(),
             }
+            if report_version == REPORT_VERSION_V2:
+                output["report_version"] = REPORT_VERSION_V2
+                output["displayed_passages"] = [
+                    b.as_dict() for b in (passage_bindings or ())
+                ]
+                output["report_findings"] = build_worker_report_findings(
+                    finding_sources
+                )
 
             depth_level = task.input_data.get(
                 "depth_level", ResearchDepth.COMPREHENSIVE.value
@@ -1020,9 +1334,9 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
 
         # Check required fields
         required_fields = ["sources_found", "key_findings", "research_gaps"]
-        for field in required_fields:
-            if field not in output:
-                self.log_warning(f"Missing required field: {field}")
+        for field_name in required_fields:
+            if field_name not in output:
+                self.log_warning(f"Missing required field: {field_name}")
                 return False
 
         sources = output.get("sources_found", [])
@@ -1250,7 +1564,13 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                 )
                 if isinstance(mcp_pins, PinnedVersions):
                     pinned = mcp_pins
-        installed_pin = get_agent_prompt_pin(self.get_agent_type())
+        report_version = self._resolve_admitted_report_version(task)
+        installed_pin = get_agent_prompt_pin(
+            self.get_agent_type(),
+            report_version=report_version
+            if report_version == REPORT_VERSION_V2
+            else None,
+        )
         if not isinstance(pinned, PinnedVersions) or installed_pin is None:
             return None
         prompt_id = installed_pin.component_id
@@ -1286,10 +1606,16 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         domains = (
             list(raw_domains) if isinstance(raw_domains, list | tuple) else raw_domains
         )
+        report_version = self._resolve_admitted_report_version(task)
         payload = {
             "v": 5,
             "agent_type": self.get_agent_type(),
-            "prompt_version": get_agent_prompt_version(self.get_agent_type()),
+            "prompt_version": get_agent_prompt_version(
+                self.get_agent_type(),
+                report_version=report_version
+                if report_version == REPORT_VERSION_V2
+                else None,
+            ),
             "admitted_prompt_pin": self._admitted_prompt_pin_key(task),
             "agent_task_id": task.id,
             "query": task.input_data.get("query", ""),
@@ -1309,6 +1635,8 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             "attempt_id": resolved.attempt_id,
             "worker_scope": resolved.worker_scope,
         }
+        if report_version == REPORT_VERSION_V2:
+            payload["report_version"] = REPORT_VERSION_V2
         return hashlib.sha256(
             orjson.dumps(payload, option=orjson.OPT_SORT_KEYS, default=str)
         ).hexdigest()
@@ -1445,12 +1773,32 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             kept_entries.append(replace(entry, index=len(kept_entries) + 1))
         return kept_entries, dropped_refs
 
+    @staticmethod
+    def _estimate_selection_evidence_tokens(
+        selection: BoundedSelectionResult,
+        *,
+        upload_texts: Mapping[str, str] | None,
+        report_version: str,
+    ) -> int:
+        if not selection.prompt_entries:
+            return 0
+        if report_version == REPORT_VERSION_V2:
+            rendered_for_tokens, _ = render_selection_sources_v2(
+                selection, upload_texts=upload_texts
+            )
+        else:
+            rendered_for_tokens = render_selection_sources(
+                selection, upload_texts=upload_texts
+            )
+        return estimate_prompt_tokens(rendered_for_tokens)
+
     async def _recheck_live_uploads(
         self,
         selection: BoundedSelectionResult,
         upload_texts: dict[str, str],
         *,
         call_identity: ToolCallIdentity,
+        task: AgentTask | None = None,
     ) -> BoundedSelectionResult:
         """Drop upload entries whose backing document was deleted or expired before model dispatch."""
         shown_doc_ids: list[uuid.UUID] = []
@@ -1477,41 +1825,48 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             for src in selection.eligible_sources
             if src.get("ref") not in dropped_refs
         ]
+        had_upload = any(entry.is_upload for entry in selection.prompt_entries)
         has_upload = any(entry.is_upload for entry in kept_entries)
+        report_version = (
+            self._resolve_admitted_report_version(task)
+            if task is not None
+            else REPORT_VERSION_V1
+        )
         if not kept_entries:
             rendered_sources = "No sources found."
-            evidence_tokens_used = 0
         elif has_upload:
-            evidence_tokens_used = estimate_prompt_tokens(
-                render_selection_sources(
-                    BoundedSelectionResult(
-                        eligible_sources=kept_eligible,
-                        prompt_entries=kept_entries,
-                        rendered_sources="",
-                        diagnostics=selection.diagnostics,
-                    ),
-                    upload_texts=upload_texts,
-                )
-            )
             rendered_sources = ""
         else:
             rendered_sources = "\n\n".join(e.rendered_block for e in kept_entries)
-            evidence_tokens_used = estimate_prompt_tokens(rendered_sources)
+
+        candidate = BoundedSelectionResult(
+            eligible_sources=kept_eligible,
+            prompt_entries=kept_entries,
+            rendered_sources=rendered_sources,
+            diagnostics=selection.diagnostics,
+        )
+        evidence_tokens_used = self._estimate_selection_evidence_tokens(
+            candidate,
+            upload_texts=upload_texts,
+            report_version=report_version,
+        )
+        instruction_tokens = selection.diagnostics.instruction_tokens
+        if task is not None and has_upload != had_upload:
+            instruction_tokens = self._estimate_instruction_tokens(
+                task.input_data,
+                task,
+                has_upload_passages=has_upload,
+                report_version=report_version,
+            )
 
         updated_diag = replace(
             selection.diagnostics,
             selected_count=len(kept_entries),
+            instruction_tokens=instruction_tokens,
             evidence_tokens_used=evidence_tokens_used,
-            prompt_tokens_estimated=(
-                selection.diagnostics.instruction_tokens + evidence_tokens_used
-            ),
+            prompt_tokens_estimated=instruction_tokens + evidence_tokens_used,
         )
-        return BoundedSelectionResult(
-            eligible_sources=kept_eligible,
-            prompt_entries=kept_entries,
-            rendered_sources=rendered_sources,
-            diagnostics=updated_diag,
-        )
+        return replace(candidate, diagnostics=updated_diag)
 
     @staticmethod
     def _finalize_turn_result(
@@ -1584,28 +1939,49 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             return configured
         return DEFAULT_OUTPUT_TOKEN_RESERVE
 
+    def _estimate_instruction_tokens(
+        self,
+        input_data: Mapping[str, Any],
+        task: AgentTask | None,
+        *,
+        has_upload_passages: bool,
+        report_version: str,
+    ) -> int:
+        prompt_builder = (
+            self._build_prompt_v2
+            if report_version == REPORT_VERSION_V2
+            else self._build_prompt
+        )
+        # Render with a sentinel space so the <RETRIEVED_SOURCES> wrapper is counted too.
+        wrapper_prompt = self._with_brief(
+            prompt_builder(
+                {
+                    **input_data,
+                    "found_sources": " ",
+                    "has_upload_passages": has_upload_passages,
+                },
+            ),
+            task,
+        )
+        return estimate_prompt_tokens(wrapper_prompt)
+
     def _resolve_evidence_budget(
         self,
         input_data: dict[str, Any],
         task: AgentTask | None,
         *,
         has_upload_candidates: bool = False,
+        report_version: str = REPORT_VERSION_V1,
     ) -> tuple[int, int, int, int, int | None]:
         """Compute ``(context_window, output_reserve, instruction_tokens, evidence_budget, budget_cap)``."""
         context_window = self._resolve_context_window(task)
         output_reserve = self._resolve_output_reserve()
-        # Render with a sentinel space so the <RETRIEVED_SOURCES> wrapper is counted too.
-        wrapper_prompt = self._with_brief(
-            self._build_prompt(
-                {
-                    **input_data,
-                    "found_sources": " ",
-                    "has_upload_passages": has_upload_candidates,
-                },
-            ),
+        instruction_tokens = self._estimate_instruction_tokens(
+            input_data,
             task,
+            has_upload_passages=has_upload_candidates,
+            report_version=report_version,
         )
-        instruction_tokens = estimate_prompt_tokens(wrapper_prompt)
 
         ledger = None
         if task is not None:
@@ -1644,11 +2020,21 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         task: AgentTask | None,
         *,
         upload_texts: Mapping[str, str] | None = None,
+        report_version: str | None = None,
     ) -> BoundedSelectionResult:
         sources = academic_sources.get("sources") or []
         has_upload_candidates = any(
             isinstance(src, Mapping) and src.get("retrieved_from") == "library_upload"
             for src in sources
+        )
+        effective_version = (
+            report_version
+            if report_version is not None
+            else (
+                self._resolve_admitted_report_version(task)
+                if task is not None
+                else REPORT_VERSION_V1
+            )
         )
         (
             context_window,
@@ -1657,7 +2043,10 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             evidence_budget,
             budget_cap,
         ) = self._resolve_evidence_budget(
-            input_data, task, has_upload_candidates=has_upload_candidates
+            input_data,
+            task,
+            has_upload_candidates=has_upload_candidates,
+            report_version=effective_version,
         )
         max_prompt_sources = int(
             self.config.get("max_prompt_sources", DEFAULT_MAX_PROMPT_SOURCES)
@@ -1675,6 +2064,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             output_reserve_tokens=output_reserve,
             instruction_tokens=instruction_tokens,
             upload_texts=upload_texts,
+            include_passage_tokens=(effective_version == REPORT_VERSION_V2),
         )
         diag = result.diagnostics
         record_literature_selection(
@@ -1721,6 +2111,13 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
             _confidence,
             rendered_prompt,
         ) = await self._generate_tracked_with_routing(task, enhanced_input)
+        return self._parse_literature_analysis_output(content, rendered_prompt)
+
+    @staticmethod
+    def _parse_literature_analysis_output(
+        content: str | None,
+        rendered_prompt: RenderedPrompt | None,
+    ) -> tuple[dict[str, Any], RenderedPrompt]:
         if content is None or rendered_prompt is None:
             raise LiteratureAnalysisError("no_model_output")
         try:
@@ -1731,6 +2128,36 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         if not isinstance(result, dict):
             raise LiteratureAnalysisError("unparseable_model_output")
         return dict(result), rendered_prompt
+
+    async def _analyze_literature_with_prompt_v2(
+        self,
+        task: AgentTask,
+        *,
+        selection: BoundedSelectionResult,
+        upload_texts: Mapping[str, str] | None = None,
+        source_snapshots: Mapping[str, str] | None = None,
+    ) -> tuple[dict[str, Any], RenderedPrompt, tuple[DisplayedPassageBinding, ...]]:
+        """Analyze literature under report v2 with passage-level local tokens."""
+        rendered_sources, bindings = render_selection_sources_v2(
+            selection,
+            upload_texts=upload_texts,
+            source_snapshots=source_snapshots,
+        )
+        enhanced_input = task.input_data.copy()
+        enhanced_input["found_sources"] = rendered_sources
+        enhanced_input["has_upload_passages"] = any(
+            entry.is_upload for entry in selection.prompt_entries
+        )
+
+        (
+            content,
+            _confidence,
+            rendered_prompt,
+        ) = await self._generate_tracked_v2_with_routing(task, enhanced_input)
+        analysis, verified_prompt = self._parse_literature_analysis_output(
+            content, rendered_prompt
+        )
+        return analysis, verified_prompt, bindings
 
     async def _analyze_literature_with_gemini(
         self,
@@ -1862,6 +2289,8 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         planned: dict[str, dict[str, Any]],
         task: AgentTask,
         slot_results: dict[int, tuple[str, str | None]],
+        *,
+        snapshots_out: dict[str, str] | None = None,
     ) -> None:
         mcp_integration = self.mcp_integration
         if mcp_integration is None:
@@ -1889,7 +2318,13 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         task_to_id = {t: cid for cid, t in tasks.items()}
         completed, remaining = await self._await_fetch_tasks(set(tasks.values()))
         await self._cancel_pending_fetches(remaining, task_to_id, planned, slot_results)
-        self._collect_completed_fetches(completed, task_to_id, planned, slot_results)
+        self._collect_completed_fetches(
+            completed,
+            task_to_id,
+            planned,
+            slot_results,
+            snapshots_out=snapshots_out,
+        )
 
     @classmethod
     async def _await_fetch_tasks(
@@ -2027,25 +2462,50 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         task_to_id: dict[asyncio.Task[dict[str, Any]], str],
         planned: dict[str, dict[str, Any]],
         slot_results: dict[int, tuple[str, str | None]],
+        *,
+        snapshots_out: dict[str, str] | None = None,
     ) -> None:
         for t in done:
+            raw_result = None if t.exception() is not None else t.result()
             outcome_pair = (
                 ("failed", None)
-                if t.exception() is not None
-                else _classify_fetch_result(t.result())
+                if raw_result is None
+                else _classify_fetch_result(raw_result)
             )
+            if (
+                snapshots_out is not None
+                and raw_result is not None
+                and outcome_pair[0] == "acquired"
+                and outcome_pair[1] is not None
+            ):
+                explicit = raw_result.get("snapshot_artifact_id")
+                snap = (
+                    explicit.strip()
+                    if isinstance(explicit, str) and explicit.strip()
+                    else snapshot_artifact_id_for_evidence(
+                        outcome_pair[1], artifact_prefix="fulltext-"
+                    )
+                )
+                if snap is not None:
+                    snapshots_out[outcome_pair[1]] = snap
             for idx in planned[task_to_id[t]]["indices"]:
                 slot_results[idx] = outcome_pair
 
     async def _fetch_full_text_sources(
-        self, selection: BoundedSelectionResult, task: AgentTask
+        self,
+        selection: BoundedSelectionResult,
+        task: AgentTask,
+        *,
+        snapshots_out: dict[str, str] | None = None,
     ) -> list[dict[str, Any]]:
         """Fetch arXiv PDF full text for selected prompt entries without feeding it to the model."""
         slot_results, planned = self._plan_arxiv_fetches(
             selection, settings.SOURCE_FETCH_MAX_PER_RUN
         )
         if planned:
-            await self._run_planned_fetches(planned, task, slot_results)
+            await self._run_planned_fetches(
+                planned, task, slot_results, snapshots_out=snapshots_out
+            )
 
         full_text: list[dict[str, Any]] = []
         for idx, entry in enumerate(selection.prompt_entries):
@@ -2207,15 +2667,26 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         fulltext_evidence_id: str,
         selected: list[SelectedPassage],
         budget: _FullTextEntryBudget,
+        include_passage_tokens: bool = False,
     ) -> tuple[list[SelectedPassage], str]:
         chosen = list(selected)
-        rendered = render_fulltext_source_block(
-            index=entry.index,
-            source=source,
-            ref=entry.ref,
-            fulltext_evidence_id=fulltext_evidence_id,
-            passages=chosen,
-        )
+
+        def _render(items: list[SelectedPassage]) -> str:
+            tokens = (
+                tuple(f"P{99 + i}" for i in range(len(items)))
+                if include_passage_tokens
+                else None
+            )
+            return render_fulltext_source_block(
+                index=entry.index,
+                source=source,
+                ref=entry.ref,
+                fulltext_evidence_id=fulltext_evidence_id,
+                passages=items,
+                passage_tokens=tokens,
+            )
+
+        rendered = _render(chosen)
         while chosen and (
             len(rendered) > budget.max_block_chars
             or estimate_prompt_tokens(rendered) > entry.tokens_used
@@ -2228,13 +2699,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                 key=lambda i: (chosen[i].score, -i),
             )
             chosen.pop(drop_idx)
-            rendered = render_fulltext_source_block(
-                index=entry.index,
-                source=source,
-                ref=entry.ref,
-                fulltext_evidence_id=fulltext_evidence_id,
-                passages=chosen,
-            )
+            rendered = _render(chosen)
         return chosen, rendered
 
     @staticmethod
@@ -2309,6 +2774,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         source: dict[str, Any],
         fulltext_evidence_id: str,
         ctx: _FullTextRenderContext,
+        include_passage_tokens: bool = False,
     ) -> PromptSourceEntry | None:
         header_lines = _source_block_header_lines(
             index=entry.index, source=source, ref=entry.ref
@@ -2376,6 +2842,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                 fulltext_evidence_id=fulltext_evidence_id,
                 selected=selected,
                 budget=budget,
+                include_passage_tokens=include_passage_tokens,
             )
         if not chosen:
             tight_chars = self._compute_tightened_window_chars(
@@ -2405,6 +2872,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                         fulltext_evidence_id=fulltext_evidence_id,
                         selected=tight_selected,
                         budget=budget,
+                        include_passage_tokens=include_passage_tokens,
                     )
         if not chosen:
             return None
@@ -2423,8 +2891,11 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         full_text: list[dict[str, Any]],
         query: str,
         task: AgentTask,
+        *,
+        upload_texts: Mapping[str, str] | None = None,
     ) -> BoundedSelectionResult:
         """Replace acquired full-text entries with lexically selected passages."""
+        report_version = self._resolve_admitted_report_version(task)
         reader = getattr(self.mcp_integration, "read_evidence_passages", None)
         if not (
             isinstance(self.mcp_integration, MCPIntegration)
@@ -2469,6 +2940,7 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
                 source=source,
                 fulltext_evidence_id=ft_evidence_id,
                 ctx=render_ctx,
+                include_passage_tokens=(report_version == REPORT_VERSION_V2),
             )
             if rerendered is None:
                 updated_entries.append(entry)
@@ -2481,8 +2953,21 @@ class LiteratureReviewAgent(LLMWorkerAgentBase):
         if fulltext_sources == 0:
             return selection
 
-        rendered_sources = "\n\n".join(e.rendered_block for e in updated_entries)
-        evidence_tokens_used = estimate_prompt_tokens(rendered_sources)
+        has_upload = any(entry.is_upload for entry in updated_entries)
+        rendered_sources = (
+            "" if has_upload else "\n\n".join(e.rendered_block for e in updated_entries)
+        )
+        candidate_selection = BoundedSelectionResult(
+            eligible_sources=selection.eligible_sources,
+            prompt_entries=updated_entries,
+            rendered_sources=rendered_sources,
+            diagnostics=selection.diagnostics,
+        )
+        evidence_tokens_used = self._estimate_selection_evidence_tokens(
+            candidate_selection,
+            upload_texts=upload_texts,
+            report_version=report_version,
+        )
 
         updated_source_diags: list[dict[str, Any]] = []
         for diag_entry in selection.diagnostics.sources:

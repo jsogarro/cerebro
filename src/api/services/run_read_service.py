@@ -27,6 +27,14 @@ from src.core.claims.materiality import (
     build_inventory,
     build_structured_finding_inventory,
 )
+from src.core.claims.research_report import (
+    PassageDescriptor,
+    ResearchReportV2,
+    build_citation_handle,
+    decode_research_report_artifact,
+    match_v2_claim_rows,
+    resolve_citation_handle,
+)
 from src.core.claims.run_provenance import (
     build_run_provenance,
     load_run_provenance_records,
@@ -41,6 +49,10 @@ from src.repositories.evaluation_result_repository import EvaluationResultReposi
 from src.repositories.run_config_snapshot_repository import RunConfigSnapshotRepository
 from src.repositories.run_event_repository import RunEventRepository
 from src.repositories.run_lifecycle_repository import RunLifecycleRepository
+from src.repositories.tenant_scope import (
+    get_run_organization_id,
+    normalize_organization_id,
+)
 
 MAX_PAGE = 200
 DEFAULT_PAGE = 50
@@ -270,6 +282,96 @@ class ClaimSupportView(BaseModel):
     evaluated_at: datetime
 
 
+class ReportCitationHandleView(BaseModel):
+    """Opaque citation handle bound to a digest-verified v2 finding passage."""
+
+    handle: str
+    evidence_id: str | None = None
+    source_ref: str
+    resolvable: bool
+
+
+class ReportUnresolvedRefView(BaseModel):
+    """Unresolved reference recorded on a v2 finding without excerpt resolution."""
+
+    ref: str
+    reason: str
+
+
+class ReportFindingView(BaseModel):
+    """One accepted v2 finding with prose span, linked claim ids, and citation handles."""
+
+    finding_id: str
+    ordinal: int
+    text: str
+    prose_span: tuple[int, int]
+    claim_ids: list[str]
+    citations: list[ReportCitationHandleView]
+    unresolved_refs: list[ReportUnresolvedRefView] = Field(default_factory=list)
+
+
+class ResearchReportView(BaseModel):
+    """Safe, versioned report projection derived from a digest-verified v2 artifact."""
+
+    report_version: str
+    inventory_version: str
+    prose_sha256: str
+    display_text: str
+    findings: list[ReportFindingView]
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedReportCitation:
+    """Verified passage binding resolved from an authenticated run's v2 report."""
+
+    artifact_id: str
+    raw_artifact_sha256: str
+    finding_ordinal: int
+    passage: PassageDescriptor
+
+
+async def resolve_run_citation_handle(
+    session: AsyncSession,
+    run_id: str,
+    citation_handle: str,
+    *,
+    organization_id: str | uuid.UUID,
+) -> ResolvedReportCitation | None:
+    """Resolve an opaque citation handle against a run's digest-verified v2 reports."""
+    normalized_org = normalize_organization_id(organization_id)
+    if not isinstance(citation_handle, str) or not citation_handle.startswith("ch_"):
+        return None
+    run_org = await get_run_organization_id(session, run_id)
+    if run_org is None or run_org != normalized_org:
+        return None
+
+    snapshot = await RunConfigSnapshotRepository(session).get_by_run(
+        run_id, organization_id=normalized_org
+    )
+    pinned_versions = snapshot.pinned_versions if snapshot is not None else None
+    artifacts = await ArtifactRepository(session).list_artifacts_for_run(
+        run_id, organization_id=normalized_org
+    )
+    for artifact in reversed(artifacts):
+        if artifact.run_id != run_id or artifact.kind != RESEARCH_REPORT_ARTIFACT_KIND:
+            continue
+        decoded = decode_research_report_artifact(
+            artifact, pinned_versions=pinned_versions
+        )
+        if decoded.status != "v2" or decoded.report is None:
+            continue
+        resolved = resolve_citation_handle(decoded.report, citation_handle)
+        if resolved is not None:
+            finding, passage = resolved
+            return ResolvedReportCitation(
+                artifact_id=decoded.report.artifact_id,
+                raw_artifact_sha256=decoded.report.raw_artifact_sha256,
+                finding_ordinal=finding.ordinal,
+                passage=passage,
+            )
+    return None
+
+
 class ArtifactView(BaseModel):
     artifact_id: str
     run_id: str
@@ -286,6 +388,9 @@ class ArtifactView(BaseModel):
     created_at: datetime
     content: Any | None = None
     content_projection: Literal["stored", "public"] = "stored"
+    report_status: Literal["legacy", "v2", "unavailable"] | None = None
+    report_unavailable_reason: str | None = None
+    report_view: ResearchReportView | None = None
     verification_rounds: list[dict[str, object]] = Field(default_factory=list)
     evidence_ids: list[str] = Field(default_factory=list)
     claims: list[ClaimSupportView] = Field(default_factory=list)
@@ -691,6 +796,50 @@ def match_claim_rows_to_public_inventory(
     return matched
 
 
+def _build_research_report_view(
+    report: ResearchReportV2, *, inventory_version: str
+) -> ResearchReportView:
+    findings: list[ReportFindingView] = []
+    for finding in report.findings:
+        citations = [
+            ReportCitationHandleView(
+                handle=build_citation_handle(
+                    artifact_id=report.artifact_id,
+                    raw_artifact_sha256=report.raw_artifact_sha256,
+                    finding_ordinal=finding.ordinal,
+                    binding_index=idx,
+                ),
+                evidence_id=binding.evidence_id,
+                source_ref=binding.source_ref,
+                resolvable=binding.has_resolvable_locator
+                and binding.evidence_id is not None,
+            )
+            for idx, binding in enumerate(finding.passage_bindings)
+        ]
+        unresolved = [
+            ReportUnresolvedRefView(ref=u.ref, reason=u.reason)
+            for u in finding.unresolved_refs
+        ]
+        findings.append(
+            ReportFindingView(
+                finding_id=finding.finding_id,
+                ordinal=finding.ordinal,
+                text=finding.text,
+                prose_span=(finding.prose_span.start, finding.prose_span.end),
+                claim_ids=[c.claim_id for c in finding.claims],
+                citations=citations,
+                unresolved_refs=unresolved,
+            )
+        )
+    return ResearchReportView(
+        report_version=report.report_version,
+        inventory_version=inventory_version,
+        prose_sha256=report.prose_sha256,
+        display_text=report.display_text,
+        findings=findings,
+    )
+
+
 def _is_structured_judged_row(row: Any) -> bool:
     return (
         getattr(row, "evaluator_id", None) == "claim-support-judge"
@@ -802,14 +951,27 @@ def _match_structured_public_rows(
 
 
 def _public_claim_rows_for_artifact(
-    artifact: Any, rows: Sequence[Any]
+    artifact: Any,
+    rows: Sequence[Any],
+    *,
+    pinned_versions: Any = None,
 ) -> list[tuple[str, Any]]:
     if artifact.kind != RESEARCH_REPORT_ARTIFACT_KIND:
         return [(row.claim_id, row) for row in rows]
-    verified = _verified_report_raw_and_parsed(artifact, enforce_inline_limit=False)
-    if verified is None:
+    decoded = decode_research_report_artifact(artifact, pinned_versions=pinned_versions)
+    if not decoded.is_available:
         return []
-    raw_text, parsed = verified
+    if decoded.status == "v2" and decoded.report is not None:
+        matched = match_v2_claim_rows(rows, report=decoded.report)
+        return [
+            (claim.claim_id, matched[claim.claim_id])
+            for claim in decoded.report.inventory.claims
+            if claim.claim_id in matched
+        ]
+    raw_text = decoded.raw_text
+    parsed = decoded.parsed
+    if raw_text is None or parsed is None:
+        return []
     public_text = public_report_text(raw_text)
     structured_rows = _match_structured_public_rows(
         artifact, rows, raw_text=raw_text, public_text=public_text
@@ -843,6 +1005,8 @@ def _public_claim_rows_for_artifact(
 def public_claim_support_rows(
     claim_rows: Sequence[Any],
     artifacts_by_id: Mapping[str, Any],
+    *,
+    pinned_versions_by_run: Mapping[str, Any] | None = None,
 ) -> list[tuple[str, Any]]:
     """Filter and align persisted claim-support rows against verified public reports."""
     rows_by_artifact: dict[str, list[Any]] = {}
@@ -853,7 +1017,14 @@ def public_claim_support_rows(
     for artifact_id, rows in rows_by_artifact.items():
         artifact = artifacts_by_id.get(artifact_id)
         if artifact is not None:
-            result.extend(_public_claim_rows_for_artifact(artifact, rows))
+            pinned = (
+                pinned_versions_by_run.get(artifact.run_id)
+                if pinned_versions_by_run is not None
+                else None
+            )
+            result.extend(
+                _public_claim_rows_for_artifact(artifact, rows, pinned_versions=pinned)
+            )
     return result
 
 
@@ -1008,10 +1179,14 @@ class RunReadService:
             latest_per_claim=True,
             limit=MAX_STATE_ROWS,
         )
+        snapshot = await self._snapshots.get_by_run(run_id, organization_id=self._org)
+        pinned_versions = snapshot.pinned_versions if snapshot is not None else None
         artifacts_by_id = {row.artifact_id: row for row in rows[:size]}
         claims_by_artifact: dict[str, list[ClaimSupportView]] = {}
         for effective_claim_id, claim_row in public_claim_support_rows(
-            claim_rows, artifacts_by_id
+            claim_rows,
+            artifacts_by_id,
+            pinned_versions_by_run={run_id: pinned_versions},
         ):
             claims_by_artifact.setdefault(claim_row.artifact_id, []).append(
                 _claim_support_view(claim_row, claim_id=effective_claim_id)
@@ -1023,16 +1198,44 @@ class RunReadService:
                 {ev_id for claim in claims for ev_id in claim.evidence_ids}
             )
             metadata = row.metadata_ if isinstance(row.metadata_, dict) else {}
-            verified_content = _verified_report_content(row)
-            if (
-                isinstance(verified_content, dict)
-                and "verification" in verified_content
-            ):
-                content: Any | None = public_report_content(verified_content)
-                content_projection: Literal["stored", "public"] = "public"
-            else:
-                content = verified_content
-                content_projection = "stored"
+            report_status: Literal["legacy", "v2", "unavailable"] | None = None
+            report_unavailable_reason: str | None = None
+            report_view: ResearchReportView | None = None
+            content: Any | None = None
+            content_projection: Literal["stored", "public"] = "stored"
+
+            if row.kind == RESEARCH_REPORT_ARTIFACT_KIND:
+                decoded = decode_research_report_artifact(
+                    row, pinned_versions=pinned_versions
+                )
+                report_status = decoded.status
+                if not decoded.is_available:
+                    report_unavailable_reason = decoded.reason
+                    claims = []
+                    evidence_ids = []
+                else:
+                    if (
+                        decoded.parsed is not None
+                        and decoded.raw_bytes_len <= MAX_INLINE_ARTIFACT_CONTENT_BYTES
+                    ):
+                        if (
+                            isinstance(decoded.parsed, dict)
+                            and "verification" in decoded.parsed
+                        ):
+                            content = public_report_content(decoded.parsed)
+                            content_projection = "public"
+                        else:
+                            content = decoded.parsed
+                            content_projection = "stored"
+                    if (
+                        decoded.status == "v2"
+                        and decoded.report is not None
+                        and decoded.inventory_version is not None
+                    ):
+                        report_view = _build_research_report_view(
+                            decoded.report,
+                            inventory_version=decoded.inventory_version,
+                        )
             items.append(
                 ArtifactView(
                     artifact_id=row.artifact_id,
@@ -1050,6 +1253,9 @@ class RunReadService:
                     created_at=row.created_at,
                     content=content,
                     content_projection=content_projection,
+                    report_status=report_status,
+                    report_unavailable_reason=report_unavailable_reason,
+                    report_view=report_view,
                     verification_rounds=public_verifier_rounds(
                         metadata.get("verification_rounds")
                     ),
@@ -1086,7 +1292,13 @@ class RunReadService:
             if claim_rows
             else {}
         )
-        public_claims = public_claim_support_rows(claim_rows, artifacts_by_id)
+        snapshot = await self._snapshots.get_by_run(run_id, organization_id=self._org)
+        pinned_versions = snapshot.pinned_versions if snapshot is not None else None
+        public_claims = public_claim_support_rows(
+            claim_rows,
+            artifacts_by_id,
+            pinned_versions_by_run={run_id: pinned_versions},
+        )
         rows = canonical[:size]
         registry = await asyncio.to_thread(cached_default_registry)
         states = evaluation_states(registry, canonical)
@@ -1167,18 +1379,28 @@ class RunReadService:
         run = await self._runs.get_run(run_id, organization_id=self._org)
         if run is None:
             return None
+        snapshot = await self._snapshots.get_by_run(run_id, organization_id=self._org)
+        pinned_versions = snapshot.pinned_versions if snapshot is not None else None
         artifacts = await self._artifacts.list_artifacts_for_run(
             run_id, organization_id=self._org
         )
         for artifact in reversed(artifacts):
-            parsed = _verified_report_content(artifact)
-            if parsed is None:
+            if artifact.kind != RESEARCH_REPORT_ARTIFACT_KIND:
+                continue
+            decoded = decode_research_report_artifact(
+                artifact, pinned_versions=pinned_versions
+            )
+            if (
+                not decoded.is_available
+                or decoded.parsed is None
+                or decoded.raw_bytes_len > MAX_INLINE_ARTIFACT_CONTENT_BYTES
+            ):
                 continue
             return {
                 "run_id": artifact.run_id,
                 "artifact_id": artifact.artifact_id,
                 "content_sha256": artifact.content_sha256,
-                "results": public_report_content(parsed),
+                "results": public_report_content(decoded.parsed),
             }
         return None
 
@@ -1243,6 +1465,11 @@ __all__ = [
     "EventPage",
     "EventView",
     "InvalidCursorError",
+    "ReportCitationHandleView",
+    "ReportFindingView",
+    "ReportUnresolvedRefView",
+    "ResearchReportView",
+    "ResolvedReportCitation",
     "RunEventView",
     "RunNotFoundError",
     "RunPage",
@@ -1257,4 +1484,5 @@ __all__ = [
     "public_report_text",
     "public_verification_summary",
     "public_verifier_rounds",
+    "resolve_run_citation_handle",
 ]

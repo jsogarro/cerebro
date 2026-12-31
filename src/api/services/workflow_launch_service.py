@@ -55,6 +55,7 @@ from src.api.services.workflow_catalog import (
     WorkflowCatalogEntry,
 )
 from src.core.budget import BudgetExceededError, DailySpendCapExceededError
+from src.core.config import settings
 from src.core.contracts import (
     COLLABORATION_MODE_SUPPORT,
     CollaborationMode,
@@ -77,6 +78,11 @@ from src.repositories.run_config_snapshot_repository import RunConfigSnapshotRep
 from src.repositories.run_lifecycle_repository import RunLifecycleRepository
 from src.repositories.tenant_scope import normalize_organization_id
 from src.services.model_invocation import price_digest
+from src.services.prompts.agent_prompts import (
+    REPORT_VERSION_CONTEXT_KEY,
+    REPORT_VERSION_V1,
+    REPORT_VERSION_V2,
+)
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -813,6 +819,17 @@ class WorkflowLaunchService:
             requester=tenant_context.user_id,
             objective=normalized_objective,
         )
+        admitted_report_version = (
+            REPORT_VERSION_V2
+            if (
+                settings.RESEARCH_REPORT_V2_ENABLED
+                and len(binding.workers) == 1
+                and binding.workers[0].worker_type == "literature_review"
+                and not binding.edges
+                and binding.supervisor_id is None
+            )
+            else REPORT_VERSION_V1
+        )
         snapshot_metadata: dict[str, Any] = {
             "launch": {
                 "launch_digest": selection.launch_digest,
@@ -823,6 +840,9 @@ class WorkflowLaunchService:
                 "workflow_version": entry.workflow.workflow_version,
             }
         }
+        if admitted_report_version == REPORT_VERSION_V2:
+            launch_context[REPORT_VERSION_CONTEXT_KEY] = REPORT_VERSION_V2
+            snapshot_metadata[REPORT_VERSION_CONTEXT_KEY] = REPORT_VERSION_V2
 
         # 4. Converge on DirectExecutionService's trusted admission path.
         caller_owned_session = session is not None

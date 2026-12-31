@@ -15,7 +15,7 @@ model answer.
 import hashlib
 import json
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal
@@ -742,22 +742,8 @@ class LLMWorkerAgentBase(BaseAgent):
             return None
         return ToolCallIdentity.from_agent_task(task, bound=bound)
 
-    async def _generate_tracked_with_routing(
-        self, task: AgentTask, *prompt_args: Any
-    ) -> tuple[str | None, float, RenderedPrompt | None]:
-        """Render, assemble, bind, verify, and send a tracked worker prompt."""
-        agent_type = self.get_agent_type()
-        raw_prompt, rendered_template = render_agent_prompt_with_source(
-            agent_type, *prompt_args, builder=self._build_prompt
-        )
-        assembled = self._with_brief(raw_prompt, task)
-        rendered = bind_agent_prompt(
-            agent_type,
-            assembled,
-            secret_provider=self._prompt_secret_provider(),
-            template=rendered_template,
-        )
-
+    def _resolve_task_pins(self, task: AgentTask) -> tuple[Any, bool]:
+        """Resolve admitted pinned_versions and whether pins are required."""
         context = task.context or {}
         run_id = context.get(RUN_ID_CONTEXT_KEY)
         has_run_id = isinstance(run_id, str) and bool(run_id.strip())
@@ -775,6 +761,34 @@ class LLMWorkerAgentBase(BaseAgent):
             )
             if isinstance(mcp_pins, PinnedVersions):
                 pinned = mcp_pins
+        return pinned, requires_pins
+
+    async def _generate_tracked_with_routing(
+        self,
+        task: AgentTask,
+        *prompt_args: Any,
+        builder: Callable[..., str] | None = None,
+        report_version: str | None = None,
+    ) -> tuple[str | None, float, RenderedPrompt | None]:
+        """Render, assemble, bind, verify, and send a tracked worker prompt."""
+        agent_type = self.get_agent_type()
+        prompt_builder = self._build_prompt if builder is None else builder
+        raw_prompt, rendered_template = render_agent_prompt_with_source(
+            agent_type,
+            *prompt_args,
+            builder=prompt_builder,
+            report_version=report_version,
+        )
+        assembled = self._with_brief(raw_prompt, task)
+        rendered = bind_agent_prompt(
+            agent_type,
+            assembled,
+            secret_provider=self._prompt_secret_provider(),
+            template=rendered_template,
+            report_version=report_version,
+        )
+
+        pinned, requires_pins = self._resolve_task_pins(task)
 
         if requires_pins:
             if not isinstance(pinned, PinnedVersions):

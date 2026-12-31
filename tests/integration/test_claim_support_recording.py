@@ -260,3 +260,144 @@ async def test_a_bare_collection_of_supports_is_refused(
 
     with pytest.raises(TypeError):
         await recorder.record(supports, organization_id=ORG_ID)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+async def test_v2_research_report_records_projected_prose_claims_not_raw_json(
+    recorder: ClaimSupportRecorder, db_session: AsyncSession
+) -> None:
+    """N3: a v2 nested worker report records claim spans from projected prose
+    with zero metadata claims and distinct raw vs prose spans."""
+    import hashlib
+
+    from src.core.claims.research_report import (
+        INVENTORY_VERSION_METADATA_KEY,
+        REPORT_INVENTORY_VERSION,
+        REPORT_VERSION_METADATA_KEY,
+        RESEARCH_REPORT_V2_VERSION,
+        build_worker_report_findings,
+        canonical_json,
+        decode_research_report_artifact,
+        stamp_v2_report_payload,
+    )
+    from src.core.contracts import (
+        Artifact,
+        ArtifactStatus,
+        PinnedVersions,
+        TrustClassification,
+    )
+    from src.repositories.artifact_repository import ArtifactRepository
+    from src.services.prompts.agent_prompts import get_report_version_pin
+
+    finding_1 = 'Trial "Alpha" improved recall by five percent in adults.'
+    finding_2 = 'Trial "Beta" reduced latency from 210ms to 180ms in tests.'
+    payload = stamp_v2_report_payload(
+        {
+            "literature_review": {
+                "report_version": RESEARCH_REPORT_V2_VERSION,
+                "findings": [finding_1, finding_2],
+                "report_findings": build_worker_report_findings(
+                    [
+                        {
+                            "finding": finding_1,
+                            "refs": ["S1"],
+                            "evidence_ids": ["evidence-1"],
+                            "passage_tokens": ["S1:P1"],
+                            "passage_bindings": [
+                                {
+                                    "token": "S1:P1",
+                                    "source_index": 1,
+                                    "passage_index": 1,
+                                    "source_ref": "S1",
+                                    "evidence_id": "evidence-1",
+                                    "snapshot_id": "snap-1",
+                                    "locator": "char:0-120",
+                                    "excerpt_sha256": "a" * 64,
+                                }
+                            ],
+                            "unresolved_refs": [],
+                        },
+                        {
+                            "finding": finding_2,
+                            "refs": ["S1"],
+                            "evidence_ids": ["evidence-2"],
+                            "passage_tokens": ["S1:P2"],
+                            "passage_bindings": [
+                                {
+                                    "token": "S1:P2",
+                                    "source_index": 1,
+                                    "passage_index": 2,
+                                    "source_ref": "S1",
+                                    "evidence_id": "evidence-2",
+                                    "snapshot_id": "snap-1",
+                                    "locator": "char:120-240",
+                                    "excerpt_sha256": "b" * 64,
+                                }
+                            ],
+                            "unresolved_refs": [],
+                        },
+                    ]
+                ),
+                "gaps": ["Unrelated metadata sentence that must never be recorded."],
+            }
+        }
+    )
+    raw_json = canonical_json(payload)
+    digest = hashlib.sha256(raw_json.encode("utf-8")).hexdigest()
+    persisted = await ArtifactRepository(db_session).create_artifact(
+        Artifact(
+            artifact_id="artifact-v2-rec",
+            run_id=RUN_ID,
+            kind="research_report",
+            media_type="application/json",
+            storage_uri="inline://artifact-v2-rec",
+            content_sha256=digest,
+            status=ArtifactStatus.FINAL,
+            trust=TrustClassification.DERIVED_UNTRUSTED,
+            producer="direct_execution_service",
+            producer_kind=ProducerKind.SYSTEM,
+            created_at=NOW,
+            metadata={
+                "content": raw_json,
+                REPORT_VERSION_METADATA_KEY: RESEARCH_REPORT_V2_VERSION,
+                INVENTORY_VERSION_METADATA_KEY: REPORT_INVENTORY_VERSION,
+            },
+        ),
+        organization_id=ORG_ID,
+    )
+
+    unpinned = decode_research_report_artifact(persisted)
+    assert unpinned.status == "unavailable"
+    assert unpinned.reason == "missing_pinned_version"
+
+    pins_v2 = PinnedVersions(
+        workflow_definition_id="literature_review",
+        workflow_definition_version="1.0.0",
+        routing_policy_id="default",
+        routing_policy_version="1.0.0",
+        event_envelope_version="1.0",
+        components=(get_report_version_pin(RESEARCH_REPORT_V2_VERSION),),
+    )
+    decoded = decode_research_report_artifact(persisted, pinned_versions=pins_v2)
+    assert decoded.status == "v2"
+    assert decoded.report is not None
+    seq = iter(range(1, 100))
+    resolution = ClaimSupportResolver(
+        id_factory=lambda: f"v2-support-{next(seq)}"
+    ).resolve(
+        inventory=decoded.report.inventory,
+        run_id=RUN_ID,
+        verdicts=(),
+        resolved_at=NOW,
+    )
+    await recorder.record(resolution, organization_id=ORG_ID)
+
+    stored = await db_session.execute(
+        select(AgentClaimSupport.claim_id, AgentClaimSupport.claim_text).where(
+            AgentClaimSupport.artifact_id == "artifact-v2-rec"
+        )
+    )
+    rows = stored.all()
+    assert len(rows) == 2
+    assert [r[0] for r in rows] == [c.claim_id for c in decoded.report.inventory.claims]
+    assert [r[1] for r in rows] == [finding_1, finding_2]

@@ -25,6 +25,7 @@ from src.api.services.execution_authority_resolver import (
     MappingExecutionAuthorityResolver,
 )
 from src.core.budget import BUDGET_LEDGER_CONTEXT_KEY, BudgetLedger
+from src.core.capabilities import PINNED_VERSIONS_CONTEXT_KEY
 from src.core.contracts import (
     CollaborationMode,
     ExecutionBudget,
@@ -36,12 +37,23 @@ from src.core.contracts import (
     RoutingEdge,
     WorkerAssignment,
 )
+from src.core.contracts.pinning import (
+    PinnedComponentKind,
+    PinnedComponentVersion,
+    PinnedVersions,
+)
 from src.models.execution_authority import (
     ExecutionAuthorityBinding,
     ExecutionAuthorityReference,
 )
 from src.models.research_project import ResearchProject, ResearchQuery
 from src.services.model_invocation import MODEL_INVOCATION_CONTEXT_KEY
+from src.services.prompts.agent_prompts import (
+    REPORT_VERSION_CONTEXT_KEY,
+    REPORT_VERSION_PIN_COMPONENT_ID,
+    REPORT_VERSION_V1,
+    REPORT_VERSION_V2,
+)
 
 
 def _plan(
@@ -861,3 +873,207 @@ async def test_an_owner_supplied_ledger_governs_the_workers_without_a_ledger_key
     for task in seen:
         assert task.context[MODEL_INVOCATION_CONTEXT_KEY].ledger is owner_ledger
         assert task.context[BUDGET_LEDGER_CONTEXT_KEY] is owner_ledger
+
+
+# --- Research report version guards ------------------------------------------
+
+
+def _report_version_pins(version: str) -> PinnedVersions:
+    return PinnedVersions(
+        workflow_definition_id="workflow-1",
+        workflow_definition_version="1",
+        routing_policy_id="policy-1",
+        routing_policy_version="1",
+        event_envelope_version="1",
+        components=(
+            PinnedComponentVersion(
+                kind=PinnedComponentKind.POLICY,
+                component_id=REPORT_VERSION_PIN_COMPONENT_ID,
+                version=version,
+            ),
+        ),
+    )
+
+
+def _lit_review_plan() -> ExecutionPlan:
+    return _plan(
+        mode=CollaborationMode.DIRECT,
+        workers=(_agent("lit", "literature_review"),),
+    )
+
+
+def _v2_incompatible_plan(kind: str) -> ExecutionPlan:
+    if kind == "multi-worker":
+        return _plan()
+    if kind == "non-literature-review-worker":
+        return _plan(
+            mode=CollaborationMode.DIRECT,
+            workers=(_agent("only", "synthesis"),),
+        )
+    if kind == "supervisor-present":
+        return _plan(
+            mode=CollaborationMode.HIERARCHICAL,
+            supervisor_id="root",
+            workers=(_agent("lit", "literature_review"),),
+            edges=_delegations(("root", "lit")),
+        )
+    raise ValueError(f"unknown topology kind: {kind}")
+
+
+_V2_INCOMPATIBLE_KINDS = (
+    "multi-worker",
+    "non-literature-review-worker",
+    "supervisor-present",
+)
+
+
+def test_admit_rejects_unknown_pinned_report_version() -> None:
+    executor = ExecutionPlanTopologyExecutor(
+        worker_executor=AsyncMock(), capability_checker=lambda _: True
+    )
+
+    with pytest.raises(
+        ExecutionTopologyUnsupportedError,
+        match="unsupported pinned research report version 'v9'",
+    ) as exc_info:
+        executor.admit(_lit_review_plan(), pins=_report_version_pins("v9"))
+
+    assert exc_info.value.code == "EXECUTION_TOPOLOGY_UNSUPPORTED"
+
+
+@pytest.mark.parametrize("kind", _V2_INCOMPATIBLE_KINDS)
+def test_admit_rejects_v2_pin_for_incompatible_topology(kind: str) -> None:
+    executor = ExecutionPlanTopologyExecutor(
+        worker_executor=AsyncMock(), capability_checker=lambda _: True
+    )
+
+    with pytest.raises(
+        ExecutionTopologyUnsupportedError,
+        match="single-worker literature_review plans",
+    ):
+        executor.admit(
+            _v2_incompatible_plan(kind), pins=_report_version_pins(REPORT_VERSION_V2)
+        )
+
+
+@pytest.mark.asyncio
+async def test_execute_rejects_unknown_task_report_version() -> None:
+    worker_executor = AsyncMock()
+    executor = ExecutionPlanTopologyExecutor(
+        worker_executor=worker_executor, capability_checker=lambda _: True
+    )
+    task = AgentTask(
+        id="root",
+        agent_type="execution_plan",
+        input_data={},
+        context={REPORT_VERSION_CONTEXT_KEY: "v9"},
+    )
+
+    with pytest.raises(
+        ExecutionTopologyUnsupportedError,
+        match="unsupported task research report version 'v9'",
+    ):
+        await executor.execute(_lit_review_plan(), task)
+
+    worker_executor.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("task_version", "pin_version"),
+    [
+        (REPORT_VERSION_V1, REPORT_VERSION_V2),
+        (REPORT_VERSION_V2, REPORT_VERSION_V1),
+    ],
+)
+async def test_execute_rejects_task_and_pin_report_version_mismatch(
+    task_version: str, pin_version: str
+) -> None:
+    worker_executor = AsyncMock()
+    executor = ExecutionPlanTopologyExecutor(
+        worker_executor=worker_executor, capability_checker=lambda _: True
+    )
+    task = AgentTask(
+        id="root",
+        agent_type="execution_plan",
+        input_data={},
+        context={
+            REPORT_VERSION_CONTEXT_KEY: task_version,
+            PINNED_VERSIONS_CONTEXT_KEY: _report_version_pins(pin_version),
+        },
+    )
+
+    with pytest.raises(
+        ExecutionTopologyUnsupportedError,
+        match="contradicts admitted pin",
+    ):
+        await executor.execute(_lit_review_plan(), task)
+
+    worker_executor.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", _V2_INCOMPATIBLE_KINDS)
+async def test_execute_rejects_v2_context_for_incompatible_topology(kind: str) -> None:
+    worker_executor = AsyncMock()
+    executor = ExecutionPlanTopologyExecutor(
+        worker_executor=worker_executor, capability_checker=lambda _: True
+    )
+    task = AgentTask(
+        id="root",
+        agent_type="execution_plan",
+        input_data={},
+        context={REPORT_VERSION_CONTEXT_KEY: REPORT_VERSION_V2},
+    )
+
+    with pytest.raises(
+        ExecutionTopologyUnsupportedError,
+        match="single-worker literature_review plans",
+    ):
+        await executor.execute(_v2_incompatible_plan(kind), task)
+
+    worker_executor.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("use_lit_plan", "pin_version", "task_version", "expected_version"),
+    [
+        (True, REPORT_VERSION_V2, None, REPORT_VERSION_V2),
+        (True, REPORT_VERSION_V2, REPORT_VERSION_V2, REPORT_VERSION_V2),
+        (False, REPORT_VERSION_V1, REPORT_VERSION_V1, REPORT_VERSION_V1),
+    ],
+    ids=["v2-pin-propagates-to-task", "v2-pin-and-task-match", "v1-multi-worker"],
+)
+async def test_execute_propagates_valid_report_version_to_workers(
+    use_lit_plan: bool,
+    pin_version: str,
+    task_version: str | None,
+    expected_version: str,
+) -> None:
+    plan = _lit_review_plan() if use_lit_plan else _plan()
+    context: dict[str, object] = {
+        PINNED_VERSIONS_CONTEXT_KEY: _report_version_pins(pin_version)
+    }
+    if task_version is not None:
+        context[REPORT_VERSION_CONTEXT_KEY] = task_version
+    seen_versions: list[object] = []
+
+    async def execute(worker: WorkerAssignment, task: AgentTask) -> AgentResult:
+        seen_versions.append(task.context.get(REPORT_VERSION_CONTEXT_KEY))
+        return AgentResult(task.id, "success", {"ok": True}, 1.0, 0.0)
+
+    result = await ExecutionPlanTopologyExecutor(
+        worker_executor=execute, capability_checker=lambda _: True
+    ).execute(
+        plan,
+        AgentTask(
+            id="root",
+            agent_type="execution_plan",
+            input_data={},
+            context=context,
+        ),
+    )
+
+    assert result.succeeded
+    assert seen_versions == [expected_version] * len(plan.routing_decision.workers)

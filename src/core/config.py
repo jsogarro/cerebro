@@ -123,6 +123,7 @@ class Settings(BaseSettings):
     # Per-organization run admission caps
     RUN_MAX_CONCURRENT_PER_ORG: int = Field(default=5, ge=1)
     RUN_PINS_ENABLED: bool = True
+    RESEARCH_REPORT_V2_ENABLED: bool = False
     RUN_MAX_DAILY_PER_ORG: int = Field(default=100, ge=1)
 
     # MCP Configuration

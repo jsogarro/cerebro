@@ -11,6 +11,7 @@ import json
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime
+from pathlib import Path
 
 import httpx
 import pytest
@@ -1940,3 +1941,245 @@ async def test_provenance_cancellation_cleans_up_loader_tx_and_preserves_caller_
             await app_engine.dispose()
     finally:
         await admin.dispose()
+
+
+async def test_citation_handle_resolution_enforces_postgres_rls_and_no_store(
+    admin_url: str,
+    client: httpx.AsyncClient,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """N4: on-demand citation handle resolution respects Postgres RLS and no-store."""
+    import hashlib
+
+    from src.api.services import evidence_service
+    from src.core.acquisition.snapshots import FilesystemSnapshotStore
+    from src.core.claims.research_report import (
+        INVENTORY_VERSION_METADATA_KEY,
+        REPORT_INVENTORY_VERSION,
+        REPORT_VERSION_METADATA_KEY,
+        build_citation_handle,
+        build_worker_report_findings,
+        canonical_json,
+        stamp_v2_report_payload,
+    )
+    from src.core.config import settings
+    from src.core.contracts.redaction import snapshot_digest
+    from src.models.db.artifact import AgentArtifact
+    from src.models.db.evidence import AgentEvidence
+    from src.models.db.run_config_snapshot import AgentRunConfigSnapshot
+    from src.models.db.run_lifecycle import AgentRun, AgentRunTask
+    from src.services.prompts.agent_prompts import get_report_version_pin
+
+    store = FilesystemSnapshotStore(root=tmp_path)
+    prefix = b"R" * (evidence_service.MAX_EXCERPT_CHARS + 120)
+    later = b"RLS_VERIFIED_LATER_PASSAGE: effect=0.42"
+    raw = prefix + later
+    snap_uri = store.put(raw)
+    snap_sha = snapshot_digest(raw)
+    p_start = len(prefix)
+    p_end = p_start + len(later)
+    p_locator = f"bytes:{p_start}-{p_end}"
+    p_sha = snapshot_digest(later)
+
+    run_id = "run-rls-cite-a"
+    ev_id = "ev-rls-cite-a"
+    snap_id = "snap-rls-cite-a"
+    report_id = "report-rls-cite-a"
+    org_a_uuid = uuid.UUID(ORG_A)
+
+    raw_payload = {
+        "literature_review": {
+            "report_version": "v2",
+            "report_findings": build_worker_report_findings(
+                [
+                    {
+                        "finding": "Later passage reports effect=0.42.",
+                        "refs": [ev_id],
+                        "evidence_ids": [ev_id],
+                        "passage_tokens": ["S1:P2"],
+                        "passage_bindings": [
+                            {
+                                "token": "S1:P2",
+                                "source_index": 1,
+                                "passage_index": 2,
+                                "source_ref": ev_id,
+                                "evidence_id": ev_id,
+                                "snapshot_id": snap_id,
+                                "locator": p_locator,
+                                "excerpt_sha256": p_sha,
+                                "is_upload": False,
+                                "document_id": None,
+                            }
+                        ],
+                        "unresolved_refs": [],
+                    }
+                ]
+            ),
+        }
+    }
+    raw_json = canonical_json(stamp_v2_report_payload(raw_payload))
+    report_digest = hashlib.sha256(raw_json.encode("utf-8")).hexdigest()
+    handle = build_citation_handle(
+        artifact_id=report_id,
+        raw_artifact_sha256=report_digest,
+        finding_ordinal=0,
+        binding_index=0,
+    )
+
+    admin = create_async_engine(
+        admin_url.replace("postgresql://", "postgresql+asyncpg://")
+    )
+    try:
+        async with async_sessionmaker(admin, expire_on_commit=False)() as seed:
+            await seed.execute(text("SET session_replication_role = replica"))
+            now = datetime(2026, 12, 30, 12, 0, 0, tzinfo=UTC)
+            seed.add_all(
+                [
+                    AgentRun(
+                        run_id=run_id,
+                        tenant_id=ORG_A,
+                        organization_id=org_a_uuid,
+                        workflow_definition_id="wf-rls-cite",
+                        workflow_definition_version="1.0.0",
+                        routing_policy_id="rp-rls-cite",
+                        routing_policy_version="1.0.0",
+                        idempotency_key=f"idem-{run_id}",
+                        requested_by="user-a",
+                        status="succeeded",
+                    ),
+                    AgentRunTask(
+                        task_id=f"task-{run_id}",
+                        run_id=run_id,
+                        organization_id=org_a_uuid,
+                        task_key="synthesis",
+                        task_type="literature_review",
+                        objective="Synthesize cited passage",
+                        idempotency_key=f"task-idem-{run_id}",
+                        status="succeeded",
+                    ),
+                    AgentRunConfigSnapshot(
+                        config_snapshot_id=f"cfg-{run_id}",
+                        run_id=run_id,
+                        tenant_id=ORG_A,
+                        organization_id=org_a_uuid,
+                        authority_id="auth-1",
+                        authority_version="1.0.0",
+                        workflow_definition_id="wf-rls-cite",
+                        workflow_definition_version="1.0.0",
+                        routing_policy_id="rp-rls-cite",
+                        routing_policy_version="1.0.0",
+                        pinned_versions={
+                            "components": [
+                                get_report_version_pin("v2").model_dump(mode="json")
+                            ]
+                        },
+                        configuration={},
+                        content_sha256="c" * 64,
+                        contract_schema_version="1.0.0",
+                    ),
+                    AgentArtifact(
+                        artifact_id=snap_id,
+                        run_id=run_id,
+                        organization_id=org_a_uuid,
+                        kind="source_snapshot",
+                        media_type="text/plain",
+                        status="final",
+                        storage_uri=snap_uri,
+                        content_sha256=snap_sha,
+                        trust="external_untrusted",
+                        producer="search-evidence-recorder",
+                        producer_kind="system",
+                    ),
+                    AgentEvidence(
+                        id=uuid.uuid4(),
+                        evidence_id=ev_id,
+                        run_id=run_id,
+                        task_id=f"task-{run_id}",
+                        organization_id=org_a_uuid,
+                        source_type="search_result",
+                        source_uri="https://arxiv.org/abs/2401.77777",
+                        snapshot_artifact_id=snap_id,
+                        content_sha256=snap_sha,
+                        locator=f"bytes:0-{len(raw)}",
+                        locator_scheme="bytes",
+                        locator_start=0,
+                        locator_end=len(raw),
+                        trust="external_untrusted",
+                        producer_kind="system",
+                        parent_evidence_ids=[],
+                        acquired_at=now,
+                    ),
+                    AgentArtifact(
+                        artifact_id=report_id,
+                        run_id=run_id,
+                        organization_id=org_a_uuid,
+                        kind="research_report",
+                        media_type="application/json",
+                        status="final",
+                        storage_uri=f"inline://{report_id}",
+                        content_sha256=report_digest,
+                        trust="derived_untrusted",
+                        producer="literature_review_agent",
+                        producer_kind="system",
+                        metadata_={
+                            "content": raw_json,
+                            REPORT_VERSION_METADATA_KEY: "v2",
+                            INVENTORY_VERSION_METADATA_KEY: REPORT_INVENTORY_VERSION,
+                        },
+                    ),
+                ]
+            )
+            await seed.commit()
+    finally:
+        await admin.dispose()
+
+    monkeypatch.setattr(settings, "SOURCE_SNAPSHOT_DIR", str(tmp_path))
+
+    # Owner resolves the later cited passage with no-store.
+    own = await client.get(
+        f"/api/v1/runs/{run_id}/evidence/{ev_id}/excerpt",
+        params={"citation_handle": handle},
+        headers=_as(ORG_A),
+    )
+    assert own.status_code == 200, own.text
+    assert own.headers.get("cache-control") == "no-store"
+    body = own.json()
+    assert body["availability"] == "available"
+    assert body["locator"] == p_locator
+    assert body["excerpt"] == later.decode("utf-8")
+    assert body["excerpt_sha256"] == p_sha
+
+    # Ordinary read still returns the default prefix excerpt.
+    ordinary = await client.get(
+        f"/api/v1/runs/{run_id}/evidence/{ev_id}/excerpt",
+        headers=_as(ORG_A),
+    )
+    assert ordinary.status_code == 200, ordinary.text
+    assert ordinary.json()["excerpt"] == "R" * evidence_service.MAX_EXCERPT_CHARS
+
+    # Foreign org gets 404 identical to missing run, with no-store.
+    foreign = await client.get(
+        f"/api/v1/runs/{run_id}/evidence/{ev_id}/excerpt",
+        params={"citation_handle": handle},
+        headers=_as(ORG_B),
+    )
+    missing = await client.get(
+        f"/api/v1/runs/no-such-run/evidence/{ev_id}/excerpt",
+        params={"citation_handle": handle},
+        headers=_as(ORG_B),
+    )
+    assert foreign.status_code == 404
+    assert foreign.headers.get("cache-control") == "no-store"
+    assert (foreign.status_code, foreign.text) == (missing.status_code, missing.text)
+
+    # Unknown handle on owned run returns unavailable with no fallback text.
+    bad_handle = await client.get(
+        f"/api/v1/runs/{run_id}/evidence/{ev_id}/excerpt",
+        params={"citation_handle": "ch_" + "0" * 24},
+        headers=_as(ORG_A),
+    )
+    assert bad_handle.status_code == 200, bad_handle.text
+    assert bad_handle.headers.get("cache-control") == "no-store"
+    assert bad_handle.json()["availability"] == "unavailable"
+    assert bad_handle.json()["excerpt"] is None

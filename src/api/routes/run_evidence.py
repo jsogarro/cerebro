@@ -74,6 +74,10 @@ async def get_run_evidence_excerpt(
     run_id: str,
     evidence_id: str,
     response: Response,
+    citation_handle: str | None = Query(
+        None,
+        description="Optional opaque citation handle from a verified v2 research report",
+    ),
     tenant_context: TenantContext = Depends(get_tenant_context),
     session: AsyncSession = SessionDep,
 ) -> RunEvidenceExcerpt:
@@ -85,6 +89,7 @@ async def get_run_evidence_excerpt(
             run_id,
             evidence_id,
             organization_id=tenant_context.organization_id,
+            citation_handle=citation_handle,
         )
     except (RunNotFoundError, EvidenceNotFoundError) as exc:
         raise HTTPException(

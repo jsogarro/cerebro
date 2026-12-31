@@ -3,21 +3,214 @@ import { ArrowUp, Quote } from 'lucide-react';
 import {
   availabilitySemantics,
   supportSemantics,
-  type Artifact,
   type ClaimSupport,
   type Evidence,
   type PresentationState,
 } from '@/api/workbench';
+import type { RunArtifact } from '@/api/runs';
 import { Button } from '@/components/ui/button';
+import { ReportCitationPanel } from './ReportCitationPanel';
 import { StatusBadge } from './StatusBadge';
+import { WorkbenchStateNotice } from './WorkbenchStateNotice';
+import { buildResolvableCitedEvidenceByClaim } from './citedPassageHelpers';
 import { formatTimestamp } from './format';
 
+const EMPTY_EVIDENCE_IDS: ReadonlySet<string> = new Set();
+
 interface RunArtifactInspectorProps {
-  artifact: Artifact | null;
+  runId?: string;
+  artifact: RunArtifact | null;
   evidence: readonly Evidence[];
   evidenceState: PresentationState;
   evidenceTruncated?: boolean;
   fixtureMode: boolean;
+  runEvidenceReferencesReported?: boolean;
+  runOwnedEvidenceIds?: readonly string[];
+}
+
+interface ClaimSupportAssessment {
+  exactEvidence: string[];
+  unobservedEvidence: string[];
+  missingEvidence: string[];
+  unusableEvidence: string[];
+  evidenceWithoutExcerpt: string[];
+  unresolvableCitationEvidence: string[];
+  supportCannotBeVerified: boolean;
+  emptyCitationMessage: string;
+}
+
+interface ClaimSupportContext {
+  evidenceById: ReadonlyMap<string, Evidence>;
+  evidenceIsResolved: boolean;
+  evidenceTruncated: boolean;
+  isV2Report: boolean;
+  resolvableEvidenceIds: ReadonlySet<string>;
+  runEvidenceReferencesReported: boolean;
+  runOwnedEvidenceIds: readonly string[];
+}
+
+function isAvailableEvidence(item: Evidence | undefined): boolean {
+  return item !== undefined && (item.availability === 'available' || item.availability === 'partial');
+}
+
+function isKnownOutOfInventory(ctx: ClaimSupportContext, evidenceId: string): boolean {
+  return ctx.runEvidenceReferencesReported && !ctx.runOwnedEvidenceIds.includes(evidenceId);
+}
+
+function isV2OnDemandEvidence(
+  item: Evidence | undefined,
+  evidenceId: string,
+  ctx: ClaimSupportContext,
+): boolean {
+  return ctx.isV2Report && isAvailableEvidence(item) && ctx.resolvableEvidenceIds.has(evidenceId);
+}
+
+function isUsableEvidence(
+  item: Evidence | undefined,
+  evidenceId: string,
+  ctx: ClaimSupportContext,
+): boolean {
+  if (!isAvailableEvidence(item)) {
+    return false;
+  }
+  return item?.excerpt !== null || isV2OnDemandEvidence(item, evidenceId, ctx);
+}
+
+interface EmptyCitationCopyInput {
+  evidenceIdsLength: number;
+  unobservedCount: number;
+  hasOnDemandEvidence: boolean;
+  hasUnresolvableCitation: boolean;
+}
+
+function emptyCitationCopy(input: EmptyCitationCopyInput): string {
+  if (input.evidenceIdsLength === 0) {
+    return 'No evidence is linked; there is no citation target to inspect.';
+  }
+  if (input.unobservedCount === input.evidenceIdsLength) {
+    return 'Evidence not loaded within the page limit, so no citation control is provided.';
+  }
+  if (input.hasOnDemandEvidence) {
+    return 'Linked evidence excerpts load on demand from the inline report citations above.';
+  }
+  if (input.hasUnresolvableCitation) {
+    return 'Linked evidence has no resolvable inline report citation for this claim, so no citation control is provided.';
+  }
+  return 'Linked evidence has no exact excerpt available, so no citation control is provided.';
+}
+
+function hasUnverifiedSupport(
+  status: ClaimSupport['status'],
+  gaps: {
+    evidenceCount: number;
+    missingCount: number;
+    unobservedCount: number;
+    unusableCount: number;
+    withoutExcerptCount: number;
+    unresolvableCitationCount: number;
+    hasUsableEvidence: boolean;
+  },
+): boolean {
+  if (status === 'supported') {
+    return (
+      gaps.evidenceCount === 0 ||
+      gaps.missingCount > 0 ||
+      gaps.unobservedCount > 0 ||
+      gaps.unusableCount > 0 ||
+      gaps.withoutExcerptCount > 0 ||
+      gaps.unresolvableCitationCount > 0
+    );
+  }
+  return status === 'partially-supported' && !gaps.hasUsableEvidence;
+}
+
+function unresolvedClaimAssessment(evidenceIdsLength: number): ClaimSupportAssessment {
+  return {
+    exactEvidence: [],
+    unobservedEvidence: [],
+    missingEvidence: [],
+    unusableEvidence: [],
+    evidenceWithoutExcerpt: [],
+    unresolvableCitationEvidence: [],
+    supportCannotBeVerified: false,
+    emptyCitationMessage: emptyCitationCopy({
+      evidenceIdsLength,
+      unobservedCount: 0,
+      hasOnDemandEvidence: false,
+      hasUnresolvableCitation: false,
+    }),
+  };
+}
+
+function isUnresolvableV2Citation(
+  item: Evidence | undefined,
+  evidenceId: string,
+  ctx: ClaimSupportContext,
+): boolean {
+  return isAvailableEvidence(item) && item?.excerpt === null && !ctx.resolvableEvidenceIds.has(evidenceId);
+}
+
+function partitionClaimEvidence(claim: ClaimSupport, ctx: ClaimSupportContext) {
+  const exactEvidence = claim.evidenceIds.filter((id) => ctx.evidenceById.get(id)?.excerpt);
+  const absentIds = claim.evidenceIds.filter((id) => !ctx.evidenceById.has(id));
+  const unobservedEvidence = ctx.evidenceTruncated
+    ? absentIds.filter((id) => !isKnownOutOfInventory(ctx, id))
+    : [];
+  const missingEvidence = ctx.evidenceTruncated
+    ? absentIds.filter((id) => isKnownOutOfInventory(ctx, id))
+    : absentIds;
+  const evidenceWithoutExcerpt = ctx.isV2Report
+    ? []
+    : claim.evidenceIds.filter((id) => ctx.evidenceById.get(id)?.excerpt === null);
+  const unresolvableCitationEvidence = ctx.isV2Report
+    ? claim.evidenceIds.filter((id) => isUnresolvableV2Citation(ctx.evidenceById.get(id), id, ctx))
+    : [];
+  const unusableEvidence = claim.evidenceIds.filter((id) => {
+    const item = ctx.evidenceById.get(id);
+    return item !== undefined && !isAvailableEvidence(item);
+  });
+  return {
+    exactEvidence,
+    unobservedEvidence,
+    missingEvidence,
+    evidenceWithoutExcerpt,
+    unresolvableCitationEvidence,
+    unusableEvidence,
+  };
+}
+
+function assessClaimSupport(
+  claim: ClaimSupport,
+  ctx: ClaimSupportContext,
+): ClaimSupportAssessment {
+  if (!ctx.evidenceIsResolved) {
+    return unresolvedClaimAssessment(claim.evidenceIds.length);
+  }
+  const buckets = partitionClaimEvidence(claim, ctx);
+  const hasOnDemandEvidence = claim.evidenceIds.some((id) =>
+    isV2OnDemandEvidence(ctx.evidenceById.get(id), id, ctx),
+  );
+  const hasUsableEvidence = claim.evidenceIds.some((id) =>
+    isUsableEvidence(ctx.evidenceById.get(id), id, ctx),
+  );
+  return {
+    ...buckets,
+    supportCannotBeVerified: hasUnverifiedSupport(claim.status, {
+      evidenceCount: claim.evidenceIds.length,
+      missingCount: buckets.missingEvidence.length,
+      unobservedCount: buckets.unobservedEvidence.length,
+      unusableCount: buckets.unusableEvidence.length,
+      withoutExcerptCount: buckets.evidenceWithoutExcerpt.length,
+      unresolvableCitationCount: buckets.unresolvableCitationEvidence.length,
+      hasUsableEvidence,
+    }),
+    emptyCitationMessage: emptyCitationCopy({
+      evidenceIdsLength: claim.evidenceIds.length,
+      unobservedCount: buckets.unobservedEvidence.length,
+      hasOnDemandEvidence,
+      hasUnresolvableCitation: buckets.unresolvableCitationEvidence.length > 0,
+    }),
+  };
 }
 
 function textValue(value: unknown): string | null {
@@ -88,7 +281,7 @@ function EvidenceRecord({
   index: number;
   selected: boolean;
   activeClaim: ClaimSupport | null;
-  setExcerptRef: (node: HTMLQuoteElement | null) => void;
+  setExcerptRef?: (node: HTMLQuoteElement | null) => void;
   onReturn: () => void;
 }) {
   const sourceName = item.title ?? item.publisher ?? item.locator;
@@ -192,11 +385,14 @@ function EvidenceRecord({
 }
 
 export function RunArtifactInspector({
+  runId,
   artifact,
   evidence,
   evidenceState,
   evidenceTruncated = false,
   fixtureMode,
+  runEvidenceReferencesReported = false,
+  runOwnedEvidenceIds = [],
 }: RunArtifactInspectorProps) {
   const [selectedEvidenceId, setSelectedEvidenceId] = useState<string | null>(null);
   const [activeClaim, setActiveClaim] = useState<ClaimSupport | null>(null);
@@ -210,6 +406,25 @@ export function RunArtifactInspector({
   const evidenceNumberById = new Map(evidence.map((item, index) => [item.id, index + 1]));
   const evidenceIsResolved =
     evidenceState === 'ready' || evidenceState === 'partial' || evidenceState === 'empty';
+  const reportView = artifact?.reportMode === 'v2' ? artifact.reportView : null;
+  const isV2Report = reportView !== null;
+  const isUnavailableReport = artifact?.reportMode === 'unavailable';
+  const resolvableEvidenceByClaim = buildResolvableCitedEvidenceByClaim(reportView);
+  const citedEvidenceIds = new Set(
+    reportView === null
+      ? []
+      : reportView.findings.flatMap((finding) =>
+          finding.citations
+            .map((citation) => citation.evidenceId)
+            .filter((value): value is string => value !== null),
+        ),
+  );
+  const citedEvidence = isV2Report
+    ? evidence.filter((item) => citedEvidenceIds.has(item.id))
+    : evidence;
+  const uncitedRetrievals = isV2Report
+    ? evidence.filter((item) => !citedEvidenceIds.has(item.id))
+    : [];
 
   useEffect(() => {
     return () => {
@@ -248,6 +463,106 @@ export function RunArtifactInspector({
     setAnnouncement(`Returned to claim: ${activeClaim.claimText}`);
   };
 
+  const renderArtifactBody = () => {
+    if (!artifact) return null;
+    if (isV2Report && artifact.reportView) {
+      return (
+        <ReportCitationPanel
+          runId={runId ?? artifact.runId}
+          artifactId={artifact.id}
+          reportView={artifact.reportView}
+          evidence={evidence}
+          runEvidenceReferencesReported={runEvidenceReferencesReported}
+          runOwnedEvidenceIds={runOwnedEvidenceIds}
+          onAnnounce={setAnnouncement}
+        />
+      );
+    }
+    if (isUnavailableReport) {
+      return (
+        <WorkbenchStateNotice
+          headingLevel={4}
+          tone="unavailable"
+          kicker="Research report"
+          heading="Report view is unavailable"
+          message={
+            artifact.reportUnavailableReason ??
+            'This report payload cannot be rendered safely.'
+          }
+        />
+      );
+    }
+    return <ArtifactContent content={artifact.content} />;
+  };
+
+  const renderEvidenceList = (items: readonly Evidence[], selectable: boolean) => (
+    <div className="space-y-5">
+      {items.map((item, index) => (
+        <EvidenceRecord
+          key={item.id}
+          item={item}
+          index={index + 1}
+          selected={selectable && selectedEvidenceId === item.id}
+          activeClaim={selectable && selectedEvidenceId === item.id ? activeClaim : null}
+          setExcerptRef={
+            selectable
+              ? (node) => {
+                  if (node) evidenceRefs.current.set(item.id, node);
+                  else evidenceRefs.current.delete(item.id);
+                }
+              : undefined
+          }
+          onReturn={returnToClaim}
+        />
+      ))}
+    </div>
+  );
+
+  const renderEvidenceRailBody = () => {
+    if (!evidenceIsResolved) {
+      return (
+        <p className="border-y border-border py-5 text-sm leading-6 text-muted-foreground">
+          Evidence inspection is {evidenceState}. No conclusion about record or excerpt absence has been made.
+        </p>
+      );
+    }
+    if (isV2Report) {
+      return (
+        <div className="space-y-6">
+          <section aria-labelledby="cited-sources-heading">
+            <h5 id="cited-sources-heading" className="workbench-kicker mb-3">
+              Cited sources
+            </h5>
+            {citedEvidence.length > 0 ? (
+              renderEvidenceList(citedEvidence, true)
+            ) : (
+              <p className="border-y border-border py-4 text-sm leading-6 text-muted-foreground">
+                Activate any citation in the report to inspect its verified passage excerpt on demand.
+              </p>
+            )}
+          </section>
+          {uncitedRetrievals.length > 0 ? (
+            <section aria-labelledby="uncited-retrievals-heading">
+              <h5 id="uncited-retrievals-heading" className="workbench-kicker mb-3">
+                Uncited retrievals
+              </h5>
+              <p className="mb-3 text-xs leading-5 text-muted-foreground">
+                Retrieved during this run but not cited in the report findings.
+              </p>
+              {renderEvidenceList(uncitedRetrievals, false)}
+            </section>
+          ) : null}
+        </div>
+      );
+    }
+    if (evidence.length > 0) return renderEvidenceList(evidence, true);
+    return (
+      <p className="border-y border-border py-5 text-sm leading-6 text-muted-foreground">
+        No evidence records were returned. Claim explanations remain available in the artifact.
+      </p>
+    );
+  };
+
   return (
     <div className={`run-inspection-layout ${artifact === null ? 'run-inspection-layout-evidence-only' : ''}`}>
       {artifact ? (
@@ -279,7 +594,7 @@ export function RunArtifactInspector({
             <dd className="font-mono">{artifact.contentHash ?? 'Not recorded'}</dd>
           </div>
         </dl>
-        <ArtifactContent content={artifact.content} />
+        {renderArtifactBody()}
 
         <section className="run-claims" aria-labelledby={`claims-${artifact.id}-heading`}>
           <p className="workbench-kicker">Material claim register</p>
@@ -293,61 +608,25 @@ export function RunArtifactInspector({
           ) : (
             <ol className="mt-4 space-y-5">
               {artifact.claims.map((claim, index) => {
-                const exactEvidence = evidenceIsResolved
-                  ? claim.evidenceIds.filter((evidenceId) => evidenceById.get(evidenceId)?.excerpt)
-                  : [];
-                const unobservedEvidence =
-                  evidenceIsResolved && evidenceTruncated
-                    ? claim.evidenceIds.filter((evidenceId) => !evidenceById.has(evidenceId))
-                    : [];
-                const missingEvidence =
-                  evidenceIsResolved && !evidenceTruncated
-                    ? claim.evidenceIds.filter((evidenceId) => !evidenceById.has(evidenceId))
-                    : [];
-                const evidenceWithoutExcerpt = evidenceIsResolved
-                  ? claim.evidenceIds.filter((evidenceId) => {
-                      const item = evidenceById.get(evidenceId);
-                      return item !== undefined && item.excerpt === null;
-                    })
-                  : [];
-                const unusableEvidence = evidenceIsResolved
-                  ? claim.evidenceIds.filter((evidenceId) => {
-                      const item = evidenceById.get(evidenceId);
-                      return (
-                        item !== undefined &&
-                        item.availability !== 'available' &&
-                        item.availability !== 'partial'
-                      );
-                    })
-                  : [];
-                const hasUsableEvidence = evidenceIsResolved
-                  ? claim.evidenceIds.some((evidenceId) => {
-                      const item = evidenceById.get(evidenceId);
-                      return (
-                        item !== undefined &&
-                        (item.availability === 'available' ||
-                          item.availability === 'partial') &&
-                        item.excerpt !== null
-                      );
-                    })
-                  : false;
-                const supportCannotBeVerified =
-                  evidenceIsResolved &&
-                  ((claim.status === 'supported' &&
-                    (missingEvidence.length > 0 ||
-                      unobservedEvidence.length > 0 ||
-                      unusableEvidence.length > 0 ||
-                      evidenceWithoutExcerpt.length > 0)) ||
-                    (claim.status === 'partially-supported' && !hasUsableEvidence));
-                let emptyCitationMessage =
-                  'Linked evidence has no exact excerpt available, so no citation control is provided.';
-                if (claim.evidenceIds.length === 0) {
-                  emptyCitationMessage =
-                    'No evidence is linked; there is no citation target to inspect.';
-                } else if (unobservedEvidence.length === claim.evidenceIds.length) {
-                  emptyCitationMessage =
-                    'Evidence not loaded within the page limit, so no citation control is provided.';
-                }
+                const {
+                  exactEvidence,
+                  unobservedEvidence,
+                  missingEvidence,
+                  unusableEvidence,
+                  evidenceWithoutExcerpt,
+                  unresolvableCitationEvidence,
+                  supportCannotBeVerified,
+                  emptyCitationMessage,
+                } = assessClaimSupport(claim, {
+                  evidenceById,
+                  evidenceIsResolved,
+                  evidenceTruncated,
+                  isV2Report,
+                  resolvableEvidenceIds:
+                    resolvableEvidenceByClaim.get(claim.claimId) ?? EMPTY_EVIDENCE_IDS,
+                  runEvidenceReferencesReported,
+                  runOwnedEvidenceIds,
+                });
                 return (
                   <li key={claim.claimId} className="run-claim">
                     <div className="flex flex-wrap items-start justify-between gap-3">
@@ -419,6 +698,11 @@ export function RunArtifactInspector({
                         {evidenceWithoutExcerpt.length} linked evidence record{evidenceWithoutExcerpt.length === 1 ? '' : 's'} cannot provide an exact excerpt.
                       </p>
                     ) : null}
+                    {unresolvableCitationEvidence.length > 0 ? (
+                      <p className="mt-2 text-xs leading-5 text-muted-foreground">
+                        {unresolvableCitationEvidence.length} linked evidence record{unresolvableCitationEvidence.length === 1 ? '' : 's'} {unresolvableCitationEvidence.length === 1 ? 'has' : 'have'} no resolvable inline report citation for this claim, so the reported support cannot be independently verified.
+                      </p>
+                    ) : null}
                   </li>
                 );
               })}
@@ -449,30 +733,7 @@ export function RunArtifactInspector({
           </p>
         </div>
         <div className="mt-5 space-y-5">
-          {!evidenceIsResolved ? (
-            <p className="border-y border-border py-5 text-sm leading-6 text-muted-foreground">
-              Evidence inspection is {evidenceState}. No conclusion about record or excerpt absence has been made.
-            </p>
-          ) : evidence.length > 0 ? (
-            evidence.map((item, index) => (
-              <EvidenceRecord
-                key={item.id}
-                item={item}
-                index={index + 1}
-                selected={selectedEvidenceId === item.id}
-                activeClaim={selectedEvidenceId === item.id ? activeClaim : null}
-                setExcerptRef={(node) => {
-                  if (node) evidenceRefs.current.set(item.id, node);
-                  else evidenceRefs.current.delete(item.id);
-                }}
-                onReturn={returnToClaim}
-              />
-            ))
-          ) : (
-            <p className="border-y border-border py-5 text-sm leading-6 text-muted-foreground">
-              No evidence records were returned. Claim explanations remain available in the artifact.
-            </p>
-          )}
+          {renderEvidenceRailBody()}
         </div>
       </aside>
       <p className="sr-only" aria-live="polite" aria-atomic="true">{announcement}</p>

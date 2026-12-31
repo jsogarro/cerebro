@@ -15,7 +15,7 @@ import math
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Final
 from urllib.parse import urlsplit, urlunsplit
@@ -39,6 +39,7 @@ __all__ = [
     "MAX_SOURCE_URI_LENGTH",
     "MIN_SOURCE_SHARE_TOKENS",
     "BoundedSelectionResult",
+    "DisplayedPassageBinding",
     "PromptSourceEntry",
     "RetrievedSource",
     "SelectionDiagnostics",
@@ -52,8 +53,10 @@ __all__ = [
     "query_identifiers",
     "render_fulltext_source_block",
     "render_selection_sources",
+    "render_selection_sources_v2",
     "score_span",
     "select_bounded_sources",
+    "snapshot_artifact_id_for_evidence",
     "source_ref",
     "source_text",
     "source_uri",
@@ -256,6 +259,7 @@ class SourceRecordingOutcome(BaseModel):
     doi: str | None = None
     year: int | None = None
     evidence_id: str | None = None
+    snapshot_artifact_id: str | None = None
     reason: str | None = None
 
 
@@ -411,6 +415,26 @@ class SelectionDiagnostics:
             "sources": [dict(s) for s in self.sources],
             "omitted_sources": [dict(s) for s in self.omitted_sources],
         }
+
+
+@dataclass(frozen=True, slots=True)
+class DisplayedPassageBinding:
+    """Server-side binding for one final displayed passage token."""
+
+    token: str
+    source_index: int
+    passage_index: int
+    source_ref: str
+    evidence_id: str | None
+    snapshot_id: str | None
+    locator: str | None
+    excerpt_sha256: str | None
+    is_upload: bool = False
+    document_id: str | None = None
+    page: int | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -799,14 +823,24 @@ def render_fulltext_source_block(
     ref: str,
     fulltext_evidence_id: str,
     passages: Sequence[SelectedPassage],
+    passage_tokens: Sequence[str] | None = None,
 ) -> str:
     """Render a source block whose body is selected full-text passages."""
     lines = _source_block_header_lines(index=index, source=source, ref=ref)
     if passages:
         escaped_ev_id = _escape_single_line(fulltext_evidence_id)
-        locators = _format_passage_locators(passages)
-        body = " ".join(_escape_single_line(p.text) for p in passages)
-        lines.append(f"Evidence: {escaped_ev_id} @ {locators}: {body}")
+        if passage_tokens is not None:
+            for tok, passage in zip(passage_tokens, passages, strict=True):
+                escaped_tok = _escape_single_line(tok)
+                escaped_loc = _escape_single_line(passage.locator)
+                escaped_text = _escape_single_line(passage.text)
+                lines.append(
+                    f"Passage [{escaped_tok}] ({escaped_ev_id} @ {escaped_loc}): {escaped_text}"
+                )
+        else:
+            locators = _format_passage_locators(passages)
+            body = " ".join(_escape_single_line(p.text) for p in passages)
+            lines.append(f"Evidence: {escaped_ev_id} @ {locators}: {body}")
     lines.append("</SOURCE>")
     return "\n".join(lines)
 
@@ -814,6 +848,8 @@ def render_fulltext_source_block(
 def _render_upload_source_block(
     entry: PromptSourceEntry,
     passage_text: str,
+    *,
+    passage_token: str | None = None,
 ) -> str:
     lines = [
         f'<SOURCE index="{entry.index}">',
@@ -821,6 +857,8 @@ def _render_upload_source_block(
         "Source: your uploaded document",
         f"Ref: {render_prompt_ref(entry.ref)}",
     ]
+    if passage_token is not None:
+        lines.append(f"PassageRef: {_escape_single_line(passage_token)}")
     if entry.evidence_id and entry.locator:
         lines.append(
             f"Evidence: {_escape_single_line(entry.evidence_id)} @ {_escape_single_line(entry.locator)}"
@@ -833,6 +871,173 @@ def _render_upload_source_block(
         lines.append(f"Passage: {_escape_single_line(passage_text)}")
     lines.append("</SOURCE>")
     return "\n".join(lines)
+
+
+def _inject_passage_ref_line(rendered_block: str, token: str) -> str:
+    """Insert ``PassageRef: <token>`` after the ``Ref:`` line without re-escaping."""
+    lines = rendered_block.splitlines()
+    marker = f"PassageRef: {_escape_single_line(token)}"
+    for idx, line in enumerate(lines):
+        if line.startswith("Ref: "):
+            lines.insert(idx + 1, marker)
+            return "\n".join(lines)
+    if len(lines) >= 2:
+        lines.insert(1, marker)
+        return "\n".join(lines)
+    return f"{marker}\n{rendered_block}" if rendered_block else marker
+
+
+def snapshot_artifact_id_for_evidence(
+    evidence_id: str | None,
+    *,
+    artifact_prefix: str,
+) -> str | None:
+    """Derive the stored snapshot artifact id for a canonical ``evidence-<key>`` id."""
+    if not isinstance(evidence_id, str):
+        return None
+    stripped = evidence_id.strip()
+    key = stripped.removeprefix("evidence-")
+    if key == stripped or not key or any(ch.isspace() for ch in key):
+        return None
+    return f"{artifact_prefix}{key}"
+
+
+def _resolve_snapshot_identity(
+    *,
+    evidence_id: str | None,
+    source_snapshots: Mapping[str, str] | None,
+    artifact_prefix: str | None = None,
+) -> str | None:
+    if source_snapshots and evidence_id:
+        snap = source_snapshots.get(evidence_id)
+        if isinstance(snap, str) and snap.strip():
+            return snap.strip()
+    if artifact_prefix is not None:
+        return snapshot_artifact_id_for_evidence(
+            evidence_id, artifact_prefix=artifact_prefix
+        )
+    return None
+
+
+def render_selection_sources_v2(
+    selection: BoundedSelectionResult,
+    *,
+    upload_texts: Mapping[str, str] | None = None,
+    source_snapshots: Mapping[str, str] | None = None,
+) -> tuple[str, tuple[DisplayedPassageBinding, ...]]:
+    """Render final post-budget, post-deletion sources with unambiguous passage tokens."""
+    if not selection.prompt_entries:
+        return "No sources found.", ()
+
+    source_by_ref: dict[str, Mapping[str, Any]] = {}
+    for src in selection.eligible_sources:
+        raw_ref = src.get("ref")
+        if isinstance(raw_ref, str) and raw_ref:
+            source_by_ref.setdefault(raw_ref, src)
+
+    blocks: list[str] = []
+    bindings: list[DisplayedPassageBinding] = []
+    next_token_num = 1
+
+    for entry in selection.prompt_entries:
+        source = source_by_ref.get(entry.ref)
+        if entry.passages and entry.fulltext_evidence_id:
+            entry_tokens: list[str] = []
+            snap_id = _resolve_snapshot_identity(
+                evidence_id=entry.fulltext_evidence_id,
+                source_snapshots=source_snapshots,
+                artifact_prefix="fulltext-",
+            )
+            for p_idx, passage in enumerate(entry.passages, start=1):
+                token = f"P{next_token_num}"
+                next_token_num += 1
+                entry_tokens.append(token)
+                bindings.append(
+                    DisplayedPassageBinding(
+                        token=token,
+                        source_index=entry.index,
+                        passage_index=p_idx,
+                        source_ref=entry.ref,
+                        evidence_id=entry.fulltext_evidence_id,
+                        snapshot_id=snap_id,
+                        locator=passage.locator,
+                        excerpt_sha256=passage.passage_sha256,
+                        is_upload=False,
+                        document_id=None,
+                        page=passage.page,
+                    )
+                )
+            blocks.append(
+                render_fulltext_source_block(
+                    index=entry.index,
+                    source=source or {},
+                    ref=entry.ref,
+                    fulltext_evidence_id=entry.fulltext_evidence_id,
+                    passages=entry.passages,
+                    passage_tokens=entry_tokens,
+                )
+            )
+        elif entry.is_upload:
+            token = f"P{next_token_num}"
+            next_token_num += 1
+            passage_text = (
+                upload_texts.get(entry.evidence_id, "")
+                if upload_texts and entry.evidence_id
+                else ""
+            )
+            digest = entry.excerpt_sha256 or (
+                hashlib.sha256(passage_text.encode("utf-8")).hexdigest()
+                if passage_text
+                else None
+            )
+            snap_id = _resolve_snapshot_identity(
+                evidence_id=entry.evidence_id,
+                source_snapshots=source_snapshots,
+            )
+            bindings.append(
+                DisplayedPassageBinding(
+                    token=token,
+                    source_index=entry.index,
+                    passage_index=1,
+                    source_ref=entry.ref,
+                    evidence_id=entry.evidence_id,
+                    snapshot_id=snap_id,
+                    locator=entry.locator,
+                    excerpt_sha256=digest,
+                    is_upload=True,
+                    document_id=entry.document_id,
+                    page=None,
+                )
+            )
+            blocks.append(
+                _render_upload_source_block(entry, passage_text, passage_token=token)
+            )
+        else:
+            token = f"P{next_token_num}"
+            next_token_num += 1
+            snap_id = _resolve_snapshot_identity(
+                evidence_id=entry.evidence_id,
+                source_snapshots=source_snapshots,
+                artifact_prefix="snapshot-",
+            )
+            bindings.append(
+                DisplayedPassageBinding(
+                    token=token,
+                    source_index=entry.index,
+                    passage_index=1,
+                    source_ref=entry.ref,
+                    evidence_id=entry.evidence_id,
+                    snapshot_id=snap_id,
+                    locator=entry.locator,
+                    excerpt_sha256=entry.excerpt_sha256,
+                    is_upload=False,
+                    document_id=None,
+                    page=None,
+                )
+            )
+            blocks.append(_inject_passage_ref_line(entry.rendered_block, token))
+
+    return "\n\n".join(blocks), tuple(bindings)
 
 
 def render_selection_sources(
@@ -1002,6 +1207,11 @@ def _deduplicate_candidates(
     return groups
 
 
+def _budget_passage_token(index: int) -> str:
+    """Conservative passage token width matching v2 rendering (two-digit floor)."""
+    return f"P{max(index, 99)}"
+
+
 def _build_prompt_entry(
     *,
     index: int,
@@ -1010,6 +1220,7 @@ def _build_prompt_entry(
     query_ids: set[str],
     idf: Mapping[str, float],
     max_tokens: int,
+    include_passage_tokens: bool = False,
 ) -> PromptSourceEntry | None:
     ref = str(source["ref"])
     evidence_id = source.get("evidence_id")
@@ -1017,6 +1228,12 @@ def _build_prompt_entry(
     abstract = str(source.get("abstract") or "").strip()
     full_text = source_text(source)
     full_bytes = full_text.encode("utf-8") if full_text else b""
+    passage_token = _budget_passage_token(index) if include_passage_tokens else None
+
+    def _for_budget(block: str) -> str:
+        if passage_token is not None:
+            return _inject_passage_ref_line(block, passage_token)
+        return block
 
     full_locator = locate("bytes", 0, len(full_bytes)) if full_bytes else None
     full_digest = hashlib.sha256(full_bytes).hexdigest() if full_bytes else None
@@ -1029,7 +1246,7 @@ def _build_prompt_entry(
         digest=full_digest,
         excerpt=abstract,
     )
-    full_tokens = estimate_prompt_tokens(full_block)
+    full_tokens = estimate_prompt_tokens(_for_budget(full_block))
     if full_tokens <= max_tokens:
         return PromptSourceEntry(
             index=index,
@@ -1062,7 +1279,7 @@ def _build_prompt_entry(
         digest="0" * 64,
         excerpt="",
     )
-    overhead_tokens = estimate_prompt_tokens(skeleton)
+    overhead_tokens = estimate_prompt_tokens(_for_budget(skeleton))
     available_for_excerpt = max_tokens - overhead_tokens - 2
     if available_for_excerpt <= 0:
         return None
@@ -1095,7 +1312,7 @@ def _build_prompt_entry(
             digest=digest,
             excerpt=excerpt,
         )
-        block_tokens = estimate_prompt_tokens(block)
+        block_tokens = estimate_prompt_tokens(_for_budget(block))
         if block_tokens <= max_tokens:
             return PromptSourceEntry(
                 index=index,
@@ -1127,6 +1344,7 @@ def _build_upload_prompt_entry(
     source: Mapping[str, Any],
     upload_texts: Mapping[str, str] | None,
     max_tokens: int,
+    include_passage_tokens: bool = False,
 ) -> PromptSourceEntry | None:
     """Build a text-free upload ``PromptSourceEntry`` only if the passage fits whole."""
     ref = str(source["ref"])
@@ -1157,7 +1375,10 @@ def _build_upload_prompt_entry(
         is_upload=True,
         document_id=str(raw_doc_id) if raw_doc_id is not None else None,
     )
-    block = _render_upload_source_block(probe, passage_text)
+    passage_token = _budget_passage_token(index) if include_passage_tokens else None
+    block = _render_upload_source_block(
+        probe, passage_text, passage_token=passage_token
+    )
     full_tokens = estimate_prompt_tokens(block)
     if full_tokens > max_tokens:
         return None
@@ -1195,6 +1416,7 @@ def select_bounded_sources(
     output_reserve_tokens: int = 0,
     instruction_tokens: int = 0,
     upload_texts: Mapping[str, str] | None = None,
+    include_passage_tokens: bool = False,
 ) -> BoundedSelectionResult:
     """Filter, deduplicate, rank, and budget sources for grounded analysis."""
     recording = source_evidence or {}
@@ -1395,13 +1617,20 @@ def select_bounded_sources(
         )
 
     def _entry_rendered_for_budget(entry: PromptSourceEntry) -> str:
+        passage_token = (
+            _budget_passage_token(entry.index) if include_passage_tokens else None
+        )
         if entry.is_upload:
             passage_text = (
                 upload_texts.get(entry.evidence_id, "")
                 if upload_texts and entry.evidence_id
                 else ""
             )
-            return _render_upload_source_block(entry, passage_text)
+            return _render_upload_source_block(
+                entry, passage_text, passage_token=passage_token
+            )
+        if passage_token is not None:
+            return _inject_passage_ref_line(entry.rendered_block, passage_token)
         return entry.rendered_block
 
     if prompt_candidates and evidence_budget_tokens > 0:
@@ -1414,6 +1643,7 @@ def select_bounded_sources(
                     source=src,
                     upload_texts=upload_texts,
                     max_tokens=evidence_budget_tokens,
+                    include_passage_tokens=include_passage_tokens,
                 )
             else:
                 full_entry = _build_prompt_entry(
@@ -1423,6 +1653,7 @@ def select_bounded_sources(
                     query_ids=query_ids,
                     idf=idf,
                     max_tokens=evidence_budget_tokens,
+                    include_passage_tokens=include_passage_tokens,
                 )
             if full_entry is None or full_entry.truncated:
                 intact_entries = []
@@ -1456,6 +1687,7 @@ def select_bounded_sources(
                         source=src,
                         upload_texts=upload_texts,
                         max_tokens=target,
+                        include_passage_tokens=include_passage_tokens,
                     )
                     if entry is None:
                         _omit_ranked(src, SelectionReason.OMITTED_BUDGET)
@@ -1468,6 +1700,7 @@ def select_bounded_sources(
                         query_ids=query_ids,
                         idf=idf,
                         max_tokens=target,
+                        include_passage_tokens=include_passage_tokens,
                     )
                     if entry is None:
                         # Fall back to full remaining budget when one source needs more than a share.
@@ -1478,6 +1711,7 @@ def select_bounded_sources(
                             query_ids=query_ids,
                             idf=idf,
                             max_tokens=usable,
+                            include_passage_tokens=include_passage_tokens,
                         )
                     if entry is None:
                         _omit_ranked(src, SelectionReason.CONTEXT_BUDGET)
@@ -1562,7 +1796,15 @@ def select_bounded_sources(
         rendered_sources = ""
     else:
         rendered_sources = "\n\n".join(entry.rendered_block for entry in prompt_entries)
-        evidence_tokens_used = estimate_prompt_tokens(rendered_sources)
+        evidence_tokens_used = (
+            estimate_prompt_tokens(
+                "\n\n".join(
+                    _entry_rendered_for_budget(entry) for entry in prompt_entries
+                )
+            )
+            if include_passage_tokens
+            else estimate_prompt_tokens(rendered_sources)
+        )
 
     # Strip internal counters before exposing sources to downstream steps.
     clean_eligible = [

@@ -1,15 +1,7 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { ArrowLeft, Ban, FileClock, History, RotateCcw } from 'lucide-react';
 import { useNavigate, useParams } from 'react-router-dom';
-import {
-  useCancelRun,
-  useRun,
-  useRunArtifacts,
-  useRunEvaluations,
-  useRunEvents,
-  useRunEvidence,
-  useRunTasks,
-} from '@/api/runs';
+import { useCancelRun, useRun } from '@/api/runs';
 import {
   lifecycleSemantics,
   type Event,
@@ -30,6 +22,11 @@ import {
 } from '@/components/runs/format';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { useRunDetailSubresources } from './useRunDetailSubresources';
+import {
+  collectClaimEvidenceIntegrityIssues,
+  resolvePrimaryArtifactClaims,
+} from './runDetailClaimIntegrity';
 
 const modeLabel: Record<string, string> = {
   fixture: 'Fixture',
@@ -230,16 +227,20 @@ export function RunDetail() {
   const [cancelError, setCancelError] = useState<string | null>(null);
   const runState = resolveState(runQuery);
   const run = runQuery.data?.value ?? null;
-  const subresourceOptions = { runStatus: run?.status };
-  const tasksQuery = useRunTasks(id, subresourceOptions);
-  const eventsQuery = useRunEvents(id, subresourceOptions);
-  const evidenceQuery = useRunEvidence(id, subresourceOptions);
-  const evaluationsQuery = useRunEvaluations(id, subresourceOptions);
-  const awaitingPostTerminalEval =
-    run?.status === 'completed' && evaluationsQuery.data?.hasPendingEvaluations === true;
-  const artifactsQuery = useRunArtifacts(id, {
-    runStatus: run?.status,
-    keepPolling: awaitingPostTerminalEval,
+  const {
+    tasksQuery,
+    eventsQuery,
+    evaluationsQuery,
+    artifactsQuery,
+    evidenceQuery,
+    artifactIntegrityIssues,
+    rawPrimaryArtifact,
+    lifecycleAnnouncer,
+    retryArtifacts,
+  } = useRunDetailSubresources({
+    id,
+    run,
+    runPending: runQuery.isPending,
   });
 
   const tasksState = resolveState(tasksQuery);
@@ -247,53 +248,6 @@ export function RunDetail() {
   const evidenceState = resolveState(evidenceQuery);
   const artifactsState = resolveState(artifactsQuery);
   const evaluationsState = resolveState(evaluationsQuery);
-  const previousAwaitingPostTerminalEval = useRef(false);
-  const previousLifecycle = useRef<{
-    runId: string;
-    status: NonNullable<typeof run>['status'];
-  } | null>(null);
-  const lifecycleAnnouncer = useRef<HTMLParagraphElement>(null);
-
-  useEffect(() => {
-    if (previousAwaitingPostTerminalEval.current && !awaitingPostTerminalEval) {
-      void Promise.all([artifactsQuery.refetch(), evidenceQuery.refetch()]);
-    }
-    previousAwaitingPostTerminalEval.current = awaitingPostTerminalEval;
-  }, [artifactsQuery, awaitingPostTerminalEval, evidenceQuery]);
-
-  useEffect(() => {
-    if (!run) return;
-    const label = lifecycleSemantics[run.status].label;
-    const previous = previousLifecycle.current;
-    if (
-      previous?.runId === run.id &&
-      previous.status !== run.status
-    ) {
-      if (lifecycleAnnouncer.current) {
-        lifecycleAnnouncer.current.textContent = `Run status updated to ${label}.`;
-      }
-      if (
-        !lifecycleSemantics[previous.status].isTerminal &&
-        lifecycleSemantics[run.status].isTerminal
-      ) {
-        void Promise.all([
-          tasksQuery.refetch(),
-          eventsQuery.refetch(),
-          evidenceQuery.refetch(),
-          artifactsQuery.refetch(),
-          evaluationsQuery.refetch(),
-        ]);
-      }
-    }
-    previousLifecycle.current = { runId: run.id, status: run.status };
-  }, [
-    artifactsQuery,
-    evaluationsQuery,
-    eventsQuery,
-    evidenceQuery,
-    run,
-    tasksQuery,
-  ]);
 
   let overview: ReactNode;
   if (runState === 'loading') {
@@ -371,34 +325,11 @@ export function RunDetail() {
     );
   }
 
-  const artifactStateNotice = collectionState('Artifacts', artifactsState, artifactsQuery, () => void artifactsQuery.refetch());
+  const artifactStateNotice = collectionState('Artifacts', artifactsState, artifactsQuery, () => void retryArtifacts());
   const evidenceStateNotice = collectionState('Evidence', evidenceState, evidenceQuery, () => void evidenceQuery.refetch());
   const evaluationStateNotice = collectionState('Evaluations', evaluationsState, evaluationsQuery, () => void evaluationsQuery.refetch());
   const taskStateNotice = collectionState('Tasks', tasksState, tasksQuery, () => void tasksQuery.refetch());
   const eventStateNotice = collectionState('Events', eventsState, eventsQuery, () => void eventsQuery.refetch());
-  const artifactIntegrityIssues =
-    run === null
-      ? []
-      : (artifactsQuery.data?.items ?? [])
-          .filter(
-            (artifact) =>
-              artifact.runId !== run.id ||
-              (run.artifactReferencesReported && !run.artifactIds.includes(artifact.id)),
-          )
-          .map((artifact) => `Artifact ${artifact.id} is not owned and referenced by this run.`);
-  const ownedArtifacts =
-    run === null
-      ? []
-      : (artifactsQuery.data?.items ?? []).filter(
-          (artifact) =>
-            artifact.runId === run.id &&
-            (!run.artifactReferencesReported || run.artifactIds.includes(artifact.id)),
-        );
-  const rawPrimaryArtifact =
-    ownedArtifacts.find((artifact) => artifact.type === 'research_report') ??
-    ownedArtifacts.find((artifact) => artifact.claims.length > 0 || artifact.content !== null) ??
-    ownedArtifacts[0] ??
-    null;
   const liveClaimsForPrimaryArtifact =
     rawPrimaryArtifact !== null
       ? (evaluationsQuery.data?.claimSupports ?? []).filter(
@@ -410,38 +341,36 @@ export function RunDetail() {
     liveClaimsForPrimaryArtifact.length > 0 &&
     (rawPrimaryArtifact.claims.length === 0 ||
       evaluationsQuery.dataUpdatedAt >= artifactsQuery.dataUpdatedAt);
-  const mergedPrimaryClaims = shouldOverlayLiveClaims
-    ? (() => {
-        const liveById = new Map(
-          liveClaimsForPrimaryArtifact.map((claim) => [claim.claimId, claim]),
-        );
-        const updated = rawPrimaryArtifact.claims.map(
-          (claim) => liveById.get(claim.claimId) ?? claim,
-        );
-        const existingIds = new Set(rawPrimaryArtifact.claims.map((claim) => claim.claimId));
-        const appended = liveClaimsForPrimaryArtifact.filter(
-          (claim) => !existingIds.has(claim.claimId),
-        );
-        return [...updated, ...appended];
-      })()
-    : (rawPrimaryArtifact?.claims ?? []);
-  const primaryArtifact =
-    rawPrimaryArtifact !== null && shouldOverlayLiveClaims
-      ? {
-          ...rawPrimaryArtifact,
-          claims: mergedPrimaryClaims,
-          evidenceIds: Array.from(
-            new Set([
-              ...rawPrimaryArtifact.evidenceIds,
-              ...mergedPrimaryClaims.flatMap((claim) => claim.evidenceIds),
-            ]),
-          ),
-        }
-      : rawPrimaryArtifact;
+  const { claims: mergedPrimaryClaims, unmatchedClaimIssues } = resolvePrimaryArtifactClaims(
+    rawPrimaryArtifact,
+    liveClaimsForPrimaryArtifact,
+    shouldOverlayLiveClaims,
+  );
+  const shouldRewritePrimaryArtifact =
+    rawPrimaryArtifact !== null &&
+    (shouldOverlayLiveClaims || unmatchedClaimIssues.length > 0);
+  const primaryArtifact = shouldRewritePrimaryArtifact
+    ? {
+        ...rawPrimaryArtifact,
+        claims: mergedPrimaryClaims,
+        evidenceIds: Array.from(
+          new Set([
+            ...rawPrimaryArtifact.evidenceIds,
+            ...mergedPrimaryClaims.flatMap((claim) => claim.evidenceIds),
+          ]),
+        ),
+      }
+    : rawPrimaryArtifact;
   const referencedEvidenceIds = new Set([
     ...(primaryArtifact?.evidenceIds ?? []),
     ...(primaryArtifact?.claims.flatMap((claim) => claim.evidenceIds) ?? []),
+    ...(primaryArtifact?.reportView?.findings.flatMap((finding) =>
+      finding.citations
+        .map((citation) => citation.evidenceId)
+        .filter((value): value is string => value !== null),
+    ) ?? []),
   ]);
+  const allowUncitedRunEvidence = primaryArtifact?.reportMode === 'v2';
   const evidenceIntegrityIssues =
     run === null
       ? []
@@ -450,7 +379,9 @@ export function RunDetail() {
             (item) =>
               item.runId !== run.id ||
               (run.evidenceReferencesReported && !run.evidenceIds.includes(item.id)) ||
-              (primaryArtifact !== null && !referencedEvidenceIds.has(item.id)),
+              (!allowUncitedRunEvidence &&
+                primaryArtifact !== null &&
+                !referencedEvidenceIds.has(item.id)),
           )
           .map((item) => `Evidence ${item.id} is not owned by this run or referenced by the artifact.`);
   const evidenceTruncated = evidenceQuery.data?.hasMore === true;
@@ -460,56 +391,20 @@ export function RunDetail() {
       run !== null &&
       item.runId === run.id &&
       (!run.evidenceReferencesReported || run.evidenceIds.includes(item.id)) &&
-      (primaryArtifact === null || referencedEvidenceIds.has(item.id)),
+      (allowUncitedRunEvidence ||
+        primaryArtifact === null ||
+        referencedEvidenceIds.has(item.id)),
   );
   const inspectableEvidenceIds = new Set(inspectableEvidence.map((item) => item.id));
   const inspectableEvidenceById = new Map(inspectableEvidence.map((item) => [item.id, item]));
-  const claimEvidenceIntegrityIssues =
-    !['ready', 'partial', 'empty'].includes(evidenceState) || primaryArtifact === null
-      ? []
-      : primaryArtifact.claims.flatMap((claim) => {
-          if (claim.status !== 'supported' && claim.status !== 'partially-supported') {
-            return [];
-          }
-          const hasUsableEvidence = claim.evidenceIds.some((evidenceId) => {
-            const evidence = inspectableEvidenceById.get(evidenceId);
-            return (
-              evidence !== undefined &&
-              (evidence.availability === 'available' ||
-                evidence.availability === 'partial') &&
-              evidence.excerpt !== null
-            );
-          });
-          if (claim.status === 'partially-supported' && hasUsableEvidence) {
-            return [];
-          }
-          return claim.evidenceIds.flatMap((evidenceId) => {
-            const evidence = inspectableEvidenceById.get(evidenceId);
-            if (!inspectableEvidenceIds.has(evidenceId)) {
-              if (evidenceTruncated && !loadedEvidenceIds.has(evidenceId)) {
-                return [];
-              }
-              return [
-                `Claim ${claim.claimId} references missing evidence ${evidenceId}; its reported support cannot be independently verified.`,
-              ];
-            }
-            if (
-              evidence !== undefined &&
-              evidence.availability !== 'available' &&
-              evidence.availability !== 'partial'
-            ) {
-              return [
-                `Claim ${claim.claimId} references evidence ${evidenceId}, but its availability is ${evidence.availability}; reported support cannot be independently verified.`,
-              ];
-            }
-            if (evidence?.excerpt === null) {
-              return [
-                `Claim ${claim.claimId} references evidence ${evidenceId}, but no exact excerpt is available; reported support cannot be independently verified.`,
-              ];
-            }
-            return [];
-          });
-        });
+  const claimEvidenceIntegrityIssues = collectClaimEvidenceIntegrityIssues({
+    run,
+    primaryArtifact,
+    evidenceState,
+    evidenceTruncated,
+    loadedEvidenceIds,
+    inspectableEvidenceById,
+  });
   const taskIntegrityIssues =
     run === null
       ? []
@@ -617,15 +512,22 @@ export function RunDetail() {
             />
           ) : null}
           {evidenceState === 'partial' ? <IssuesBanner heading="Some evidence fields could not be interpreted." issues={evidenceQuery.data?.presentation.issues ?? []} className="mb-4" /> : null}
-          <IssuesBanner heading="Some evidence records failed run-integrity checks." issues={[...evidenceIntegrityIssues, ...claimEvidenceIntegrityIssues]} className="mb-4" />
+          <IssuesBanner heading="Some evidence records failed run-integrity checks." issues={[...evidenceIntegrityIssues, ...unmatchedClaimIssues, ...claimEvidenceIntegrityIssues]} className="mb-4" />
           {primaryArtifact || inspectableEvidence.length > 0 ? (
             <RunArtifactInspector
-              key={`${id}:${primaryArtifact?.id ?? 'evidence-only'}:${inspectorEvidenceIdentity}`}
+              key={
+                allowUncitedRunEvidence
+                  ? `${id}:${primaryArtifact?.id ?? 'v2'}`
+                  : `${id}:${primaryArtifact?.id ?? 'evidence-only'}:${inspectorEvidenceIdentity}`
+              }
+              runId={run?.id ?? id}
               artifact={primaryArtifact}
               evidence={inspectableEvidence}
               evidenceState={evidenceState}
               evidenceTruncated={evidenceTruncated}
               fixtureMode={run?.mode === 'fixture'}
+              runEvidenceReferencesReported={run?.evidenceReferencesReported ?? false}
+              runOwnedEvidenceIds={run?.evidenceIds ?? []}
             />
           ) : null}
         </section>

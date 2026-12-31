@@ -56,6 +56,7 @@ from src.models.db.evidence import AgentEvidence
 from src.models.db.generated_report import GeneratedReport, ReportFormat
 from src.models.db.research_project import ProjectStatus, ResearchProject
 from src.models.db.research_result import ResearchResult
+from src.models.db.run_config_snapshot import AgentRunConfigSnapshot
 from src.models.db.run_lifecycle import AgentRun
 from src.models.db.tool_invocation import AgentToolInvocation
 from src.models.report import (
@@ -92,6 +93,7 @@ async def run_db():
             Base.metadata.create_all,
             tables=[
                 AgentRun.__table__,
+                Base.metadata.tables[AgentRunConfigSnapshot.__tablename__],
                 AgentArtifact.__table__,
                 AgentToolInvocation.__table__,
                 AgentEvidence.__table__,
@@ -1645,3 +1647,73 @@ async def test_direct_report_generator_refuses_unbound_run_id_with_supplied_cita
     assert not (tmp_path / "direct_run_id" / resp.report_id).exists()
     with pytest.raises(ReportGenerationError, match="run"):
         await generator._extract_input_data(req)
+
+
+@pytest.mark.asyncio
+async def test_run_bound_process_citations_dedups_and_preserves_source_without_duplicate_doi(
+    tmp_path: Path,
+) -> None:
+    """Run-bound references deduplicate identical refs, preserve source_uri, and never duplicate DOIs."""
+    gen_settings = ReportSettings(
+        report_storage_path=str(tmp_path / "dedup_refs"),
+        template_path="src/templates/reports",
+    )
+    generator = ReportGenerator(gen_settings)
+    report = Report(
+        id="dedup-report",
+        title="Dedup Report",
+        query="surface codes",
+        abstract=None,
+        executive_summary=None,
+    )
+    bound_entry = {
+        "citation_id": "cit-1",
+        "evidence_id": "ev-1",
+        "authors": ["FixtureAuthor"],
+        "year": "2020",
+        "doi": "10.1000/from-fixture",
+        "in_text": "(FixtureAuthor, 2020) https://doi.org/10.1000/from-fixture",
+        "source_uri": "https://example.org/paper",
+    }
+    same_doi_source_entry = {
+        "citation_id": "cit-2",
+        "evidence_id": "ev-2",
+        "authors": ["SecondAuthor"],
+        "year": "2021",
+        "doi": "10.1000/only-doi",
+        "in_text": "(SecondAuthor, 2021) https://doi.org/10.1000/only-doi",
+        "source_uri": "https://doi.org/10.1000/only-doi",
+    }
+    no_doi_entry = {
+        "citation_id": "cit-3",
+        "evidence_id": "ev-3",
+        "authors": ["ThirdAuthor"],
+        "year": "2022",
+        "doi": None,
+        "in_text": "(ThirdAuthor, 2022)",
+        "source_uri": "https://example.org/preprint",
+    }
+    await generator._process_citations(
+        report,
+        {
+            "citation_binding": "run_bound",
+            "bound_citations": [
+                bound_entry,
+                {**bound_entry, "citation_id": "cit-1-dup"},
+                same_doi_source_entry,
+                no_doi_entry,
+            ],
+        },
+    )
+
+    assert len(report.citations) == 3
+    assert report.citations[0].rendered == (
+        "(FixtureAuthor, 2020) https://doi.org/10.1000/from-fixture "
+        "https://example.org/paper"
+    )
+    assert report.citations[1].rendered == (
+        "(SecondAuthor, 2021) https://doi.org/10.1000/only-doi"
+    )
+    assert report.citations[2].rendered == (
+        "(ThirdAuthor, 2022) https://example.org/preprint"
+    )

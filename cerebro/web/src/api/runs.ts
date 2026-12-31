@@ -150,9 +150,65 @@ export interface RunListFilters {
   cursor?: string;
 }
 
+export interface ReportCitationHandle {
+  handle: string;
+  evidenceId: string | null;
+  sourceRef: string;
+  resolvable: boolean;
+}
+
+export interface ReportUnresolvedRef {
+  ref: string;
+  reason: string;
+}
+
+export interface ReportFinding {
+  findingId: string;
+  ordinal: number;
+  text: string;
+  proseSpan: readonly [number, number];
+  claimIds: readonly string[];
+  citations: readonly ReportCitationHandle[];
+  unresolvedRefs: readonly ReportUnresolvedRef[];
+}
+
+export interface ResearchReportView {
+  reportVersion: 'v2';
+  inventoryVersion: string;
+  proseSha256: string;
+  displayText: string;
+  findings: readonly ReportFinding[];
+}
+
+export type ReportRenderMode = 'legacy' | 'v2' | 'unavailable';
+
+export interface RunArtifact extends Artifact {
+  reportMode: ReportRenderMode;
+  reportStatus: string | null;
+  reportUnavailableReason: string | null;
+  reportView: ResearchReportView | null;
+}
+
+export interface ArtifactCollectionContract extends CollectionContract<RunArtifact> {
+  confirmedTerminal?: boolean;
+}
+
+export interface CitedPassageExcerptResult {
+  status: 'available' | 'unavailable';
+  evidenceId: string;
+  runId: string;
+  locator: string | null;
+  contentSha256: string | null;
+  excerpt: string | null;
+  citationHandle: string;
+  excerptSha256: string | null;
+}
+
 export interface RunSubresourceOptions {
   runStatus?: LifecycleState;
   keepPolling?: boolean;
+  enabled?: boolean;
+  skipExcerptHydration?: boolean;
 }
 
 export const runKeys = {
@@ -171,6 +227,7 @@ const ACTIVE_POLL_INTERVAL_MS = 2_000;
 export const UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS = 30_000;
 export const UPLOAD_EVIDENCE_FRESHNESS_TTL_MS = UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS * 2;
 export const EXCERPT_REQUEST_TIMEOUT_MS = 15_000;
+export const CITATION_EXCERPT_TTL_MS = 30_000;
 export const EVIDENCE_PAGE_REQUEST_TIMEOUT_MS = 45_000;
 const UPLOAD_CLOCK_DIVERGENCE_TOLERANCE_MS = 1_000;
 const UPLOAD_EVIDENCE_WAKE_CHECK_INTERVAL_MS = 1_000;
@@ -555,6 +612,7 @@ export interface UploadEvidenceWatermark {
 }
 
 export interface EvidenceCollectionContract extends CollectionContract<Evidence> {
+  excerptHydrationSkipped?: boolean;
   hasRetryableExcerptErrors?: boolean;
   retryableUploadEvidenceIds?: readonly string[];
   uploadExcerptReceivedAt?: Readonly<Record<string, number>>;
@@ -652,7 +710,313 @@ function parseArtifactValidation(value: unknown): {
   return { state: aliases[normalized] ?? 'unknown', raw: aliases[normalized] ? null : value };
 }
 
-export function adaptArtifact(value: unknown): ResourceContract<Artifact> {
+function contentDeclaresReportVersion(content: unknown): boolean {
+  if (!isRecord(content)) return false;
+  if ('report_version' in content) return true;
+  return Object.values(content).some((child) => isRecord(child) && 'report_version' in child);
+}
+
+function adaptReportCitationHandle(value: unknown): ReportCitationHandle | null {
+  if (!isRecord(value)) return null;
+  const handle = readString(value, 'handle');
+  const sourceRef = readString(value, 'source_ref');
+  const resolvable = value.resolvable;
+  if (handle === null || sourceRef === null || typeof resolvable !== 'boolean') return null;
+  let evidenceId: string | null = null;
+  if (value.evidence_id !== undefined && value.evidence_id !== null) {
+    evidenceId = readString(value, 'evidence_id');
+    if (evidenceId === null) return null;
+  }
+  if (resolvable && evidenceId === null) return null;
+  return { handle, evidenceId, sourceRef, resolvable };
+}
+
+function adaptReportUnresolvedRef(value: unknown): ReportUnresolvedRef | null {
+  if (!isRecord(value)) return null;
+  const ref = readString(value, 'ref');
+  const reason = readString(value, 'reason');
+  if (ref === null || reason === null) return null;
+  return { ref, reason };
+}
+
+const FINDING_SEPARATOR = '\n\n';
+const FINDING_SEPARATOR_CODE_POINTS = FINDING_SEPARATOR.length;
+
+function parseProseSpan(raw: unknown, maxCodePoints: number): readonly [number, number] | null {
+  if (!Array.isArray(raw) || raw.length !== 2) return null;
+  const [start, end] = raw as unknown[];
+  if (!Number.isInteger(start) || !Number.isInteger(end)) return null;
+  const startOffset = start as number;
+  const endOffset = end as number;
+  if (startOffset < 0 || endOffset <= startOffset || endOffset > maxCodePoints) return null;
+  return [startOffset, endOffset];
+}
+
+function hasExactFindingSpans(findings: readonly ReportFinding[], displayText: string): boolean {
+  if (findings.length === 0) return displayText === '';
+  if (findings.map((finding) => finding.text).join(FINDING_SEPARATOR) !== displayText) {
+    return false;
+  }
+  let cursor = 0;
+  for (const {
+    proseSpan: [start, end],
+    text,
+  } of findings) {
+    const expectedEnd = cursor + Array.from(text).length;
+    if (start !== cursor || end !== expectedEnd) return false;
+    cursor = expectedEnd + FINDING_SEPARATOR_CODE_POINTS;
+  }
+  return true;
+}
+
+function parseReportFindings(rawFindings: unknown, displayText: string): ReportFinding[] | null {
+  const displayCodePointLength = Array.from(displayText).length;
+  const findings = parseMappedArray(rawFindings, (entry) =>
+    adaptReportFinding(entry, displayCodePointLength),
+  );
+  if (findings === null || !hasExactFindingSpans(findings, displayText)) {
+    return null;
+  }
+  return findings;
+}
+
+function parseMappedArray<T>(
+  raw: unknown,
+  mapper: (entry: unknown) => T | null,
+): T[] | null {
+  if (!Array.isArray(raw)) return null;
+  const out: T[] = [];
+  for (const entry of raw) {
+    const adapted = mapper(entry);
+    if (adapted === null) return null;
+    out.push(adapted);
+  }
+  return out;
+}
+
+function parseNonEmptyString(entry: unknown): string | null {
+  return typeof entry === 'string' && entry.trim().length > 0 ? entry : null;
+}
+
+function adaptReportFinding(value: unknown, displayTextLength: number): ReportFinding | null {
+  if (!isRecord(value)) return null;
+  const findingId = readString(value, 'finding_id');
+  const text = readString(value, 'text');
+  const ordinal = value.ordinal;
+  if (findingId === null || text === null) return null;
+  if (typeof ordinal !== 'number' || !Number.isInteger(ordinal) || ordinal < 0) return null;
+  const proseSpan = parseProseSpan(value.prose_span, displayTextLength);
+  const claimIds = parseMappedArray(value.claim_ids, parseNonEmptyString);
+  const citations = parseMappedArray(value.citations, adaptReportCitationHandle);
+  const unresolvedRefs =
+    value.unresolved_refs === undefined
+      ? []
+      : parseMappedArray(value.unresolved_refs, adaptReportUnresolvedRef);
+  if (proseSpan === null || claimIds === null || citations === null || unresolvedRefs === null) {
+    return null;
+  }
+  return { findingId, ordinal, text, proseSpan, claimIds, citations, unresolvedRefs };
+}
+
+const SUPPORTED_REPORT_INVENTORY_VERSION = 'material-claim:1.0';
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+function isValidSha256(value: string | null): value is string {
+  return value !== null && SHA256_HEX_RE.test(value);
+}
+
+function adaptResearchReportView(
+  value: unknown,
+): { view: ResearchReportView | null; reason: string | null } {
+  if (!isRecord(value)) {
+    return { view: null, reason: 'Report view payload is missing or not an object.' };
+  }
+  const reportVersion = readString(value, 'report_version');
+  if (reportVersion !== 'v2') {
+    const reason =
+      reportVersion === null
+        ? 'Report view version is missing.'
+        : `Unsupported report version "${reportVersion}".`;
+    return { view: null, reason };
+  }
+  const inventoryVersion = readString(value, 'inventory_version');
+  if (inventoryVersion !== SUPPORTED_REPORT_INVENTORY_VERSION) {
+    const reason =
+      inventoryVersion === null
+        ? 'Report view inventory version is missing.'
+        : `Unsupported report inventory version "${inventoryVersion}".`;
+    return { view: null, reason };
+  }
+  const proseSha256 = readString(value, 'prose_sha256');
+  const displayText = typeof value.display_text === 'string' ? value.display_text : null;
+  if (!isValidSha256(proseSha256) || displayText === null) {
+    return { view: null, reason: 'Report view metadata is incomplete or malformed.' };
+  }
+  const findings = parseReportFindings(value.findings, displayText);
+  if (findings === null) {
+    return { view: null, reason: 'One or more report findings are malformed.' };
+  }
+  return {
+    view: { reportVersion: 'v2', inventoryVersion, proseSha256, displayText, findings },
+    reason: null,
+  };
+}
+
+interface ArtifactReportResolution {
+  reportMode: ReportRenderMode;
+  reportStatus: string | null;
+  reportUnavailableReason: string | null;
+  reportView: ResearchReportView | null;
+  issue: string | null;
+}
+
+function readRawReportStatus(value: Record<string, unknown>): string | null {
+  if (value.report_status === undefined || value.report_status === null) return null;
+  return typeof value.report_status === 'string'
+    ? value.report_status
+    : String(value.report_status);
+}
+
+function unavailableReportResolution(
+  reportStatus: string | null,
+  reason: string,
+  issue: string | null = reason,
+): ArtifactReportResolution {
+  return {
+    reportMode: 'unavailable',
+    reportStatus,
+    reportUnavailableReason: reason,
+    reportView: null,
+    issue,
+  };
+}
+
+interface ResolveV2ReportViewParams {
+  rawView: unknown;
+  reportStatus: string | null;
+  fallbackReason: string;
+  artifactContentSha256: string | null;
+}
+
+function resolveV2ReportView({
+  rawView,
+  reportStatus,
+  fallbackReason,
+  artifactContentSha256,
+}: ResolveV2ReportViewParams): ArtifactReportResolution {
+  if (!isValidSha256(artifactContentSha256)) {
+    return unavailableReportResolution(
+      reportStatus,
+      'Artifact content digest is missing or malformed.',
+    );
+  }
+  const adapted = adaptResearchReportView(rawView);
+  if (adapted.view !== null) {
+    return {
+      reportMode: 'v2',
+      reportStatus,
+      reportUnavailableReason: null,
+      reportView: adapted.view,
+      issue: null,
+    };
+  }
+  return unavailableReportResolution(reportStatus, adapted.reason ?? fallbackReason);
+}
+
+function resolveUnmarkedReportView(
+  value: Record<string, unknown>,
+  unavailableReason: string | null,
+  hasReportView: boolean,
+): ArtifactReportResolution {
+  if (hasReportView) {
+    return resolveV2ReportView({
+      rawView: value.report_view,
+      reportStatus: null,
+      fallbackReason: 'Report view is invalid.',
+      artifactContentSha256: readString(value, 'content_sha256'),
+    });
+  }
+  if (contentDeclaresReportVersion(value.content) || unavailableReason !== null) {
+    const reason = unavailableReason ?? 'Versioned report payload lacks a verified report view.';
+    return unavailableReportResolution(null, reason);
+  }
+  return {
+    reportMode: 'legacy',
+    reportStatus: null,
+    reportUnavailableReason: null,
+    reportView: null,
+    issue: null,
+  };
+}
+
+function resolveArtifactReportView(value: Record<string, unknown>): ArtifactReportResolution {
+  const rawStatus = readRawReportStatus(value);
+  const unavailableReason = readString(value, 'report_unavailable_reason');
+  const hasReportView = value.report_view !== undefined && value.report_view !== null;
+  if (rawStatus === 'v2') {
+    return resolveV2ReportView({
+      rawView: value.report_view,
+      reportStatus: 'v2',
+      fallbackReason: 'Verified v2 report view is invalid.',
+      artifactContentSha256: readString(value, 'content_sha256'),
+    });
+  }
+  if (rawStatus === 'unavailable') {
+    return unavailableReportResolution(
+      'unavailable',
+      unavailableReason ?? 'Report view is unavailable.',
+      null,
+    );
+  }
+  if (rawStatus === 'legacy') {
+    if (hasReportView || contentDeclaresReportVersion(value.content) || unavailableReason !== null) {
+      return unavailableReportResolution('legacy', 'Contradictory legacy report metadata.');
+    }
+    return {
+      reportMode: 'legacy',
+      reportStatus: 'legacy',
+      reportUnavailableReason: null,
+      reportView: null,
+      issue: null,
+    };
+  }
+  if (rawStatus !== null) {
+    return unavailableReportResolution(rawStatus, `Unsupported report status "${rawStatus}".`);
+  }
+  return resolveUnmarkedReportView(value, unavailableReason, hasReportView);
+}
+
+function resolveArtifactValidation(value: Record<string, unknown>, issues: string[]): {
+  state: ArtifactValidationState;
+  raw: string | null;
+} {
+  const rawValidation = value.validation_status ?? value.validation;
+  const validation =
+    rawValidation === undefined && value.status === 'final'
+      ? { state: 'valid' as ArtifactValidationState, raw: null }
+      : parseArtifactValidation(rawValidation);
+  if (validation.state === 'unknown') {
+    issues.push(unknownStateIssue('artifact validation', validation.raw));
+  }
+  return validation;
+}
+
+function adaptArtifactClaims(value: Record<string, unknown>, issues: string[]): ClaimSupport[] {
+  if (value.claims !== undefined && !Array.isArray(value.claims)) {
+    issues.push('claims is not an array.');
+    return [];
+  }
+  const rawClaims = Array.isArray(value.claims) ? value.claims : [];
+  const claims: ClaimSupport[] = [];
+  rawClaims.forEach((claim, index) => {
+    const adapted = adaptClaimSupport(claim);
+    if (adapted.value !== null) claims.push(adapted.value);
+    adapted.presentation.issues.forEach((issue) => issues.push(`Claim ${index + 1}: ${issue}`));
+  });
+  return claims;
+}
+
+export function adaptArtifact(value: unknown): ResourceContract<RunArtifact> {
   if (!isRecord(value)) {
     return {
       value: null,
@@ -671,26 +1035,10 @@ export function adaptArtifact(value: unknown): ResourceContract<Artifact> {
     return { value: null, presentation: presentation.malformed(required.issues) };
   }
   const issues: string[] = [];
-  const rawValidation = value.validation_status ?? value.validation;
-  const validation =
-    rawValidation !== undefined
-      ? parseArtifactValidation(rawValidation)
-      : value.status === 'final'
-        ? { state: 'valid' as ArtifactValidationState, raw: null }
-        : parseArtifactValidation(rawValidation);
-  if (validation.state === 'unknown') {
-    issues.push(unknownStateIssue('artifact validation', validation.raw));
-  }
-  const rawClaims = Array.isArray(value.claims) ? value.claims : [];
-  if (value.claims !== undefined && !Array.isArray(value.claims)) {
-    issues.push('claims is not an array.');
-  }
-  const claims: ClaimSupport[] = [];
-  rawClaims.forEach((claim, index) => {
-    const adapted = adaptClaimSupport(claim);
-    if (adapted.value !== null) claims.push(adapted.value);
-    adapted.presentation.issues.forEach((issue) => issues.push(`Claim ${index + 1}: ${issue}`));
-  });
+  const validation = resolveArtifactValidation(value, issues);
+  const claims = adaptArtifactClaims(value, issues);
+  const report = resolveArtifactReportView(value);
+  if (report.issue !== null) issues.push(report.issue);
   return {
     value: {
       id: required.values.artifact_id,
@@ -699,8 +1047,7 @@ export function adaptArtifact(value: unknown): ResourceContract<Artifact> {
       schemaVersion: required.values.schema_version,
       workflowId: required.values.workflow_id,
       workflowVersion: required.values.workflow_version,
-      generatingTaskId:
-        readString(value, 'generating_task_id') ?? readString(value, 'task_id'),
+      generatingTaskId: readString(value, 'generating_task_id') ?? readString(value, 'task_id'),
       generatingPhase: readString(value, 'generating_phase'),
       createdAt: optionalTimestamp(value, 'created_at'),
       contentHash: readString(value, 'content_hash') ?? readString(value, 'content_sha256'),
@@ -709,12 +1056,16 @@ export function adaptArtifact(value: unknown): ResourceContract<Artifact> {
       rawValidation: validation.raw,
       content: value.content ?? null,
       claims,
+      reportMode: report.reportMode,
+      reportStatus: report.reportStatus,
+      reportUnavailableReason: report.reportUnavailableReason,
+      reportView: report.reportView,
     },
     presentation: presentation.ready(issues),
   };
 }
 
-export function adaptArtifactCollection(value: unknown): CollectionContract<Artifact> {
+export function adaptArtifactCollection(value: unknown): CollectionContract<RunArtifact> {
   return adaptCollection(value, ['items', 'artifacts', 'results'], 'Artifacts', adaptArtifact);
 }
 
@@ -1275,6 +1626,92 @@ function handleExcerptFetchError(
     ...(retryable ? { retryAt: errorClock.monotonicMs, wallRetryAt: errorClock.wallMs } : {}),
     dispatchSequence: context.dispatchSequence,
   };
+}
+
+function unavailableCitedExcerpt(
+  runId: string,
+  evidenceId: string,
+  citationHandle: string,
+): CitedPassageExcerptResult {
+  return {
+    status: 'unavailable',
+    evidenceId,
+    runId,
+    locator: null,
+    contentSha256: null,
+    excerpt: null,
+    citationHandle,
+    excerptSha256: null,
+  };
+}
+
+function parseCitedPassageResponse(
+  data: unknown,
+  expected: { runId: string; evidenceId: string; citationHandle: string },
+): CitedPassageExcerptResult {
+  const unavailable = unavailableCitedExcerpt(
+    expected.runId,
+    expected.evidenceId,
+    expected.citationHandle,
+  );
+  if (!isRecord(data)) return unavailable;
+  const returnedRunId = readString(data, 'run_id');
+  const returnedEvidenceId = readString(data, 'evidence_id');
+  const returnedHandle = readString(data, 'citation_handle');
+  const availability = readString(data, 'availability');
+  const excerpt =
+    typeof data.excerpt === 'string' && data.excerpt.length > 0 ? data.excerpt : null;
+  const contentSha256 = readString(data, 'content_sha256');
+  const excerptSha256 = readString(data, 'excerpt_sha256');
+  if (
+    returnedRunId !== expected.runId ||
+    returnedEvidenceId !== expected.evidenceId ||
+    returnedHandle !== expected.citationHandle ||
+    availability !== 'available' ||
+    excerpt === null ||
+    !isValidSha256(contentSha256) ||
+    !isValidSha256(excerptSha256)
+  ) {
+    return unavailable;
+  }
+  return {
+    status: 'available',
+    evidenceId: returnedEvidenceId,
+    runId: returnedRunId,
+    locator: readString(data, 'locator'),
+    contentSha256,
+    excerpt,
+    citationHandle: returnedHandle,
+    excerptSha256,
+  };
+}
+
+export async function fetchCitedPassageExcerpt(params: {
+  runId: string;
+  evidenceId: string;
+  citationHandle: string;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}): Promise<CitedPassageExcerptResult> {
+  const { runId, evidenceId, citationHandle, signal, timeoutMs = CITATION_EXCERPT_TTL_MS } = params;
+  if (signal?.aborted) throw abortErrorForSignal(signal);
+  const timeout = createRequestTimeout(signal, timeoutMs);
+  try {
+    const { data } = await apiClient.get<unknown>(
+      `/runs/${encodeURIComponent(runId)}/evidence/${encodeURIComponent(evidenceId)}/excerpt`,
+      {
+        params: { citation_handle: citationHandle },
+        handleErrorLocally: true,
+        signal: timeout.signal,
+      },
+    );
+    return parseCitedPassageResponse(data, { runId, evidenceId, citationHandle });
+  } catch (error) {
+    if (signal?.aborted && !timeout.didTimeout()) throw error;
+    return unavailableCitedExcerpt(runId, evidenceId, citationHandle);
+  } finally {
+    timeout.dispose();
+  }
 }
 
 async function fetchEvidenceExcerpt(
@@ -2356,6 +2793,7 @@ interface EvidencePageProcessingContext {
   incrementPending: () => void;
   decrementPending: () => void;
   publish?: (update: UploadEvidenceUpdate) => void;
+  skipExcerptHydration?: boolean;
 }
 
 function buildCachedTerminalPurgedEntry(
@@ -2431,6 +2869,33 @@ function recordSyncPageEntry(
   }
 }
 
+function resolveMetadataAvailability(item: Record<string, unknown>): string | undefined {
+  const sourceStatus = readString(item, 'source_status');
+  if (sourceStatus === 'source_purged') return 'unavailable';
+  const hasExplicitAvailability =
+    readString(item, 'availability') !== null ||
+    readString(item, 'availability_status') !== null;
+  if (hasExplicitAvailability) return undefined;
+  return sourceStatus ?? undefined;
+}
+
+function enrichMetadataOnlyEvidenceEntry(entry: PagedEvidenceEntry): EnrichedEvidenceEntry {
+  const { item, pageClock, pageDispatchSequence } = entry;
+  if (!isRecord(item)) return { item, retryable: false };
+  const mappedAvailability = resolveMetadataAvailability(item);
+  const nextItem: Record<string, unknown> = {
+    ...item,
+    ...(mappedAvailability === undefined ? {} : { availability: mappedAvailability }),
+    excerpt: null,
+  };
+  return {
+    item: nextItem,
+    retryable: false,
+    dispatchedAt: pageClock.monotonicMs,
+    dispatchSequence: pageDispatchSequence,
+  };
+}
+
 function processEvidencePageItems(
   items: readonly unknown[],
   context: EvidencePageProcessingContext,
@@ -2445,6 +2910,12 @@ function processEvidencePageItems(
       pageDispatchSequence,
     };
     const index = results.length;
+    if (context.skipExcerptHydration) {
+      const metadataResult = enrichMetadataOnlyEvidenceEntry(entry);
+      results.push(metadataResult);
+      resolvedByIndex.set(index, metadataResult);
+      continue;
+    }
     const cachedPurgedResult = buildCachedTerminalPurgedEntry(
       runId,
       entry,
@@ -2482,6 +2953,7 @@ function buildEvidenceCollectionResult(
   lastData: Record<string, unknown>,
   results: readonly (EnrichedEvidenceEntry | undefined)[],
   observedWatermarks?: ReadonlyMap<string, UploadEvidenceWatermark>,
+  skipExcerptHydration?: boolean,
 ): EvidenceCollectionContract {
   const resolvedResults = results.filter(
     (result): result is EnrichedEvidenceEntry => result !== undefined,
@@ -2490,6 +2962,9 @@ function buildEvidenceCollectionResult(
     ...lastData,
     items: resolvedResults.map((result) => result.item),
   });
+  if (skipExcerptHydration) {
+    return { ...adapted, excerptHydrationSkipped: true };
+  }
   const uploadMeta = collectUploadMetadata(resolvedResults, observedWatermarks);
   const withMetadata: EvidenceCollectionContract = {
     ...adapted,
@@ -2608,6 +3083,7 @@ async function collectEvidencePages(state: EvidencePaginationState): Promise<Pag
 export interface FetchRunEvidenceOptions {
   onUploadUpdate?: (update: UploadEvidenceUpdate) => void;
   cachedEvidence?: EvidenceCollectionContract;
+  skipExcerptHydration?: boolean;
 }
 
 function normalizeEvidenceFetchOptions(
@@ -2635,7 +3111,12 @@ async function settleCompletedEvidenceRun(
   state.retries.cleanup();
   if (state.signal?.aborted) throw abortErrorForSignal(state.signal);
   const merged = state.results.map((result, index) => state.resolvedByIndex.get(index) ?? result);
-  return buildEvidenceCollectionResult(outcome.lastData, merged, state.observedWatermarks);
+  return buildEvidenceCollectionResult(
+    outcome.lastData,
+    merged,
+    state.observedWatermarks,
+    state.skipExcerptHydration,
+  );
 }
 
 function createWatermarkRecorder(
@@ -2676,7 +3157,9 @@ function createEvidenceFetchSession(
     hasRemainingPending: () => paginationActive || remainingPending > 0,
   });
   const seeded = createSeededRetryTracker({ ...shared, coordinator });
-  seeded.seed(options.cachedEvidence);
+  if (!options.skipExcerptHydration) {
+    seeded.seed(options.cachedEvidence);
+  }
   const pageState: EvidencePaginationState = {
     ...shared,
     signal,
@@ -2689,6 +3172,7 @@ function createEvidenceFetchSession(
     observedWatermarks,
     incrementPending: () => { remainingPending += 1; },
     decrementPending: () => { remainingPending -= 1; },
+    skipExcerptHydration: options.skipExcerptHydration,
   };
   return { pageState, markPaginationDone: () => { paginationActive = false; } };
 }
@@ -3578,7 +4062,7 @@ function useRunSubresource<T, C extends CollectionContract<T> = CollectionContra
   return useQuery({
     queryKey,
     queryFn: ({ signal }) => queryFn(runId, signal),
-    enabled: runId.length > 0,
+    enabled: runId.length > 0 && options.enabled !== false,
     staleTime: 2_000,
     retry: 2,
     refetchInterval: (query) =>
@@ -3689,6 +4173,55 @@ function subscribeUploadExpiry(
   };
 }
 
+function selectHydrationArtifact(
+  artifacts: readonly RunArtifact[] | undefined,
+): RunArtifact | null {
+  if (artifacts === undefined || artifacts.length === 0) return null;
+  let payloadCandidate: RunArtifact | null = null;
+  for (const artifact of artifacts) {
+    if (artifact.type === 'research_report') return artifact;
+    if (payloadCandidate === null && (artifact.claims.length > 0 || artifact.content !== null)) {
+      payloadCandidate = artifact;
+    }
+  }
+  return payloadCandidate ?? artifacts[0] ?? null;
+}
+
+function filterOwnedArtifacts(
+  artifacts: readonly RunArtifact[] | undefined,
+  run: Run | null | undefined,
+): readonly RunArtifact[] | undefined {
+  if (artifacts === undefined || run === null || run === undefined) return artifacts;
+  return artifacts.filter(
+    (artifact) =>
+      artifact.runId === run.id &&
+      (!run.artifactReferencesReported || run.artifactIds.includes(artifact.id)),
+  );
+}
+
+export function shouldSkipRunEvidenceExcerptHydration(params: {
+  run?: Run | null;
+  runStatus?: LifecycleState;
+  artifacts?: readonly RunArtifact[];
+  artifactsError?: boolean;
+  artifactsConfirmedTerminal?: boolean;
+}): boolean {
+  if (params.artifactsError) return true;
+  const status = params.run?.status ?? params.runStatus;
+  if (status === undefined || !lifecycleSemantics[status].isTerminal) return true;
+  const primaryArtifact = selectHydrationArtifact(
+    filterOwnedArtifacts(params.artifacts, params.run),
+  );
+  if (primaryArtifact !== null) {
+    if (primaryArtifact.reportMode !== 'legacy') return true;
+    return (
+      primaryArtifact.type !== 'research_report' &&
+      params.artifactsConfirmedTerminal !== true
+    );
+  }
+  return params.artifactsConfirmedTerminal !== true;
+}
+
 function computeEvidenceQueryRefetchInterval(
   options: RunSubresourceOptions,
   state: {
@@ -3701,6 +4234,7 @@ function computeEvidenceQueryRefetchInterval(
   if (options.keepPolling) return ACTIVE_POLL_INTERVAL_MS;
   const activeInterval = subresourceRefetchInterval(options.runStatus, state.fetchFailureCount);
   if (activeInterval !== false) return activeInterval;
+  if (options.skipExcerptHydration) return false;
   if (state.fetchStatus !== 'idle') return false;
   return evidenceRefetchInterval(options.runStatus, state.data, {
     failureCount: state.fetchFailureCount,
@@ -3712,11 +4246,26 @@ export function useRunEvidence(runId: string, options: RunSubresourceOptions = {
   const queryClient = useQueryClient();
   const query = useQuery<EvidenceCollectionContract>({
     queryKey: runKeys.evidence(runId),
-    queryFn: ({ signal }) =>
-      fetchRunEvidence(runId, signal, {
+    queryFn: ({ signal }) => {
+      const cachedArtifacts = queryClient.getQueryData<ArtifactCollectionContract>(
+        runKeys.artifacts(runId),
+      );
+      const artifactsState = queryClient.getQueryState(runKeys.artifacts(runId));
+      const cachedRun = queryClient.getQueryData<ResourceContract<Run>>(
+        runKeys.detail(runId),
+      );
+      const skipExcerptHydration = shouldSkipRunEvidenceExcerptHydration({
+        run: cachedRun?.value,
+        runStatus: options.runStatus ?? cachedRun?.value?.status,
+        artifacts: cachedArtifacts?.items,
+        artifactsError: artifactsState?.status === 'error',
+        artifactsConfirmedTerminal: cachedArtifacts?.confirmedTerminal === true,
+      });
+      return fetchRunEvidence(runId, signal, {
         cachedEvidence: queryClient.getQueryData<EvidenceCollectionContract>(
           runKeys.evidence(runId),
         ),
+        skipExcerptHydration,
         onUploadUpdate: (update) => {
           if (signal.aborted) return;
           queryClient.setQueryData<EvidenceCollectionContract>(
@@ -3724,8 +4273,9 @@ export function useRunEvidence(runId: string, options: RunSubresourceOptions = {
             (current) => (current ? applyUploadEvidenceUpdate(current, update) : current),
           );
         },
-      }),
-    enabled: runId.length > 0,
+      });
+    },
+    enabled: runId.length > 0 && options.enabled !== false,
     staleTime: 0,
     gcTime: 0,
     refetchOnMount: 'always',
@@ -3743,20 +4293,33 @@ export function useRunEvidence(runId: string, options: RunSubresourceOptions = {
 
   const effectData = query.data;
   useEffect(() => {
-    if (runId.length === 0 || effectData === undefined || !hasLiveUploadExcerpt(effectData)) {
+    if (
+      runId.length === 0 ||
+      options.skipExcerptHydration ||
+      effectData === undefined ||
+      !hasLiveUploadExcerpt(effectData)
+    ) {
       return;
     }
     return subscribeUploadExpiry(queryClient, runId, effectData);
-  }, [effectData, queryClient, runId]);
+  }, [effectData, options.skipExcerptHydration, queryClient, runId]);
 
   return query;
 }
-export const useRunArtifacts = (runId: string, options: RunSubresourceOptions = {}) =>
-  useRunSubresource(runId, {
+export const useRunArtifacts = (runId: string, options: RunSubresourceOptions = {}) => {
+  const queryClient = useQueryClient();
+  return useRunSubresource<RunArtifact, ArtifactCollectionContract>(runId, {
     queryKey: runKeys.artifacts(runId),
-    queryFn: fetchRunArtifacts,
+    queryFn: async (id, signal) => {
+      const cachedRun = queryClient.getQueryData<ResourceContract<Run>>(runKeys.detail(id));
+      const status = cachedRun?.value?.status ?? options.runStatus;
+      const startedTerminal = status !== undefined && lifecycleSemantics[status].isTerminal;
+      const result = await fetchRunArtifacts(id, signal);
+      return { ...result, confirmedTerminal: startedTerminal };
+    },
     options,
   });
+};
 export function useRunEvaluations(runId: string, options: RunSubresourceOptions = {}) {
   return useQuery({
     queryKey: runKeys.evaluations(runId),

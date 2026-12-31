@@ -37,7 +37,7 @@ import asyncio
 import hashlib
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
 from typing import Final, final
@@ -68,6 +68,7 @@ from src.core.tools.boundary import CancellationToken, ToolBoundary
 from src.core.tools.outcome import ToolOutcome, ToolOutcomeStatus
 from src.core.tools.prompts import RenderedPrompt
 from src.core.tools.secrets import SecretProvider
+from src.models.db.artifact import AgentArtifact
 from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.evidence_repository import EvidenceRepository
 from src.repositories.tenant_scope import normalize_organization_id
@@ -96,6 +97,7 @@ from .resolution import (
 )
 from .snapshots import (
     UPLOADED_DOCUMENT_URI_PREFIX,
+    FilesystemSnapshotStore,
     SnapshotIntegrityError,
     SnapshotNotFoundError,
     SnapshotStore,
@@ -108,6 +110,7 @@ __all__ = [
     "AcquisitionOutcome",
     "AcquisitionStatus",
     "ExcerptRequest",
+    "PassageReadRequest",
     "PromptlessAcquisitionError",
     "ReadPassage",
     "SourceAcquisitionService",
@@ -190,6 +193,17 @@ class ExcerptRequest:
 
 @final
 @dataclass(frozen=True, slots=True)
+class PassageReadRequest:
+    """Typed parameters for reading and verifying one canonical passage."""
+
+    locator: str
+    expected_passage_sha256: str
+    max_snapshot_bytes: int | None = None
+    require_within_evidence_locator: bool = False
+
+
+@final
+@dataclass(frozen=True, slots=True)
 class AcquisitionOutcome:
     """What one acquisition produced, or the typed reason it produced nothing.
 
@@ -263,6 +277,33 @@ def _finalize_excerpt_with_digest(
         evidence.locator, data, known_secret_values=known_secret_values
     )
     return redacted, passage_sha256
+
+
+def _finalize_canonical_passage(
+    data: bytes,
+    evidence: Evidence,
+    request: PassageReadRequest,
+    known_secret_values: frozenset[str],
+) -> tuple[str, str]:
+    _verify_snapshot_digest(data, evidence)
+    p_start, p_end = resolve_byte_bounds(request.locator, data)
+    if request.require_within_evidence_locator:
+        ev_start, ev_end = resolve_byte_bounds(evidence.locator, data)
+        if p_start < ev_start or p_end > ev_end:
+            raise UnresolvableLocatorError(
+                f"passage locator {request.locator!r} lies outside owned evidence "
+                f"locator {evidence.locator!r}"
+            )
+    raw_passage = data[p_start:p_end]
+    actual_passage_sha256 = snapshot_digest(raw_passage)
+    if actual_passage_sha256 != request.expected_passage_sha256:
+        raise SnapshotIntegrityError(
+            "resolved passage bytes do not match expected passage digest"
+        )
+    redacted = resolve_redacted_excerpt(
+        request.locator, data, known_secret_values=known_secret_values
+    )
+    return redacted, actual_passage_sha256
 
 
 def _pages_from_artifact_metadata(
@@ -1013,8 +1054,12 @@ class SourceAcquisitionService:
         )
 
     async def _load_snapshot_for_evidence(
-        self, evidence: Evidence, *, organization_id: str | None = None
-    ) -> tuple[object, bytes]:
+        self,
+        evidence: Evidence,
+        *,
+        organization_id: str | None = None,
+        max_snapshot_bytes: int | None = None,
+    ) -> tuple[AgentArtifact, bytes]:
         row = await self._artifacts.get_artifact(
             evidence.snapshot_artifact_id, organization_id=organization_id
         )
@@ -1030,8 +1075,24 @@ class SourceAcquisitionService:
                 evidence=evidence,
                 organization_id=organization_id,
             )
+            if max_snapshot_bytes is not None and len(data) > max_snapshot_bytes:
+                raise SnapshotIntegrityError(
+                    f"uploaded snapshot exceeds the {max_snapshot_bytes}-byte read limit"
+                )
         else:
-            data = await asyncio.to_thread(self._store.get, row.storage_uri)
+            if max_snapshot_bytes is not None and isinstance(
+                self._store, FilesystemSnapshotStore
+            ):
+                data = await asyncio.to_thread(
+                    self._store.get, row.storage_uri, max_bytes=max_snapshot_bytes
+                )
+            else:
+                data = await asyncio.to_thread(self._store.get, row.storage_uri)
+                if max_snapshot_bytes is not None and len(data) > max_snapshot_bytes:
+                    raise SnapshotIntegrityError(
+                        f"snapshot at {row.storage_uri!r} exceeds the "
+                        f"{max_snapshot_bytes}-byte read limit"
+                    )
         return row, data
 
     async def read_excerpt(
@@ -1067,6 +1128,49 @@ class SourceAcquisitionService:
         secret_values = self._secret_provider.secret_values()
         return await asyncio.to_thread(
             _finalize_excerpt_with_digest, data, evidence, secret_values
+        )
+
+    async def read_passage(
+        self,
+        evidence: Evidence,
+        request: PassageReadRequest,
+        *,
+        organization_id: str | None = None,
+    ) -> tuple[str, str]:
+        """Verify full snapshot digest, bounded passage bytes and digest, then redact."""
+        row, data = await self._load_snapshot_for_evidence(
+            evidence,
+            organization_id=organization_id,
+            max_snapshot_bytes=request.max_snapshot_bytes,
+        )
+        row_run_id = getattr(row, "run_id", None)
+        if row_run_id is not None and row_run_id != evidence.run_id:
+            raise SnapshotIntegrityError(
+                f"snapshot artifact {evidence.snapshot_artifact_id!r} does not "
+                f"belong to run {evidence.run_id!r}"
+            )
+        if getattr(row, "status", None) == ArtifactStatus.INVALIDATED.value:
+            raise SourcePurgedError(
+                f"snapshot artifact {evidence.snapshot_artifact_id!r} is invalidated"
+            )
+        row_sha = getattr(row, "content_sha256", None)
+        if row_sha is not None and row_sha != evidence.content_sha256:
+            raise SnapshotIntegrityError(
+                f"snapshot artifact {evidence.snapshot_artifact_id!r} digest mismatch"
+            )
+        is_upload = row.storage_uri.startswith(UPLOADED_DOCUMENT_URI_PREFIX)
+        effective_request = (
+            replace(request, require_within_evidence_locator=True)
+            if is_upload and not request.require_within_evidence_locator
+            else request
+        )
+        secret_values = self._secret_provider.secret_values()
+        return await asyncio.to_thread(
+            _finalize_canonical_passage,
+            data,
+            evidence,
+            effective_request,
+            secret_values,
         )
 
     async def read_passages(

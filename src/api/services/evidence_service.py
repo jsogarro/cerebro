@@ -15,8 +15,12 @@ from typing import Any, Final, Literal
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.api.services.run_read_service import resolve_run_citation_handle
 from src.core.acquisition.resolution import resolve_redacted_excerpt
-from src.core.acquisition.service import SourceAcquisitionService
+from src.core.acquisition.service import (
+    PassageReadRequest,
+    SourceAcquisitionService,
+)
 from src.core.acquisition.snapshots import (
     UPLOADED_DOCUMENT_URI_PREFIX,
     FilesystemSnapshotStore,
@@ -81,6 +85,8 @@ class RunEvidenceExcerpt(BaseModel):
     content_sha256: str
     availability: Literal["available", "unavailable"]
     excerpt: str | None = None
+    citation_handle: str | None = None
+    excerpt_sha256: str | None = None
 
 
 class RunEvidencePage(BaseModel):
@@ -170,12 +176,9 @@ async def _source_statuses(
 
     statuses: list[Literal["available", "source_purged"]] = []
     for is_upload, artifact, doc_id in upload_info:
-        if not is_upload or (
-            artifact is not None
-            and artifact.status != ArtifactStatus.INVALIDATED.value
-            and doc_id is not None
-            and doc_id in live_ids
-        ):
+        if artifact is None or artifact.status == ArtifactStatus.INVALIDATED.value:
+            statuses.append("source_purged")
+        elif not is_upload or (doc_id is not None and doc_id in live_ids):
             statuses.append("available")
         else:
             statuses.append("source_purged")
@@ -278,12 +281,132 @@ def _read_redacted_excerpt(
     return text[:MAX_EXCERPT_CHARS]
 
 
+def _snapshot_is_readable(
+    snapshot: AgentArtifact | None, evidence: AgentEvidence
+) -> bool:
+    return bool(
+        snapshot is not None
+        and snapshot.run_id == evidence.run_id
+        and snapshot.content_sha256 == evidence.content_sha256
+        and snapshot.status != ArtifactStatus.INVALIDATED.value
+        and snapshot.storage_uri
+    )
+
+
+def _cited_passage_request(
+    passage: Any, evidence: AgentEvidence, snapshot: AgentArtifact
+) -> PassageReadRequest | None:
+    if (
+        passage.evidence_id != evidence.evidence_id
+        or passage.snapshot_id != evidence.snapshot_artifact_id
+        or passage.locator is None
+        or passage.excerpt_sha256 is None
+    ):
+        return None
+    is_upload, doc_id = _upload_document_id(evidence, snapshot)
+    if passage.is_upload and not is_upload:
+        return None
+    if passage.document_id is not None and (
+        doc_id is None or str(doc_id) != passage.document_id
+    ):
+        return None
+    return PassageReadRequest(
+        locator=passage.locator,
+        expected_passage_sha256=passage.excerpt_sha256,
+        max_snapshot_bytes=MAX_SNAPSHOT_BYTES,
+        require_within_evidence_locator=is_upload,
+    )
+
+
+async def _read_cited_passage_excerpt(
+    session: AsyncSession,
+    *,
+    evidence: AgentEvidence,
+    snapshot: AgentArtifact | None,
+    citation_handle: str,
+    snapshot_root: Path | None,
+) -> RunEvidenceExcerpt:
+    unavailable = RunEvidenceExcerpt(
+        evidence_id=evidence.evidence_id,
+        run_id=evidence.run_id,
+        locator=evidence.locator,
+        content_sha256=evidence.content_sha256,
+        availability="unavailable",
+        excerpt=None,
+        citation_handle=citation_handle,
+        excerpt_sha256=None,
+    )
+    organization_id = evidence.organization_id
+    if (
+        organization_id is None
+        or snapshot is None
+        or not _snapshot_is_readable(snapshot, evidence)
+    ):
+        return unavailable
+
+    resolved = await resolve_run_citation_handle(
+        session,
+        evidence.run_id,
+        citation_handle,
+        organization_id=organization_id,
+    )
+    request = (
+        _cited_passage_request(resolved.passage, evidence, snapshot)
+        if resolved is not None
+        else None
+    )
+    if request is None:
+        return unavailable
+
+    store = FilesystemSnapshotStore(
+        root=snapshot_root or Path(settings.SOURCE_SNAPSHOT_DIR)
+    )
+    acquisition = SourceAcquisitionService(
+        boundary=None,
+        store=store,
+        artifacts=ArtifactRepository(session),
+        evidence=EvidenceRepository(session),
+        secret_provider=MappingSecretProvider(_configured_secrets()),
+        clock=lambda: datetime.now(UTC),
+    )
+    try:
+        redacted, verified_passage_sha256 = await acquisition.read_passage(
+            evidence_from_row(evidence),
+            request,
+            organization_id=str(organization_id),
+        )
+    except (OSError, LookupError, ValueError) as exc:
+        logger.warning(
+            "Cited passage excerpt unavailable",
+            extra={
+                "evidence_id": evidence.evidence_id,
+                "error_type": type(exc).__name__,
+            },
+        )
+        return unavailable
+
+    if len(redacted) > MAX_EXCERPT_CHARS:
+        return unavailable
+
+    return RunEvidenceExcerpt(
+        evidence_id=evidence.evidence_id,
+        run_id=evidence.run_id,
+        locator=request.locator,
+        content_sha256=evidence.content_sha256,
+        availability="available",
+        excerpt=redacted,
+        citation_handle=citation_handle,
+        excerpt_sha256=verified_passage_sha256,
+    )
+
+
 async def read_run_evidence_excerpt(
     session: AsyncSession,
     run_id: str,
     evidence_id: str,
     *,
     organization_id: str,
+    citation_handle: str | None = None,
     snapshot_root: Path | None = None,
 ) -> RunEvidenceExcerpt:
     """Resolve one tenant-scoped evidence excerpt through the digest-checked snapshot store."""
@@ -303,6 +426,15 @@ async def read_run_evidence_excerpt(
     snapshot = await artifact_repo.get_artifact(
         evidence.snapshot_artifact_id, organization_id=normalized_org
     )
+    if citation_handle is not None:
+        return await _read_cited_passage_excerpt(
+            session,
+            evidence=evidence,
+            snapshot=snapshot,
+            citation_handle=citation_handle,
+            snapshot_root=snapshot_root,
+        )
+
     excerpt: str | None = None
     if (
         snapshot is not None

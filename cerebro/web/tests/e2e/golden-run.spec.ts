@@ -293,6 +293,9 @@ test.describe('real-backend Golden Run', () => {
       await expect(
         page.getByRole('definition').getByText(boundEvidence!.locator, { exact: true }),
       ).toBeVisible();
+      await expect(
+        page.getByRole('blockquote', { name: /Exact evidence excerpt/ }).first(),
+      ).toContainText(FIXTURE_EXPECTED_QUOTE, { timeout: 30_000 });
 
       // 7. Re-verify fixture-provider mode (especially after restart) before launching the held live run.
       await assertFixtureProviderBackend(backend, backendUrl);

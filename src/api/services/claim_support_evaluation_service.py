@@ -25,6 +25,7 @@ from src.core.acquisition.snapshots import (
 )
 from src.core.claims.materiality import build_inventory
 from src.core.claims.recording import ClaimSupportRecorder
+from src.core.claims.research_report import decode_research_report_artifact
 from src.core.claims.resolution import ClaimSupportResolver
 from src.core.contracts import ArtifactStatus, EvaluationResult, EvaluationStatus
 from src.core.contracts.redaction import snapshot_digest
@@ -46,6 +47,9 @@ from src.models.db.evidence import AgentEvidence
 from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.claim_support_repository import ClaimSupportRepository
 from src.repositories.evidence_repository import EvidenceRepository
+from src.repositories.run_config_snapshot_repository import (
+    RunConfigSnapshotRepository,
+)
 from src.repositories.uploaded_document_repository import UploadedDocumentRepository
 
 # Mirrors the metadata key ``DirectExecutionService`` stores the report text under.
@@ -68,22 +72,30 @@ class ClaimSupportEvaluationService:
         artifact = await ArtifactRepository(ctx.session).get_artifact(
             ctx.artifact_id, organization_id=ctx.organization_id
         )
-        text = (artifact.metadata_ or {}).get(_CONTENT_KEY) if artifact else None
-        if (
-            artifact is None
-            or not isinstance(text, str)
-            or hashlib.sha256(text.encode("utf-8")).hexdigest()
-            != artifact.content_sha256
-        ):
+        snapshot = await RunConfigSnapshotRepository(ctx.session).get_by_run(
+            ctx.run_id, organization_id=ctx.organization_id
+        )
+        decoded = decode_research_report_artifact(
+            artifact,
+            pinned_versions=snapshot.pinned_versions if snapshot is not None else None,
+        )
+        if artifact is None or not decoded.is_available:
             return [
                 self._result(ctx, EvaluationStatus.FAILED, "final_report_unverifiable")
             ]
 
-        inventory = build_inventory(
-            artifact_id=artifact.artifact_id,
-            artifact_kind=artifact.kind,
-            source=public_report_text(text),
-        )
+        if decoded.status == "v2" and decoded.report is not None:
+            inventory = decoded.report.inventory
+        elif decoded.raw_text is not None:
+            inventory = build_inventory(
+                artifact_id=artifact.artifact_id,
+                artifact_kind=artifact.kind,
+                source=public_report_text(decoded.raw_text),
+            )
+        else:
+            return [
+                self._result(ctx, EvaluationStatus.FAILED, "final_report_unverifiable")
+            ]
         evidence = await self._read_evidence(ctx)
         judgement = judge(
             self._manifest,

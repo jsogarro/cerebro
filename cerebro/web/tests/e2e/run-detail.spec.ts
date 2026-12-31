@@ -1,6 +1,7 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test } from '@playwright/test';
 import { installRunDetailContractApi, type RunDetailScenario } from './helpers/run-detail-contract-api';
+import { finishRuntime, observeRuntime } from './helpers/runtime-observer';
 
 const routeFor = (scenario: RunDetailScenario) => `/app/runs/run-detail-${scenario}`;
 
@@ -2715,7 +2716,7 @@ test.describe('inspectable run detail', () => {
     await page.context().setOffline(false);
     await secondRequested.promise;
     const beforeDelay = await page.evaluate(() => Date.now());
-    await page.clock.pauseAt(beforeDelay);
+    await page.clock.pauseAt(beforeDelay + 1_000);
     await page.clock.setSystemTime(beforeDelay + 90_000);
     await page.clock.runFor(0);
 
@@ -2759,8 +2760,8 @@ test.describe('inspectable run detail', () => {
     // Resuming lets retry confirm post-purge unavailability and stop polling.
     await page.clock.resume();
     await page.clock.runFor(30_000);
+    await expect.poll(() => excerptCount).toBe(3);
     await expect(page.getByText(prePurgeExcerpt)).toHaveCount(0);
-    expect(excerptCount).toBe(3);
     const evidenceAfterPurge = evidenceCount;
     await page.clock.runFor(60_000);
     expect(evidenceCount).toBe(evidenceAfterPurge);
@@ -5794,4 +5795,2440 @@ test.describe('inspectable run detail', () => {
     await expect(page.getByText('Some evidence records failed run-integrity checks.')).toHaveCount(0);
   });
 
+});
+
+function buildN3RunFixture(runId: string, options?: { dryRun?: boolean; evidenceIds?: string[] }) {
+  const runPayload = {
+    run_id: runId,
+    status: 'completed',
+    dry_run: options?.dryRun ?? false,
+    objective: 'Verify N3 v2 research report findings and cited passages',
+    workflow_id: 'literature-review',
+    workflow_version: '2.0.0',
+    routing_policy_version: '1.0.0',
+    created_at: '2026-12-30T09:00:00Z',
+    updated_at: '2026-12-30T09:02:00Z',
+    started_at: '2026-12-30T09:00:01Z',
+    completed_at: '2026-12-30T09:02:00Z',
+    ...(options?.evidenceIds ? { evidence_ids: options.evidenceIds } : {}),
+  };
+  const finding1Text =
+    'Finding 1: Coastal marshes sequester carbon at high rates <script>window.xssRan=1</script>.';
+  const finding2Text = 'Finding 2: Restoration velocity depends on tidal exchange.';
+  const displayText = `${finding1Text}\n\n${finding2Text}`;
+  const finding1End = Array.from(finding1Text).length;
+  const finding2Start = finding1End + 2;
+  const finding2End = Array.from(displayText).length;
+  const artifactPayload = {
+    artifact_id: `art-${runId}`,
+    run_id: runId,
+    type: 'research_report',
+    schema_version: '2.0.0',
+    workflow_id: 'literature-review',
+    workflow_version: '2.0.0',
+    status: 'final',
+    content_sha256: 'a'.repeat(64),
+    report_status: 'v2',
+    content: {
+      title: 'Legacy fallback title that must never render for v2',
+      summary: 'Legacy fallback summary that must never render for v2',
+    },
+    report_view: {
+      report_version: 'v2',
+      inventory_version: 'material-claim:1.0',
+      prose_sha256: 'b'.repeat(64),
+      display_text: displayText,
+      findings: [
+        {
+          finding_id: 'finding-1',
+          ordinal: 0,
+          text: finding1Text,
+          prose_span: [0, finding1End],
+          claim_ids: ['claim-1'],
+          citations: [
+            {
+              handle: 'cit:f1-ev1',
+              evidence_id: 'ev-page-1',
+              source_ref: 'Marsh Carbon Study (2025)',
+              resolvable: true,
+            },
+            {
+              handle: 'cit:f1-ev-offpage',
+              evidence_id: 'ev-off-page',
+              source_ref: 'Deep Core Archive (Page 2)',
+              resolvable: true,
+            },
+          ],
+          unresolved_refs: [{ ref: 'Field Note 7', reason: 'locator_unavailable' }],
+        },
+        {
+          finding_id: 'finding-2',
+          ordinal: 1,
+          text: finding2Text,
+          prose_span: [finding2Start, finding2End],
+          claim_ids: ['claim-2'],
+          citations: [
+            {
+              handle: 'cit:f2-ev1-dup',
+              evidence_id: 'ev-page-1',
+              source_ref: 'Marsh Carbon Study (2025)',
+              resolvable: true,
+            },
+          ],
+          unresolved_refs: [],
+        },
+      ],
+    },
+    evidence_ids: ['ev-page-1', 'ev-off-page'],
+    claims: [],
+  };
+  return { runPayload, artifactPayload };
+}
+
+function buildLegacyCompletionFixtures(
+  runId: string,
+  opts: { dryRun: boolean; objective: string; title: string; summary: string },
+) {
+  return {
+    run: {
+      run_id: runId,
+      status: 'completed',
+      dry_run: opts.dryRun,
+      objective: opts.objective,
+      workflow_id: 'literature-review',
+      workflow_version: '1.0.0',
+      routing_policy_version: '1.0.0',
+      created_at: '2026-12-30T09:00:00Z',
+      updated_at: '2026-12-30T09:01:00Z',
+      started_at: '2026-12-30T09:00:01Z',
+      completed_at: '2026-12-30T09:01:00Z',
+      artifact_ids: [`art-${runId}`],
+      evidence_ids: ['ev-legacy-1'],
+    },
+    artifact: {
+      artifact_id: `art-${runId}`,
+      run_id: runId,
+      type: 'research_report',
+      schema_version: '1.0.0',
+      workflow_id: 'literature-review',
+      workflow_version: '1.0.0',
+      status: 'final',
+      content_sha256: 'c'.repeat(64),
+      report_status: 'legacy',
+      content: { title: opts.title, summary: opts.summary },
+      evidence_ids: ['ev-legacy-1'],
+      claims: [],
+    },
+    evidencePage: {
+      run_id: runId,
+      items: [
+        {
+          evidence_id: 'ev-legacy-1',
+          source_type: 'search_result',
+          source_uri: 'https://example.test/legacy-source',
+          locator: 'section:1',
+          content_sha256: '5'.repeat(64),
+          trust: 'external_untrusted',
+          acquired_at: '2026-12-30T09:00:10Z',
+          source_status: 'available',
+        },
+      ],
+      next_cursor: null,
+      has_more: false,
+    },
+  };
+}
+
+function buildPostTerminalEvalPayload(runId: string, passed: boolean) {
+  const evaluatorState = {
+    evaluator_id: 'fixture.claim_support',
+    evaluator_version: '1.0.0',
+    dimension: 'claim_support',
+    status: passed ? 'passed' : 'not_attempted',
+  };
+  return {
+    run_id: runId,
+    items: passed
+      ? [
+          {
+            evaluation_id: 'eval-1',
+            ...evaluatorState,
+            score: 1,
+            summary: 'Supported',
+          },
+        ]
+      : [],
+    evaluator_states: [evaluatorState],
+    claim_supports: [],
+  };
+}
+
+async function installN5RunRouter(
+  page: Parameters<typeof installRunDetailContractApi>[0],
+  config: {
+    runId: string;
+    getRun: () => Record<string, unknown>;
+    getArtifacts: () => Record<string, unknown>[] | Promise<Record<string, unknown>[]>;
+    getEvaluations: () => Record<string, unknown> | Promise<Record<string, unknown>>;
+    onEvidence: (route: Parameters<typeof fulfillJson>[0], url: URL) => Promise<void>;
+    onExcerpt: (
+      route: Parameters<typeof fulfillJson>[0],
+      evidenceId: string,
+      handle: string | null,
+    ) => Promise<void>;
+  },
+): Promise<void> {
+  await page.route('**/api/v1/runs**', async (route) => {
+    const url = new URL(route.request().url());
+    const path = url.pathname.replace('/api/v1', '');
+    if (path === '/runs') {
+      await fulfillJson(route, { items: [config.getRun()] });
+      return;
+    }
+    if (path === `/runs/${config.runId}`) {
+      await fulfillJson(route, config.getRun());
+      return;
+    }
+    if (path === `/runs/${config.runId}/tasks` || path === `/runs/${config.runId}/event-history`) {
+      await fulfillJson(route, { run_id: config.runId, items: [], has_more: false, next_cursor: null });
+      return;
+    }
+    if (path === `/runs/${config.runId}/artifacts`) {
+      await fulfillJson(route, {
+        run_id: config.runId,
+        items: await config.getArtifacts(),
+        has_more: false,
+        next_cursor: null,
+      });
+      return;
+    }
+    if (path === `/runs/${config.runId}/evaluations`) {
+      await fulfillJson(route, await config.getEvaluations());
+      return;
+    }
+    if (path === `/runs/${config.runId}/evidence`) {
+      await config.onEvidence(route, url);
+      return;
+    }
+    const match = /^\/runs\/[^/]+\/evidence\/([^/]+)\/excerpt$/.exec(path);
+    if (match) {
+      await config.onExcerpt(route, match[1], url.searchParams.get('citation_handle'));
+      return;
+    }
+    await route.fulfill({ status: 404, body: '{}' });
+  });
+}
+
+const n5Test = test.extend({});
+n5Test.use({ video: 'on' });
+
+n5Test.describe('N5 research report v2 citation rendering', () => {
+  n5Test('N5 reopens N3 payload, resolves on-demand citations including off-page and duplicates, separates uncited retrievals, supports keyboard open/return and late assessment', async ({
+    page,
+  }) => {
+    const runId = 'run-n5-reopen';
+    const { runPayload, artifactPayload } = buildN3RunFixture(runId);
+    const excerptRequests: { evidenceId: string; handle: string | null }[] = [];
+    let includeLateAssessment = false;
+
+    const citedResponses: Record<string, Record<string, unknown>> = {
+      'ev-page-1:cit:f1-ev1': {
+        evidence_id: 'ev-page-1',
+        run_id: runId,
+        locator: 'section:2#p1',
+        content_sha256: '1'.repeat(64),
+        availability: 'available',
+        excerpt: 'Exact cited passage from Marsh Carbon Study for finding 1.',
+        citation_handle: 'cit:f1-ev1',
+        excerpt_sha256: 'e'.repeat(64),
+      },
+      'ev-off-page:cit:f1-ev-offpage': {
+        evidence_id: 'ev-off-page',
+        run_id: runId,
+        locator: 'core:depth-4m',
+        content_sha256: '3'.repeat(64),
+        availability: 'available',
+        excerpt: 'Exact cited passage from Deep Core Archive outside the first evidence page.',
+        citation_handle: 'cit:f1-ev-offpage',
+        excerpt_sha256: 'f'.repeat(64),
+      },
+      'ev-page-1:cit:f2-ev1-dup': {
+        evidence_id: 'ev-page-1',
+        run_id: runId,
+        locator: 'section:5#tidal',
+        content_sha256: '1'.repeat(64),
+        availability: 'available',
+        excerpt: 'Second distinct passage from Marsh Carbon Study for finding 2.',
+        citation_handle: 'cit:f2-ev1-dup',
+        excerpt_sha256: '9'.repeat(64),
+      },
+    };
+
+    await installN5RunRouter(page, {
+      runId,
+      getRun: () => runPayload,
+      getArtifacts: () => [artifactPayload],
+      getEvaluations: () => ({
+        run_id: runId,
+        items: [],
+        evaluator_states: includeLateAssessment
+          ? []
+          : [{ evaluator_id: 'claim-support', evaluator_version: '1.0.0', dimension: 'support', status: 'not-attempted' }],
+        claim_supports: includeLateAssessment
+          ? [
+              {
+                claim_support_id: 'cs-1',
+                run_id: runId,
+                artifact_id: `art-${runId}`,
+                claim_id: 'claim-1',
+                claim_text: 'Coastal marshes sequester carbon at high rates.',
+                status: 'supported',
+                evidence_ids: ['ev-page-1'],
+                evaluator_id: 'claim-support',
+                evaluator_version: '1.0.0',
+                producer_kind: 'deterministic',
+                explanation: 'Verified after late assessment completed.',
+                evaluated_at: '2026-12-30T09:03:00Z',
+              },
+            ]
+          : [],
+      }),
+      onEvidence: async (route, url) => {
+        if (!url.searchParams.get('cursor')) {
+          await fulfillJson(route, {
+            run_id: runId,
+            items: [
+              {
+                evidence_id: 'ev-page-1',
+                source_type: 'search_result',
+                source_uri: 'https://example.test/marsh-study',
+                locator: 'section:2',
+                content_sha256: '1'.repeat(64),
+                trust: 'external_untrusted',
+                acquired_at: '2026-12-30T09:00:10Z',
+                source_status: 'available',
+              },
+              {
+                evidence_id: 'ev-uncited-1',
+                source_type: 'search_result',
+                source_uri: 'https://example.test/uncited-background',
+                locator: 'section:9',
+                content_sha256: '2'.repeat(64),
+                trust: 'external_untrusted',
+                acquired_at: '2026-12-30T09:00:12Z',
+                source_status: 'available',
+              },
+            ],
+            next_cursor: 'cursor-page-2',
+            has_more: true,
+          });
+          return;
+        }
+        await fulfillJson(route, { run_id: runId, items: [], next_cursor: null, has_more: true });
+      },
+      onExcerpt: async (route, evidenceId, handle) => {
+        excerptRequests.push({ evidenceId, handle });
+        const payload = citedResponses[`${evidenceId}:${handle ?? ''}`];
+        if (payload) {
+          await fulfillJson(route, payload);
+          return;
+        }
+        await route.fulfill({ status: 404, body: '{}' });
+      },
+    });
+
+    await page.goto(`/app/runs/${runId}`);
+
+    // Exact visible findings rendered safely (no XSS, no legacy fallback).
+    await expect(
+      page.getByText('Finding 1: Coastal marshes sequester carbon at high rates <script>window.xssRan=1</script>.'),
+    ).toBeVisible();
+    await expect(
+      page.getByText('Finding 2: Restoration velocity depends on tidal exchange.'),
+    ).toBeVisible();
+    await expect(page.getByText('Legacy fallback title that must never render for v2')).toHaveCount(0);
+    await expect(page.evaluate(() => (window as unknown as { xssRan?: number }).xssRan)).resolves.toBeUndefined();
+
+    // Unresolved reference shown without fake citation button.
+    await expect(page.getByText(/Field Note 7/)).toBeVisible();
+
+    // Separate uncited retrievals section without integrity error.
+    const uncitedSection = page.getByRole('region', { name: /Uncited retrievals/i });
+    await expect(uncitedSection).toBeVisible();
+    await expect(uncitedSection.getByRole('heading', { name: 'section:9' })).toBeVisible();
+    await expect(page.getByText('Some evidence records failed run-integrity checks.')).toHaveCount(0);
+
+    // No automatic support badges before late assessment.
+    await expect(page.getByText('No material claim records were attached to this artifact.')).toBeVisible();
+    await expect(page.getByText(/^Supported$/i)).toHaveCount(0);
+
+    // Zero excerpt requests before activation!
+    expect(excerptRequests).toEqual([]);
+
+    // Keyboard-only open and return on Finding 1's first citation.
+    const finding1 = page.locator('[data-finding-id="finding-1"]');
+    const f1FirstCite = finding1.getByRole('button', { name: /Marsh Carbon Study \(2025\)/i });
+    await f1FirstCite.focus();
+    await page.keyboard.press('Enter');
+
+    await expect(
+      page.getByText('Exact cited passage from Marsh Carbon Study for finding 1.'),
+    ).toBeVisible();
+    expect(excerptRequests).toEqual([{ evidenceId: 'ev-page-1', handle: 'cit:f1-ev1' }]);
+
+    // Focus moved to excerpt blockquote; Return to citation restores focus to exact button.
+    const excerptBlock = page.getByRole('region', { name: /Cited passage excerpt/i });
+    await expect(excerptBlock).toBeVisible();
+    await page.getByRole('button', { name: /Return to citation/i }).focus();
+    await page.keyboard.press('Enter');
+    await expect(f1FirstCite).toBeFocused();
+
+    // Citation outside the first evidence page resolves directly on activation (1 request).
+    const f1OffPageCite = finding1.getByRole('button', { name: /Deep Core Archive \(Page 2\)/i });
+    await f1OffPageCite.click();
+    await expect(
+      page.getByText('Exact cited passage from Deep Core Archive outside the first evidence page.'),
+    ).toBeVisible();
+    expect(excerptRequests).toHaveLength(2);
+    expect(excerptRequests[1]).toEqual({ evidenceId: 'ev-off-page', handle: 'cit:f1-ev-offpage' });
+
+    // Duplicate citation target in Finding 2 resolves its own passage and returns focus to Finding 2's button.
+    const finding2 = page.locator('[data-finding-id="finding-2"]');
+    const f2DupCite = finding2.getByRole('button', { name: /Marsh Carbon Study \(2025\)/i });
+    await f2DupCite.click();
+    await expect(
+      page.getByText('Second distinct passage from Marsh Carbon Study for finding 2.'),
+    ).toBeVisible();
+    expect(excerptRequests).toHaveLength(3);
+    expect(excerptRequests[2]).toEqual({ evidenceId: 'ev-page-1', handle: 'cit:f2-ev1-dup' });
+    await page.getByRole('button', { name: /Return to citation/i }).click();
+    await expect(f2DupCite).toBeFocused();
+
+    // Late assessment: once evaluations return claim_supports, Claim Register updates.
+    includeLateAssessment = true;
+    await expect(
+      page.getByText('Verified after late assessment completed.'),
+    ).toBeVisible({ timeout: 6_000 });
+
+    const axeResults = await new AxeBuilder({ page })
+      .withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'])
+      .analyze();
+    expect(axeResults.violations).toEqual([]);
+  });
+
+  n5Test('N5 clears excerpts on close, blur, account change, observed purge, navigation, per-opening generation and 30s expiry', async ({
+    page,
+  }) => {
+    await page.clock.install({ time: new Date('2026-12-30T10:00:00Z') });
+    const runId = 'run-n5-lifecycle';
+    const { runPayload, artifactPayload } = buildN3RunFixture(runId);
+    let slowGate = createDeferred();
+    let holdSlowHandle: string | null = null;
+    let purgedEvidence = false;
+    let excerptCallCount = 0;
+
+    await installN5RunRouter(page, {
+      runId,
+      getRun: () => runPayload,
+      getArtifacts: () => [artifactPayload],
+      getEvaluations: () => ({
+        run_id: runId,
+        items: [],
+        evaluator_states: [],
+        claim_supports: [],
+      }),
+      onEvidence: async (route) => {
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              evidence_id: 'ev-page-1',
+              source_type: 'uploaded_document',
+              source_uri: 'uploaded://doc-1',
+              locator: 'section:2',
+              content_sha256: '1'.repeat(64),
+              trust: 'user_supplied',
+              acquired_at: '2026-12-30T09:00:10Z',
+              source_status: purgedEvidence ? 'source_purged' : 'available',
+            },
+          ],
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+      onExcerpt: async (route, evidenceId, handle) => {
+        excerptCallCount += 1;
+        if (holdSlowHandle !== null && handle === holdSlowHandle) {
+          await slowGate.promise;
+        }
+        await fulfillJson(route, {
+          evidence_id: evidenceId,
+          run_id: runId,
+          locator: 'section:2',
+          content_sha256: '1'.repeat(64),
+          availability: 'available',
+          excerpt: `Excerpt for ${handle} #${excerptCallCount}`,
+          citation_handle: handle,
+          excerpt_sha256: 'e'.repeat(64),
+        });
+      },
+    });
+
+    await page.goto(`/app/runs/${runId}`);
+    const finding1 = page.locator('[data-finding-id="finding-1"]');
+    const cite1 = finding1.getByRole('button', { name: /Marsh Carbon Study \(2025\)/i });
+    const cite2 = finding1.getByRole('button', { name: /Deep Core Archive \(Page 2\)/i });
+
+    // 1. Close clears excerpt immediately.
+    await cite1.click();
+    await expect(page.getByText('Excerpt for cit:f1-ev1 #1')).toBeVisible();
+    await page.getByRole('button', { name: /Close excerpt/i }).click();
+    await expect(page.getByText('Excerpt for cit:f1-ev1 #1')).toHaveCount(0);
+
+    // 2. Window blur clears excerpt immediately.
+    await cite1.click();
+    await expect(page.getByText('Excerpt for cit:f1-ev1 #2')).toBeVisible();
+    await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+    await expect(page.getByText('Excerpt for cit:f1-ev1 #2')).toHaveCount(0);
+
+    // 3. Account change (storage event) clears excerpt immediately.
+    await cite1.click();
+    await expect(page.getByText('Excerpt for cit:f1-ev1 #3')).toBeVisible();
+    await page.evaluate(() => {
+      window.dispatchEvent(
+        new StorageEvent('storage', {
+          key: 'cerebro.access_token',
+          oldValue: 'tok-a',
+          newValue: 'tok-b',
+        }),
+      );
+    });
+    await expect(page.getByText('Excerpt for cit:f1-ev1 #3')).toHaveCount(0);
+
+    // 4. Per-opening generation: slow cite1 superseded by fast cite2 rejects late cite1 response.
+    holdSlowHandle = 'cit:f1-ev1';
+    slowGate = createDeferred();
+    await cite1.click();
+    await cite2.click();
+    await expect(page.getByText('Excerpt for cit:f1-ev-offpage #5')).toBeVisible();
+    slowGate.resolve();
+    await page.clock.runFor(50);
+    await expect(page.getByText('Excerpt for cit:f1-ev-offpage #5')).toBeVisible();
+    await expect(page.getByText('Excerpt for cit:f1-ev1 #4')).toHaveCount(0);
+    holdSlowHandle = null;
+
+    // 5. 30-second expiry of open excerpt clears text and requires fresh activation (no background refresh).
+    const excerptRegion = page.getByRole('region', { name: /Cited passage excerpt/i });
+    const countBeforeExpiry = excerptCallCount;
+    await page.clock.runFor(30_050);
+    await expect(page.getByText('Excerpt for cit:f1-ev-offpage #5')).toHaveCount(0);
+    await expect(excerptRegion.getByRole('status')).toContainText(/expired/i);
+    expect(excerptCallCount).toBe(countBeforeExpiry);
+
+    // 6. 30-second expiry of pending request cancels and rejects late response.
+    holdSlowHandle = 'cit:f1-ev1';
+    slowGate = createDeferred();
+    await cite1.click();
+    await page.clock.runFor(30_050);
+    await expect(excerptRegion.getByRole('status')).toContainText(/expired/i);
+    slowGate.resolve();
+    await page.clock.runFor(50);
+    await expect(page.getByText(/Excerpt for cit:f1-ev1/)).toHaveCount(0);
+    holdSlowHandle = null;
+
+    // 7. Observed purge clears open excerpt immediately when evidence refresh reports source_purged.
+    await cite1.click();
+    await expect(excerptRegion.getByText(/Excerpt for cit:f1-ev1/)).toBeVisible();
+    purgedEvidence = true;
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('offline'));
+      window.dispatchEvent(new Event('online'));
+    });
+    await page.clock.runFor(50);
+    await expect(excerptRegion.getByText(/Excerpt for cit:f1-ev1/)).toHaveCount(0);
+    await expect(excerptRegion.getByRole('status')).toContainText(/purged|unavailable/i);
+    purgedEvidence = false;
+
+    // 8. Navigation away cancels pending request cleanly.
+    holdSlowHandle = 'cit:f1-ev1';
+    slowGate = createDeferred();
+    await cite2.click();
+    await page.getByRole('button', { name: 'Back to run ledger' }).click();
+    await expect(page).toHaveURL(/\/app\/runs$/);
+    slowGate.resolve();
+    await page.clock.runFor(50);
+    await expect(page.getByText(/Excerpt for cit:f1-ev-offpage/)).toHaveCount(0);
+    holdSlowHandle = null;
+  });
+
+  n5Test('N5 permanently clears purged excerpts even if evidence disappears, observes metadata-only purge while open, expires only live/pending, and avoids idle polling', async ({
+    page,
+  }) => {
+    await page.clock.install({ time: new Date('2026-12-30T10:00:00Z') });
+    const runId = 'run-n5-purge-permanent';
+    const { runPayload, artifactPayload } = buildN3RunFixture(runId);
+    let evidenceMode: 'available' | 'purged' | 'empty' = 'available';
+    let evidenceCalls = 0;
+    let excerptCalls = 0;
+    let pendingGate: { promise: Promise<void>; resolve: () => void } | null = null;
+    let returnUnavailableForOffPage = false;
+
+    await installN5RunRouter(page, {
+      runId,
+      getRun: () => runPayload,
+      getArtifacts: () => [artifactPayload],
+      getEvaluations: () => ({
+        run_id: runId,
+        items: [],
+        evaluator_states: [],
+        claim_supports: [],
+      }),
+      onEvidence: async (route) => {
+        evidenceCalls += 1;
+        await fulfillJson(route, {
+          run_id: runId,
+          items:
+            evidenceMode === 'empty'
+              ? []
+              : [
+                  {
+                    evidence_id: 'ev-page-1',
+                    source_type: 'uploaded_document',
+                    source_uri: 'uploaded://doc-1',
+                    locator: 'section:2',
+                    content_sha256: '1'.repeat(64),
+                    trust: 'user_supplied',
+                    acquired_at: '2026-12-30T09:00:10Z',
+                    source_status: evidenceMode === 'purged' ? 'source_purged' : 'available',
+                  },
+                ],
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+      onExcerpt: async (route, evidenceId, handle) => {
+        excerptCalls += 1;
+        if (pendingGate !== null) {
+          await pendingGate.promise;
+        }
+        if (returnUnavailableForOffPage && evidenceId === 'ev-off-page') {
+          await fulfillJson(route, {
+            evidence_id: evidenceId,
+            run_id: runId,
+            locator: 'section:2',
+            content_sha256: '2'.repeat(64),
+            availability: 'unavailable',
+            excerpt: null,
+            citation_handle: handle,
+          });
+          return;
+        }
+        await fulfillJson(route, {
+          evidence_id: evidenceId,
+          run_id: runId,
+          locator: 'section:2',
+          content_sha256: '1'.repeat(64),
+          availability: 'available',
+          excerpt: `Secret passage ${excerptCalls}`,
+          citation_handle: handle,
+          excerpt_sha256: 'e'.repeat(64),
+        });
+      },
+    });
+
+    await page.goto(`/app/runs/${runId}`);
+    const finding1 = page.locator('[data-finding-id="finding-1"]');
+    const cite1 = finding1.getByRole('button', { name: /Marsh Carbon Study \(2025\)/i });
+    const cite2 = finding1.getByRole('button', { name: /Deep Core Archive \(Page 2\)/i });
+    const excerptRegion = page.getByRole('region', { name: /Cited passage excerpt/i });
+
+    // 1. No idle polling when no excerpt is open.
+    await expect(cite1).toBeVisible();
+    const idleEvidenceBefore = evidenceCalls;
+    await page.clock.runFor(15_000);
+    expect(evidenceCalls).toBe(idleEvidenceBefore);
+    expect(excerptCalls).toBe(0);
+
+    // 2. Open excerpt, observe metadata-only purge automatically while open (no manual online event),
+    //    then evidence disappears -> excerpt MUST stay permanently cleared and MUST NOT later expire.
+    await cite1.click();
+    await expect(excerptRegion.getByText('Secret passage 1')).toBeVisible();
+    const excerptCallsAfterOpen = excerptCalls;
+    evidenceMode = 'purged';
+    await page.clock.runFor(6_000);
+    await expect(excerptRegion.getByText('Secret passage 1')).toHaveCount(0);
+    await expect(excerptRegion.getByRole('status')).toContainText(/purged|unavailable/i);
+    expect(excerptCalls).toBe(excerptCallsAfterOpen);
+
+    // Evidence now disappears on refresh -> purged excerpt must NOT resurrect.
+    evidenceMode = 'empty';
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('offline'));
+      window.dispatchEvent(new Event('online'));
+    });
+    await page.clock.runFor(100);
+    await expect(excerptRegion.getByText('Secret passage 1')).toHaveCount(0);
+    await expect(excerptRegion.getByRole('status')).toContainText(/purged|unavailable/i);
+
+    // No idle polling and no late expiry while unavailable.
+    const evidenceAfterPurge = evidenceCalls;
+    await page.clock.runFor(35_000);
+    expect(evidenceCalls).toBe(evidenceAfterPurge);
+    await expect(excerptRegion.getByRole('status')).toContainText(/purged|unavailable/i);
+    await expect(excerptRegion.getByRole('status')).not.toContainText(/expired/i);
+
+    // 3. Pending response cancelled & permanently dropped when purge observed while loading.
+    evidenceMode = 'available';
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('offline'));
+      window.dispatchEvent(new Event('online'));
+    });
+    await page.clock.runFor(100);
+    pendingGate = createDeferred();
+    await cite1.click();
+    evidenceMode = 'purged';
+    await page.clock.runFor(6_000);
+    await expect(excerptRegion.getByRole('status')).toContainText(/purged|unavailable/i);
+    pendingGate.resolve();
+    pendingGate = null;
+    evidenceMode = 'empty';
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('offline'));
+      window.dispatchEvent(new Event('online'));
+    });
+    await page.clock.runFor(100);
+    await expect(excerptRegion.getByText(/Secret passage/)).toHaveCount(0);
+
+    // 4. Direct unavailable excerpt response must NOT transition to expired after 30s and must NOT idle poll.
+    returnUnavailableForOffPage = true;
+    await cite2.click();
+    await expect(excerptRegion.getByRole('status')).toContainText(/no longer available|unavailable/i);
+    const evidenceAfterUnavailable = evidenceCalls;
+    await page.clock.runFor(35_000);
+    expect(evidenceCalls).toBe(evidenceAfterUnavailable);
+    await expect(excerptRegion.getByRole('status')).not.toContainText(/expired/i);
+  });
+
+  n5Test('N5 handles unknown version, invalid v2, contradictory, non-run-owned evidence, historical legacy and fixture reads', async ({
+    page,
+  }) => {
+    const runId = 'run-n5-edge';
+    let currentArtifact: Record<string, unknown> = {};
+    let currentRun: Record<string, unknown> = {};
+    let excerptCalls = 0;
+
+    await page.route('**/api/v1/runs**', async (route) => {
+      const url = new URL(route.request().url());
+      const path = url.pathname.replace('/api/v1', '');
+      if (path === '/runs') {
+        await fulfillJson(route, { items: [currentRun] });
+        return;
+      }
+      if (path === `/runs/${runId}`) {
+        await fulfillJson(route, currentRun);
+        return;
+      }
+      if (path === `/runs/${runId}/tasks` || path === `/runs/${runId}/event-history`) {
+        await fulfillJson(route, { run_id: runId, items: [], has_more: false, next_cursor: null });
+        return;
+      }
+      if (path === `/runs/${runId}/evaluations`) {
+        await fulfillJson(route, { run_id: runId, items: [], evaluator_states: [], claim_supports: [] });
+        return;
+      }
+      if (path === `/runs/${runId}/evidence`) {
+        await fulfillJson(route, { run_id: runId, items: [], has_more: false, next_cursor: null });
+        return;
+      }
+      if (path === `/runs/${runId}/artifacts`) {
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [currentArtifact],
+          has_more: false,
+          next_cursor: null,
+        });
+        return;
+      }
+      if (path.endsWith('/excerpt')) {
+        excerptCalls += 1;
+        await route.fulfill({ status: 404, body: '{}' });
+        return;
+      }
+      await route.fulfill({ status: 404, body: '{}' });
+    });
+
+    // Case 1: Invalid v2 with renderable content -> unavailable, no legacy fallback, no raw JSON.
+    const base = buildN3RunFixture(runId, { dryRun: true, evidenceIds: ['ev-page-1'] });
+    currentRun = base.runPayload;
+    currentArtifact = {
+      ...base.artifactPayload,
+      report_status: 'v2',
+      report_view: { report_version: 'v3', findings: [] },
+    };
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText(/report view is unavailable/i)).toBeVisible();
+    await expect(page.getByText('Legacy fallback title that must never render for v2')).toHaveCount(0);
+    await expect(page.getByText('"report_version"')).toHaveCount(0);
+
+    // Case 2: Valid v2 in fixture mode with non-run-owned citation ('ev-off-page' excluded from run.evidence_ids).
+    currentArtifact = base.artifactPayload;
+    await page.reload();
+    await expect(page.getByText('Controlled fixture context').first()).toBeVisible();
+    const finding1 = page.locator('[data-finding-id="finding-1"]');
+    await expect(
+      finding1.getByRole('button', { name: /Marsh Carbon Study \(2025\)/i }),
+    ).toBeVisible();
+    await expect(
+      finding1.getByRole('button', { name: /Deep Core Archive \(Page 2\)/i }),
+    ).toHaveCount(0);
+    expect(excerptCalls).toBe(0);
+
+    // Case 3: Historical explicit legacy artifact keeps legacy rendering.
+    currentArtifact = {
+      artifact_id: `art-${runId}-legacy`,
+      run_id: runId,
+      type: 'research_report',
+      schema_version: '1.0.0',
+      workflow_id: 'literature-review',
+      workflow_version: '1.0.0',
+      status: 'final',
+      content_sha256: 'c'.repeat(64),
+      report_status: 'legacy',
+      content: {
+        title: 'Historical Legacy Report Title',
+        summary: 'Historical legacy summary renders normally.',
+      },
+      evidence_ids: [],
+      claims: [],
+    };
+    await page.reload();
+    await expect(page.getByText('Historical Legacy Report Title')).toBeVisible();
+    await expect(page.getByText('Historical legacy summary renders normally.')).toBeVisible();
+  });
+
+  n5Test('N5 never triggers automatic excerpt requests during active startup, terminal transition, or refresh for v2 runs', async ({
+    page,
+  }) => {
+    const runId = 'run-n5-active-to-v2';
+    const { runPayload, artifactPayload } = buildN3RunFixture(runId, {
+      evidenceIds: ['ev-page-1', 'ev-off-page', 'ev-uncited-1', 'ev-uncited-2'],
+    });
+    let isCompleted = false;
+    let evidenceFetches = 0;
+    let artifactFetchesAfterComplete = 0;
+    const excerptRequests: { evidenceId: string; handle: string | null }[] = [];
+    const artifactReleaseGate = createDeferred();
+
+    await installN5RunRouter(page, {
+      runId,
+      getRun: () =>
+        isCompleted
+          ? runPayload
+          : {
+              ...runPayload,
+              status: 'running',
+              completed_at: null,
+            },
+      getArtifacts: () => (isCompleted ? [artifactPayload] : []),
+      getEvaluations: () => ({
+        run_id: runId,
+        items: [],
+        evaluator_states: [],
+        claim_supports: [],
+      }),
+      onEvidence: async (route) => {
+        evidenceFetches += 1;
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              evidence_id: 'ev-page-1',
+              source_type: 'search_result',
+              source_uri: 'https://example.test/marsh-study',
+              locator: 'section:2',
+              content_sha256: '1'.repeat(64),
+              trust: 'external_untrusted',
+              acquired_at: '2026-12-30T09:00:10Z',
+              source_status: 'available',
+            },
+            {
+              evidence_id: 'ev-off-page',
+              source_type: 'search_result',
+              source_uri: 'https://example.test/deep-core',
+              locator: 'core:depth-4m',
+              content_sha256: '3'.repeat(64),
+              trust: 'external_untrusted',
+              acquired_at: '2026-12-30T09:00:11Z',
+              source_status: 'available',
+            },
+            {
+              evidence_id: 'ev-uncited-1',
+              source_type: 'search_result',
+              source_uri: 'https://example.test/uncited-1',
+              locator: 'section:9',
+              content_sha256: '2'.repeat(64),
+              trust: 'external_untrusted',
+              acquired_at: '2026-12-30T09:00:12Z',
+              source_status: 'available',
+            },
+            {
+              evidence_id: 'ev-uncited-2',
+              source_type: 'search_result',
+              source_uri: 'https://example.test/uncited-2',
+              locator: 'section:10',
+              content_sha256: '4'.repeat(64),
+              trust: 'external_untrusted',
+              acquired_at: '2026-12-30T09:00:13Z',
+              source_status: 'available',
+            },
+          ],
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+      onExcerpt: async (route, evidenceId, handle) => {
+        excerptRequests.push({ evidenceId, handle });
+        await fulfillJson(route, {
+          evidence_id: evidenceId,
+          run_id: runId,
+          locator: 'section:2#p1',
+          content_sha256: '1'.repeat(64),
+          availability: 'available',
+          excerpt: 'On-demand v2 passage after user activation.',
+          citation_handle: handle,
+          excerpt_sha256: 'e'.repeat(64),
+        });
+      },
+    });
+
+    // Delay the first post-completion /artifacts fetch so any premature parallel evidence refetch is caught.
+    await page.route(`**/api/v1/runs/${runId}/artifacts**`, async (route) => {
+      if (isCompleted) {
+        artifactFetchesAfterComplete += 1;
+        if (artifactFetchesAfterComplete === 1) {
+          await artifactReleaseGate.promise;
+        }
+      }
+      await fulfillJson(route, {
+        run_id: runId,
+        items: isCompleted ? [artifactPayload] : [],
+        has_more: false,
+        next_cursor: null,
+      });
+    });
+
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText('Running', { exact: true }).first()).toBeVisible();
+    await expect.poll(() => evidenceFetches).toBeGreaterThanOrEqual(1);
+    expect(excerptRequests).toEqual([]);
+
+    // Transition to completed; hold /artifacts briefly to prove evidence does not hydrate before artifacts settle.
+    isCompleted = true;
+    await expect(page.getByText('Completed', { exact: true }).first()).toBeVisible({
+      timeout: 10_000,
+    });
+    await expect.poll(() => artifactFetchesAfterComplete).toBeGreaterThanOrEqual(1);
+    expect(excerptRequests).toEqual([]);
+
+    artifactReleaseGate.resolve();
+    await expect(
+      page.getByText('Finding 1: Coastal marshes sequester carbon at high rates <script>window.xssRan=1</script>.'),
+    ).toBeVisible();
+    expect(excerptRequests).toEqual([]);
+
+    // Cold reload/refresh of completed v2 run must also make zero automatic excerpt requests.
+    await page.reload();
+    await expect(
+      page.getByText('Finding 1: Coastal marshes sequester carbon at high rates <script>window.xssRan=1</script>.'),
+    ).toBeVisible();
+    expect(excerptRequests).toEqual([]);
+
+    // Explicit user activation triggers exactly one citation-handle excerpt request.
+    await page.getByRole('button', { name: /Marsh Carbon Study \(2025\)/i }).first().click();
+    await expect(page.getByText('On-demand v2 passage after user activation.')).toBeVisible();
+    expect(excerptRequests).toEqual([{ evidenceId: 'ev-page-1', handle: 'cit:f1-ev1' }]);
+  });
+
+  n5Test('N5 cached empty artifacts during active-to-terminal race never trigger automatic v2 excerpts on retry or remount', async ({
+    page,
+  }) => {
+    const runId = 'run-n5-cached-empty-race';
+    const { runPayload, artifactPayload } = buildN3RunFixture(runId);
+    let isCompleted = false;
+    let artifactFetchesAfterComplete = 0;
+    let evidenceFetchesAfterComplete = 0;
+    const artifactReleaseGate = createDeferred();
+    const excerptRequests: { evidenceId: string; handle: string | null }[] = [];
+
+    await installN5RunRouter(page, {
+      runId,
+      getRun: () =>
+        isCompleted
+          ? runPayload
+          : { ...runPayload, status: 'running', completed_at: null, artifact_ids: [] },
+      getArtifacts: () => (isCompleted ? [artifactPayload] : []),
+      getEvaluations: () => ({
+        run_id: runId,
+        items: [],
+        evaluator_states: [],
+        claim_supports: [],
+      }),
+      onEvidence: async (route) => {
+        if (isCompleted) evidenceFetchesAfterComplete += 1;
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              evidence_id: 'ev-page-1',
+              source_type: 'uploaded_document',
+              source_uri: 'uploaded://doc-1',
+              locator: 'section:2',
+              content_sha256: '1'.repeat(64),
+              trust: 'user_supplied',
+              acquired_at: '2026-12-30T09:00:10Z',
+              source_status: 'available',
+            },
+          ],
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+      onExcerpt: async (route, evidenceId, handle) => {
+        excerptRequests.push({ evidenceId, handle });
+        await fulfillJson(route, {
+          evidence_id: evidenceId,
+          run_id: runId,
+          locator: 'section:2',
+          content_sha256: '1'.repeat(64),
+          availability: 'available',
+          excerpt: 'Should never auto-hydrate on v2.',
+          citation_handle: handle ?? 'cit:auto',
+          excerpt_sha256: 'e'.repeat(64),
+        });
+      },
+    });
+
+    await page.route(`**/api/v1/runs/${runId}/artifacts**`, async (route) => {
+      if (isCompleted) {
+        artifactFetchesAfterComplete += 1;
+        if (artifactFetchesAfterComplete === 1) {
+          await artifactReleaseGate.promise;
+        }
+      }
+      await fulfillJson(route, {
+        run_id: runId,
+        items: isCompleted ? [artifactPayload] : [],
+        has_more: false,
+        next_cursor: null,
+      });
+    });
+
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText('Running', { exact: true }).first()).toBeVisible();
+    expect(excerptRequests).toEqual([]);
+
+    // Transition to completed while /artifacts is still held (cached [] from active).
+    isCompleted = true;
+    await expect(page.getByText('Completed', { exact: true }).first()).toBeVisible({
+      timeout: 10_000,
+    });
+    await expect.poll(() => artifactFetchesAfterComplete).toBeGreaterThanOrEqual(1);
+
+    // Trigger an evidence reconnect/refetch while cached [] artifacts are still in place.
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event('offline'));
+      window.dispatchEvent(new Event('online'));
+    });
+    await expect.poll(() => evidenceFetchesAfterComplete).toBeGreaterThanOrEqual(1);
+    expect(excerptRequests).toEqual([]);
+
+    // Navigate away and back (remount) while cached [] artifacts are still unconfirmed terminal.
+    await page.getByRole('button', { name: 'Back to run ledger' }).click();
+    await expect(page).toHaveURL(/\/app\/runs$/);
+    await page.goto(`/app/runs/${runId}`);
+    artifactReleaseGate.resolve();
+    await expect(
+      page.getByText('Finding 1: Coastal marshes sequester carbon at high rates <script>window.xssRan=1</script>.'),
+    ).toBeVisible({ timeout: 10_000 });
+    expect(excerptRequests).toEqual([]);
+  });
+
+  n5Test('N5 preserves legacy excerpt hydration after active-to-completed transition', async ({
+    page,
+  }) => {
+    const runId = 'run-n5-active-to-legacy';
+    let isCompleted = false;
+    let excerptCalls = 0;
+    const fixtures = buildLegacyCompletionFixtures(runId, {
+      dryRun: true,
+      objective: 'Verify legacy runs still hydrate excerpts after completion.',
+      title: 'Legacy Active-to-Complete Report',
+      summary: 'Legacy summary renders normally after completion.',
+    });
+
+    await installN5RunRouter(page, {
+      runId,
+      getRun: () =>
+        isCompleted
+          ? fixtures.run
+          : { ...fixtures.run, status: 'running', completed_at: null },
+      getArtifacts: () => (isCompleted ? [fixtures.artifact] : []),
+      getEvaluations: () => ({
+        run_id: runId,
+        items: [],
+        evaluator_states: [],
+        claim_supports: [],
+      }),
+      onEvidence: async (route) => {
+        await fulfillJson(route, fixtures.evidencePage);
+      },
+      onExcerpt: async (route) => {
+        excerptCalls += 1;
+        await fulfillJson(route, {
+          evidence_id: 'ev-legacy-1',
+          run_id: runId,
+          locator: 'section:1',
+          content_sha256: '5'.repeat(64),
+          availability: 'available',
+          excerpt: 'Legacy hydrated excerpt after completion.',
+        });
+      },
+    });
+
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText('Running', { exact: true }).first()).toBeVisible();
+    isCompleted = true;
+    await expect(page.getByText('Legacy Active-to-Complete Report')).toBeVisible({
+      timeout: 10_000,
+    });
+    await expect(page.getByText('Legacy hydrated excerpt after completion.')).toBeVisible({
+      timeout: 10_000,
+    });
+    expect(excerptCalls).toBeGreaterThanOrEqual(1);
+  });
+
+  n5Test('post-terminal evaluation completion does not abort an in-flight legacy excerpt request', async ({
+    page,
+  }, testInfo) => {
+    const runId = 'run-n5-eval-excerpt-race';
+    let isCompleted = false;
+    let evalSettled = false;
+    let excerptCalls = 0;
+    const firstExcerptStarted = createDeferred();
+    const postEvalArtifactsRequested = createDeferred();
+    const firstExcerptGate = createDeferred();
+    const fixtures = buildLegacyCompletionFixtures(runId, {
+      dryRun: false,
+      objective: 'Verify post-terminal evaluation sync does not abort in-flight excerpt hydration.',
+      title: 'Legacy Eval Sync Report',
+      summary: 'Legacy summary while post-terminal evaluation settles.',
+    });
+
+    const runtime = observeRuntime(page);
+
+    await installN5RunRouter(page, {
+      runId,
+      getRun: () =>
+        isCompleted
+          ? fixtures.run
+          : { ...fixtures.run, status: 'running', completed_at: null },
+      getArtifacts: () => {
+        if (evalSettled) postEvalArtifactsRequested.resolve();
+        return isCompleted ? [fixtures.artifact] : [];
+      },
+      getEvaluations: async () => {
+        if (!isCompleted) return buildPostTerminalEvalPayload(runId, false);
+        await firstExcerptStarted.promise;
+        evalSettled = true;
+        return buildPostTerminalEvalPayload(runId, true);
+      },
+      onEvidence: async (route) => {
+        await fulfillJson(route, fixtures.evidencePage);
+      },
+      onExcerpt: async (route) => {
+        excerptCalls += 1;
+        if (excerptCalls === 1) {
+          firstExcerptStarted.resolve();
+          await firstExcerptGate.promise;
+        }
+        await Promise.allSettled([
+          fulfillJson(route, {
+            evidence_id: 'ev-legacy-1',
+            run_id: runId,
+            locator: 'section:1',
+            content_sha256: '5'.repeat(64),
+            availability: 'available',
+            excerpt: 'Legacy hydrated excerpt after eval sync.',
+          }),
+        ]);
+      },
+    });
+
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText('Running', { exact: true }).first()).toBeVisible();
+    isCompleted = true;
+
+    await firstExcerptStarted.promise;
+    await postEvalArtifactsRequested.promise;
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
+    );
+    firstExcerptGate.resolve();
+
+    await expect(page.getByText('Legacy hydrated excerpt after eval sync.')).toBeVisible({
+      timeout: 10_000,
+    });
+    await finishRuntime(runtime, testInfo);
+    expect(excerptCalls).toBe(1);
+  });
+
+  n5Test('N5 supported v2 claims avoid false unavailable copy when excerpts are intentionally on demand', async ({
+    page,
+  }) => {
+    const runId = 'run-n5-v2-on-demand-claims';
+    const { runPayload, artifactPayload } = buildN3RunFixture(runId);
+    const excerptRequests: string[] = [];
+
+    const artifactWithClaims = {
+      ...artifactPayload,
+      report_view: {
+        ...artifactPayload.report_view,
+        findings: [
+          {
+            ...artifactPayload.report_view.findings[0],
+            citations: [
+              {
+                handle: 'cit:f1-ev1',
+                evidence_id: 'ev-page-1',
+                source_ref: 'Marsh Carbon Study (2025)',
+                resolvable: true,
+              },
+            ],
+          },
+          {
+            ...artifactPayload.report_view.findings[1],
+            citations: [
+              {
+                handle: 'cit:f2-ev-purged',
+                evidence_id: 'ev-purged-1',
+                source_ref: 'Purged Appendix (2025)',
+                resolvable: true,
+              },
+            ],
+          },
+        ],
+      },
+      evidence_ids: ['ev-page-1', 'ev-purged-1'],
+      claims: [
+        {
+          claim_id: 'claim-1',
+          artifact_id: artifactPayload.artifact_id,
+          claim_text: 'Coastal marshes sequester carbon at high rates.',
+          support_status: 'supported',
+          explanation: 'Backed by Marsh Carbon Study (2025).',
+          evidence_ids: ['ev-page-1'],
+        },
+        {
+          claim_id: 'claim-2',
+          artifact_id: artifactPayload.artifact_id,
+          claim_text: 'Purged appendix reported secondary rates.',
+          support_status: 'supported',
+          explanation: 'Source was purged after publication.',
+          evidence_ids: ['ev-purged-1'],
+        },
+      ],
+    };
+
+    await installN5RunRouter(page, {
+      runId,
+      getRun: () => ({
+        ...runPayload,
+        evidence_ids: ['ev-page-1', 'ev-purged-1'],
+      }),
+      getArtifacts: () => [artifactWithClaims],
+      getEvaluations: () => ({
+        run_id: runId,
+        items: [],
+        evaluator_states: [],
+        claim_supports: [],
+      }),
+      onEvidence: async (route) => {
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              evidence_id: 'ev-page-1',
+              source_type: 'uploaded_document',
+              source_uri: 'uploaded://doc-1',
+              locator: 'section:2',
+              content_sha256: '1'.repeat(64),
+              trust: 'user_supplied',
+              acquired_at: '2026-12-30T09:00:10Z',
+              source_status: 'available',
+            },
+            {
+              evidence_id: 'ev-purged-1',
+              source_type: 'uploaded_document',
+              source_uri: 'uploaded://doc-purged',
+              locator: 'section:9',
+              content_sha256: '9'.repeat(64),
+              trust: 'user_supplied',
+              acquired_at: '2026-12-30T09:00:11Z',
+              source_status: 'source_purged',
+            },
+          ],
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+      onExcerpt: async (route, evidenceId) => {
+        excerptRequests.push(evidenceId);
+        await route.abort();
+      },
+    });
+
+    await page.goto(`/app/runs/${runId}`);
+    const claimsRegion = page.getByRole('region', { name: /Claims and support/i });
+    const supportedClaim = claimsRegion.locator('li', {
+      hasText: 'Coastal marshes sequester carbon at high rates.',
+    });
+    const purgedClaim = claimsRegion.locator('li', {
+      hasText: 'Purged appendix reported secondary rates.',
+    });
+
+    await expect(supportedClaim).toBeVisible();
+    await expect(supportedClaim.getByText('Supported', { exact: true })).toBeVisible();
+    await expect(supportedClaim.getByText(/on demand/i)).toBeVisible();
+    await expect(
+      supportedClaim.getByText(/has no exact excerpt available|cannot provide an exact excerpt|not available for independent verification/i),
+    ).toHaveCount(0);
+
+    await expect(purgedClaim).toBeVisible();
+    await expect(purgedClaim.getByText(/Unknown support/i)).toBeVisible();
+    await expect(purgedClaim.getByText(/not available for independent verification/i)).toBeVisible();
+    await expect(purgedClaim.getByText(/on demand/i)).toHaveCount(0);
+    expect(excerptRequests).toEqual([]);
+  });
+
+  n5Test('pre-terminal non-report snapshot artifact does not auto-hydrate excerpts before terminal v2 report confirmation', async ({
+    page,
+  }) => {
+    const runId = 'run-n5-snapshot-before-v2';
+    const { runPayload, artifactPayload } = buildN3RunFixture(runId);
+    const snapshotArtifact = {
+      artifact_id: `art-snapshot-${runId}`,
+      run_id: runId,
+      type: 'evidence_snapshot',
+      schema_version: '1.0.0',
+      workflow_id: 'literature-review',
+      workflow_version: '2.0.0',
+      status: 'final',
+      content_sha256: '7'.repeat(64),
+      content: { summary: 'Intermediate evidence snapshot while run is active.' },
+      evidence_ids: ['ev-page-1'],
+      claims: [],
+    };
+    let isCompleted = false;
+    const terminalArtifactsGate = createDeferred();
+    const terminalArtifactsRequested = createDeferred();
+    const excerptRequests: string[] = [];
+
+    await installN5RunRouter(page, {
+      runId,
+      getRun: () =>
+        isCompleted
+          ? { ...runPayload, artifact_ids: [snapshotArtifact.artifact_id, artifactPayload.artifact_id] }
+          : {
+              ...runPayload,
+              status: 'running',
+              completed_at: null,
+              artifact_ids: [snapshotArtifact.artifact_id],
+            },
+      getArtifacts: async () => {
+        if (!isCompleted) return [snapshotArtifact];
+        terminalArtifactsRequested.resolve();
+        await terminalArtifactsGate.promise;
+        return [snapshotArtifact, artifactPayload];
+      },
+      getEvaluations: () => ({
+        run_id: runId,
+        items: [],
+        evaluator_states: [],
+        claim_supports: [],
+      }),
+      onEvidence: async (route) => {
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              evidence_id: 'ev-page-1',
+              source_type: 'uploaded_document',
+              source_uri: 'uploaded://doc-1',
+              locator: 'section:2',
+              content_sha256: '1'.repeat(64),
+              trust: 'user_supplied',
+              acquired_at: '2026-12-30T09:00:10Z',
+              source_status: 'available',
+            },
+          ],
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+      onExcerpt: async (route, evidenceId) => {
+        excerptRequests.push(evidenceId);
+        await fulfillJson(route, {
+          evidence_id: evidenceId,
+          run_id: runId,
+          locator: 'section:2',
+          content_sha256: '1'.repeat(64),
+          availability: 'available',
+          excerpt: 'Unexpected auto-hydrated excerpt during v2 transition.',
+        });
+      },
+    });
+
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText('Running', { exact: true }).first()).toBeVisible();
+    isCompleted = true;
+    await terminalArtifactsRequested.promise;
+    // Wait for the terminal run status to render while terminal /artifacts has not settled yet.
+    await expect(page.getByText('Completed', { exact: true }).first()).toBeVisible();
+    expect(excerptRequests).toEqual([]);
+
+    terminalArtifactsGate.resolve();
+    await expect(page.getByText(/Coastal marshes sequester carbon at high rates/i).first()).toBeVisible({
+      timeout: 10_000,
+    });
+    expect(excerptRequests).toEqual([]);
+  });
+
+  n5Test('terminal run with only a non-report artifact preserves true legacy excerpt hydration after terminal confirmation', async ({
+    page,
+  }) => {
+    const runId = 'run-n5-true-legacy-non-report';
+    const fixtures = buildLegacyCompletionFixtures(runId, {
+      dryRun: false,
+      objective: 'Verify true legacy run with only a non-report artifact hydrates excerpts after terminal confirmation.',
+      title: 'Legacy Snapshot',
+      summary: 'Non-report legacy summary.',
+    });
+    const nonReportArtifact = {
+      ...fixtures.artifact,
+      type: 'evidence_snapshot',
+    };
+    let excerptCalls = 0;
+
+    await installN5RunRouter(page, {
+      runId,
+      getRun: () => fixtures.run,
+      getArtifacts: () => [nonReportArtifact],
+      getEvaluations: () => ({
+        run_id: runId,
+        items: [],
+        evaluator_states: [],
+        claim_supports: [],
+      }),
+      onEvidence: async (route) => {
+        await fulfillJson(route, fixtures.evidencePage);
+      },
+      onExcerpt: async (route) => {
+        excerptCalls += 1;
+        await fulfillJson(route, {
+          evidence_id: 'ev-legacy-1',
+          run_id: runId,
+          locator: 'section:1',
+          content_sha256: '5'.repeat(64),
+          availability: 'available',
+          excerpt: 'Confirmed legacy non-report hydrated excerpt.',
+        });
+      },
+    });
+
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText('Confirmed legacy non-report hydrated excerpt.')).toBeVisible({
+      timeout: 10_000,
+    });
+    expect(excerptCalls).toBeGreaterThanOrEqual(1);
+  });
+
+  n5Test('transient /artifacts error then retry on legacy run rehydrates metadata-only evidence excerpts', async ({
+    page,
+  }) => {
+    const runId = 'run-n5-artifacts-error-retry-legacy';
+    const fixtures = buildLegacyCompletionFixtures(runId, {
+      dryRun: false,
+      objective: 'Verify transient /artifacts failure followed by retry rehydrates legacy evidence excerpts.',
+      title: 'Legacy Retry Report',
+      summary: 'Legacy report recovered after transient /artifacts error.',
+    });
+    let artifactsShouldFail = true;
+    let evidenceCalls = 0;
+    let excerptCalls = 0;
+
+    await installN5RunRouter(page, {
+      runId,
+      getRun: () => fixtures.run,
+      getArtifacts: () => [fixtures.artifact],
+      getEvaluations: () => ({
+        run_id: runId,
+        items: [],
+        evaluator_states: [],
+        claim_supports: [],
+      }),
+      onEvidence: async (route) => {
+        evidenceCalls += 1;
+        await fulfillJson(route, fixtures.evidencePage);
+      },
+      onExcerpt: async (route) => {
+        excerptCalls += 1;
+        await fulfillJson(route, {
+          evidence_id: 'ev-legacy-1',
+          run_id: runId,
+          locator: 'section:1',
+          content_sha256: '5'.repeat(64),
+          availability: 'available',
+          excerpt: 'Rehydrated legacy excerpt after artifacts retry.',
+        });
+      },
+    });
+
+    await page.route(`**/runs/${runId}/artifacts*`, async (route) => {
+      if (artifactsShouldFail) {
+        await route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ detail: 'artifacts temporarily unavailable' }),
+        });
+        return;
+      }
+      await route.fallback();
+    });
+
+    await page.goto(`/app/runs/${runId}`);
+    const retryArtifactsButton = page.getByRole('button', { name: 'Retry artifacts' });
+    await expect(retryArtifactsButton).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByRole('article', { name: 'section:1' })).toBeVisible({
+      timeout: 10_000,
+    });
+    // Ensure the page is already focused before retrying /artifacts so clicking Retry does not rely on a window focus event.
+    await page.getByRole('heading', { name: 'Run detail' }).click();
+    await expect.poll(() => page.evaluate(() => document.hasFocus())).toBe(true);
+    await expect.poll(() => evidenceCalls).toBeGreaterThanOrEqual(1);
+    await expect(page.getByText('Rehydrated legacy excerpt after artifacts retry.')).toHaveCount(0);
+    expect(excerptCalls).toBe(0);
+
+    artifactsShouldFail = false;
+    await retryArtifactsButton.dispatchEvent('click');
+
+    await expect(page.getByText('Rehydrated legacy excerpt after artifacts retry.')).toBeVisible({
+      timeout: 5_000,
+    });
+    expect(excerptCalls).toBeGreaterThanOrEqual(1);
+  });
+
+  n5Test('preserves integrity warnings and degrades supported v2 claim after evidence purge or absence', async ({
+    page,
+  }) => {
+    const runId = 'run-n5-v2-claim-purge-absent';
+    let evidenceMode: 'available' | 'purged' | 'absent' = 'available';
+    const excerptRequests: string[] = [];
+
+    const runPayload = {
+      run_id: runId,
+      status: 'completed',
+      dry_run: true,
+      objective: 'Verify supported v2 claims degrade when evidence is purged or absent.',
+      workflow_id: 'literature-review',
+      workflow_version: '2.0.0',
+      routing_policy_version: '1.0.0',
+      created_at: '2026-12-30T09:00:00Z',
+      updated_at: '2026-12-30T09:01:00Z',
+      started_at: '2026-12-30T09:00:01Z',
+      completed_at: '2026-12-30T09:01:00Z',
+      artifact_ids: [`art-${runId}`],
+      evidence_ids: ['ev-v2-1'],
+    };
+
+    const findingText = 'Uploaded cohort data confirms the baseline effect.';
+    const artifactPayload = {
+      artifact_id: `art-${runId}`,
+      run_id: runId,
+      type: 'research_report',
+      schema_version: '2.0.0',
+      workflow_id: 'literature-review',
+      workflow_version: '2.0.0',
+      status: 'final',
+      content_sha256: 'a'.repeat(64),
+      report_status: 'v2',
+      content: { title: 'Unused legacy fallback', summary: 'Unused' },
+      report_view: {
+        report_version: 'v2',
+        inventory_version: 'material-claim:1.0',
+        prose_sha256: 'b'.repeat(64),
+        display_text: findingText,
+        findings: [
+          {
+            finding_id: 'finding-1',
+            ordinal: 0,
+            text: findingText,
+            prose_span: [0, Array.from(findingText).length],
+            claim_ids: ['claim-v2-1'],
+            citations: [
+              {
+                handle: 'cit:f1-ev1',
+                evidence_id: 'ev-v2-1',
+                source_ref: 'Cohort Upload (2026)',
+                resolvable: true,
+              },
+            ],
+            unresolved_refs: [],
+          },
+        ],
+      },
+      evidence_ids: ['ev-v2-1'],
+      claims: [
+        {
+          claim_id: 'claim-v2-1',
+          claim_text: findingText,
+          artifact_id: `art-${runId}`,
+          evidence_ids: ['ev-v2-1'],
+          support_status: 'supported',
+          explanation: 'Supported by uploaded cohort data.',
+        },
+      ],
+    };
+
+    await installN5RunRouter(page, {
+      runId,
+      getRun: () => runPayload,
+      getArtifacts: () => [artifactPayload],
+      getEvaluations: () => ({
+        run_id: runId,
+        items: [],
+        evaluator_states: [],
+        claim_supports: [],
+      }),
+      onEvidence: async (route) => {
+        const items =
+          evidenceMode === 'absent'
+            ? []
+            : [
+                {
+                  evidence_id: 'ev-v2-1',
+                  source_type: 'uploaded_document',
+                  source_uri: 'uploaded://cohort-1',
+                  locator: 'section:1',
+                  content_sha256: '1'.repeat(64),
+                  trust: 'user_supplied',
+                  acquired_at: '2026-12-30T09:00:10Z',
+                  source_status: evidenceMode === 'purged' ? 'source_purged' : 'available',
+                },
+              ];
+        await fulfillJson(route, {
+          run_id: runId,
+          items,
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+      onExcerpt: async (route, evidenceId) => {
+        excerptRequests.push(evidenceId);
+        await route.fulfill({ status: 404, body: '{}' });
+      },
+    });
+
+    // 1. Before deletion: available v2 evidence keeps Supported badge with no warnings and no excerpt reads.
+    await page.goto(`/app/runs/${runId}`);
+    const claimItem = page.locator('li.run-claim').filter({
+      hasText: 'Uploaded cohort data confirms the baseline effect.',
+    });
+    await expect(claimItem.getByText('Supported', { exact: true })).toBeVisible();
+    await expect(page.getByText('Some evidence records failed run-integrity checks.')).toHaveCount(0);
+    expect(excerptRequests).toEqual([]);
+
+    // 2. After purge: badge degrades and integrity warning appears without automatic excerpt reads.
+    evidenceMode = 'purged';
+    await page.reload();
+    await expect(claimItem.getByText(/Unknown support/)).toBeVisible();
+    await expect(claimItem.getByText('Supported', { exact: true })).toHaveCount(0);
+    await expect(
+      claimItem.getByText('1 linked evidence record is not available for independent verification.'),
+    ).toBeVisible();
+    await expect(page.getByText('Some evidence records failed run-integrity checks.')).toBeVisible();
+    await expect(
+      page.getByText(
+        'Claim claim-v2-1 references evidence ev-v2-1, but its availability is unavailable; reported support cannot be independently verified.',
+      ),
+    ).toBeVisible();
+    expect(excerptRequests).toEqual([]);
+
+    // 3. When evidence is absent: badge degrades and missing-evidence integrity warning appears.
+    evidenceMode = 'absent';
+    await page.reload();
+    await expect(claimItem.getByText(/Unknown support/)).toBeVisible();
+    await expect(
+      claimItem.getByText(
+        '1 linked evidence record is missing, so the reported support cannot be independently verified.',
+      ),
+    ).toBeVisible();
+    await expect(
+      page.getByText(
+        'Claim claim-v2-1 references missing evidence ev-v2-1; its reported support cannot be independently verified.',
+      ),
+    ).toBeVisible();
+    expect(excerptRequests).toEqual([]);
+  });
+
+  n5Test('distinguishes out-of-inventory claim evidence IDs from truncated pagination on v2 runs', async ({
+    page,
+  }) => {
+    const runId = 'run-n5-v2-inventory-vs-truncated';
+    const excerptRequests: string[] = [];
+
+    const runPayload = {
+      run_id: runId,
+      status: 'completed',
+      dry_run: true,
+      objective: 'Distinguish out-of-inventory claim IDs from truncated pagination on v2 runs.',
+      workflow_id: 'literature-review',
+      workflow_version: '2.0.0',
+      routing_policy_version: '1.0.0',
+      created_at: '2026-12-30T09:00:00Z',
+      updated_at: '2026-12-30T09:01:00Z',
+      started_at: '2026-12-30T09:00:01Z',
+      completed_at: '2026-12-30T09:01:00Z',
+      artifact_ids: [`art-${runId}`],
+      evidence_ids: ['ev-page-1', 'ev-page-2'],
+    };
+
+    const findingText = 'Page 1 evidence is loaded and available.';
+    const artifactPayload = {
+      artifact_id: `art-${runId}`,
+      run_id: runId,
+      type: 'research_report',
+      schema_version: '2.0.0',
+      workflow_id: 'literature-review',
+      workflow_version: '2.0.0',
+      status: 'final',
+      content_sha256: 'b'.repeat(64),
+      report_status: 'v2',
+      content: { title: 'Unused legacy fallback', summary: 'Unused' },
+      report_view: {
+        report_version: 'v2',
+        inventory_version: 'material-claim:1.0',
+        prose_sha256: 'c'.repeat(64),
+        display_text: findingText,
+        findings: [
+          {
+            finding_id: 'finding-1',
+            ordinal: 0,
+            text: findingText,
+            prose_span: [0, Array.from(findingText).length],
+            claim_ids: [
+              'claim-loaded',
+              'claim-truncated',
+              'claim-out-of-inventory',
+              'claim-zero-evidence',
+            ],
+            citations: [
+              {
+                handle: 'cit:f1-ev1',
+                evidence_id: 'ev-page-1',
+                source_ref: 'Page 1 Source',
+                resolvable: true,
+              },
+            ],
+            unresolved_refs: [],
+          },
+        ],
+      },
+      evidence_ids: ['ev-page-1', 'ev-page-2', 'ev-unmatched-99'],
+      claims: [
+        {
+          claim_id: 'claim-loaded',
+          claim_text: 'Loaded v2 evidence supports this claim.',
+          artifact_id: `art-${runId}`,
+          evidence_ids: ['ev-page-1'],
+          support_status: 'supported',
+          explanation: 'Backed by ev-page-1.',
+        },
+        {
+          claim_id: 'claim-truncated',
+          claim_text: 'Unloaded page-2 evidence sits beyond the page limit.',
+          artifact_id: `art-${runId}`,
+          evidence_ids: ['ev-page-2'],
+          support_status: 'supported',
+          explanation: 'Backed by ev-page-2 in run inventory.',
+        },
+        {
+          claim_id: 'claim-out-of-inventory',
+          claim_text: 'Unmatched evidence ID is absent from run inventory.',
+          artifact_id: `art-${runId}`,
+          evidence_ids: ['ev-unmatched-99'],
+          support_status: 'supported',
+          explanation: 'Cites an out-of-inventory evidence ID.',
+        },
+        {
+          claim_id: 'claim-zero-evidence',
+          claim_text: 'Zero linked evidence cannot earn an unqualified supported badge.',
+          artifact_id: `art-${runId}`,
+          evidence_ids: [],
+          support_status: 'supported',
+          explanation: 'Reports supported with no linked evidence.',
+        },
+        {
+          claim_id: 'claim-unlisted-artifact',
+          claim_text: 'Artifact claim ID absent from v2 report findings must be rejected.',
+          artifact_id: `art-${runId}`,
+          evidence_ids: ['ev-page-1'],
+          support_status: 'supported',
+          explanation: 'Not listed in reportView.findings claim_ids.',
+        },
+      ],
+    };
+
+    const artifactsServed = createDeferred();
+    await installN5RunRouter(page, {
+      runId,
+      getRun: () => runPayload,
+      getArtifacts: () => {
+        artifactsServed.resolve();
+        return [artifactPayload];
+      },
+      getEvaluations: async () => {
+        await artifactsServed.promise;
+        return {
+          run_id: runId,
+          items: [],
+          evaluator_states: [],
+          claim_supports: [
+            {
+              claim_support_id: 'cs-unlisted-live',
+              run_id: runId,
+              artifact_id: `art-${runId}`,
+              claim_id: 'claim-unlisted-live',
+              claim_text: 'Live overlay claim ID absent from v2 report findings must be rejected.',
+              status: 'supported',
+              evidence_ids: ['ev-page-1'],
+              evaluator_id: 'claim-support',
+              evaluator_version: '1.0.0',
+              producer_kind: 'deterministic',
+              explanation: 'Live overlay for an unlisted v2 claim ID.',
+              evaluated_at: '2026-12-30T09:03:00Z',
+            },
+          ],
+        };
+      },
+      onEvidence: async (route, url) => {
+        if (!url.searchParams.get('cursor')) {
+          await fulfillJson(route, {
+            run_id: runId,
+            items: [
+              {
+                evidence_id: 'ev-page-1',
+                source_type: 'search_result',
+                source_uri: 'https://example.test/page-1',
+                locator: 'section:1',
+                content_sha256: '1'.repeat(64),
+                trust: 'external_untrusted',
+                acquired_at: '2026-12-30T09:00:10Z',
+                source_status: 'available',
+              },
+            ],
+            next_cursor: 'cursor-page-2',
+            has_more: true,
+          });
+          return;
+        }
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [],
+          next_cursor: null,
+          has_more: true,
+        });
+      },
+      onExcerpt: async (route, evidenceId) => {
+        excerptRequests.push(evidenceId);
+        await route.fulfill({ status: 404, body: '{}' });
+      },
+    });
+
+    await page.goto(`/app/runs/${runId}`);
+    await expect(page.getByText('Showing first 1 evidence records.')).toBeVisible();
+
+    const loadedClaim = page.locator('li.run-claim').filter({
+      hasText: 'Loaded v2 evidence supports this claim.',
+    });
+    await expect(loadedClaim.getByText('Supported', { exact: true })).toBeVisible();
+
+    const truncatedClaim = page.locator('li.run-claim').filter({
+      hasText: 'Unloaded page-2 evidence sits beyond the page limit.',
+    });
+    await expect(truncatedClaim.getByText(/Unknown support/)).toBeVisible();
+    await expect(truncatedClaim.getByText(/evidence not loaded/i).first()).toBeVisible();
+    await expect(truncatedClaim.getByText(/missing/i)).toHaveCount(0);
+    await expect(
+      page.getByText(/Claim claim-truncated references missing evidence/i),
+    ).toHaveCount(0);
+
+    const outOfInventoryClaim = page.locator('li.run-claim').filter({
+      hasText: 'Unmatched evidence ID is absent from run inventory.',
+    });
+    await expect(outOfInventoryClaim.getByText(/Unknown support/)).toBeVisible();
+    await expect(
+      outOfInventoryClaim.getByText(
+        '1 linked evidence record is missing, so the reported support cannot be independently verified.',
+      ),
+    ).toBeVisible();
+    await expect(
+      page.getByText(
+        'Claim claim-out-of-inventory references missing evidence ev-unmatched-99; its reported support cannot be independently verified.',
+      ),
+    ).toBeVisible();
+
+    const zeroEvidenceClaim = page.locator('li.run-claim').filter({
+      hasText: 'Zero linked evidence cannot earn an unqualified supported badge.',
+    });
+    await expect(zeroEvidenceClaim.getByText(/Unknown support/)).toBeVisible();
+    await expect(zeroEvidenceClaim.getByText('Supported', { exact: true })).toHaveCount(0);
+    await expect(
+      page.getByText(/A positive support status requires at least one evidence reference/i),
+    ).toBeVisible();
+
+    await expect(
+      page.getByText('Artifact claim ID absent from v2 report findings must be rejected.'),
+    ).toHaveCount(0);
+    await expect(
+      page.getByText('Live overlay claim ID absent from v2 report findings must be rejected.'),
+    ).toHaveCount(0);
+    await expect(
+      page.getByText(
+        'Claim claim-unlisted-artifact is not listed in the v2 report findings; its reported support cannot be independently verified.',
+      ),
+    ).toBeVisible();
+    await expect(
+      page.getByText(
+        'Claim claim-unlisted-live is not listed in the v2 report findings; its reported support cannot be independently verified.',
+      ),
+    ).toBeVisible();
+    expect(excerptRequests).toEqual([]);
+  });
+
+  n5Test('requires a resolvable inline citation for the claim supporting evidence ID on v2 runs', async ({
+    page,
+  }) => {
+    const runId = 'run-n5-v2-claim-citation-match';
+    const excerptRequests: string[] = [];
+
+    const runPayload = {
+      run_id: runId,
+      status: 'completed',
+      dry_run: true,
+      objective: 'Verify v2 claim support requires a resolvable finding citation for the actual supporting evidence ID.',
+      workflow_id: 'literature-review',
+      workflow_version: '2.0.0',
+      routing_policy_version: '1.0.0',
+      created_at: '2026-12-30T09:00:00Z',
+      updated_at: '2026-12-30T09:01:00Z',
+      started_at: '2026-12-30T09:00:01Z',
+      completed_at: '2026-12-30T09:01:00Z',
+      artifact_ids: [`art-${runId}`],
+      evidence_ids: ['ev-a', 'ev-b', 'ev-c'],
+    };
+
+    const finding1Text = 'Finding one cites source A only.';
+    const finding2Text = 'Finding two cites source B for a different claim.';
+    const finding3Text = 'Finding three has an unresolved citation for source C.';
+    const displayText = `${finding1Text}\n\n${finding2Text}\n\n${finding3Text}`;
+    const f1End = Array.from(finding1Text).length;
+    const f2Start = f1End + 2;
+    const f2End = f2Start + Array.from(finding2Text).length;
+    const f3Start = f2End + 2;
+    const f3End = Array.from(displayText).length;
+
+    const artifactPayload = {
+      artifact_id: `art-${runId}`,
+      run_id: runId,
+      type: 'research_report',
+      schema_version: '2.0.0',
+      workflow_id: 'literature-review',
+      workflow_version: '2.0.0',
+      status: 'final',
+      content_sha256: 'a'.repeat(64),
+      report_status: 'v2',
+      content: { title: 'Unused legacy fallback', summary: 'Unused' },
+      report_view: {
+        report_version: 'v2',
+        inventory_version: 'material-claim:1.0',
+        prose_sha256: 'b'.repeat(64),
+        display_text: displayText,
+        findings: [
+          {
+            finding_id: 'finding-1',
+            ordinal: 0,
+            text: finding1Text,
+            prose_span: [0, f1End],
+            claim_ids: ['claim-matching', 'claim-mismatched'],
+            citations: [
+              {
+                handle: 'cit:f1-ev-a',
+                evidence_id: 'ev-a',
+                source_ref: 'Source A',
+                resolvable: true,
+              },
+            ],
+            unresolved_refs: [],
+          },
+          {
+            finding_id: 'finding-2',
+            ordinal: 1,
+            text: finding2Text,
+            prose_span: [f2Start, f2End],
+            claim_ids: ['claim-other'],
+            citations: [
+              {
+                handle: 'cit:f2-ev-b',
+                evidence_id: 'ev-b',
+                source_ref: 'Source B',
+                resolvable: true,
+              },
+            ],
+            unresolved_refs: [],
+          },
+          {
+            finding_id: 'finding-3',
+            ordinal: 2,
+            text: finding3Text,
+            prose_span: [f3Start, f3End],
+            claim_ids: ['claim-unresolved'],
+            citations: [
+              {
+                handle: 'cit:f3-ev-c',
+                evidence_id: 'ev-c',
+                source_ref: 'Source C',
+                resolvable: false,
+              },
+            ],
+            unresolved_refs: [],
+          },
+        ],
+      },
+      evidence_ids: ['ev-a', 'ev-b', 'ev-c'],
+      claims: [
+        {
+          claim_id: 'claim-matching',
+          claim_text: 'Positive matching claim cites resolvable evidence A.',
+          artifact_id: `art-${runId}`,
+          evidence_ids: ['ev-a'],
+          support_status: 'supported',
+          explanation: 'Backed by resolvable citation for ev-a in finding-1.',
+        },
+        {
+          claim_id: 'claim-mismatched',
+          claim_text: 'Mismatched claim references available evidence B while finding cites only A.',
+          artifact_id: `art-${runId}`,
+          evidence_ids: ['ev-b'],
+          support_status: 'supported',
+          explanation: 'References ev-b which is only cited on another finding.',
+        },
+        {
+          claim_id: 'claim-unresolved',
+          claim_text: 'Unresolved citation claim references available evidence C with resolvable false.',
+          artifact_id: `art-${runId}`,
+          evidence_ids: ['ev-c'],
+          support_status: 'supported',
+          explanation: 'References ev-c whose finding citation is not resolvable.',
+        },
+      ],
+    };
+
+    await installN5RunRouter(page, {
+      runId,
+      getRun: () => runPayload,
+      getArtifacts: () => [artifactPayload],
+      getEvaluations: () => ({
+        run_id: runId,
+        items: [],
+        evaluator_states: [],
+        claim_supports: [],
+      }),
+      onEvidence: async (route) => {
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              evidence_id: 'ev-a',
+              source_type: 'search_result',
+              source_uri: 'https://example.test/source-a',
+              locator: 'section:1',
+              content_sha256: '1'.repeat(64),
+              trust: 'external_untrusted',
+              acquired_at: '2026-12-30T09:00:10Z',
+              source_status: 'available',
+            },
+            {
+              evidence_id: 'ev-b',
+              source_type: 'search_result',
+              source_uri: 'https://example.test/source-b',
+              locator: 'section:2',
+              content_sha256: '2'.repeat(64),
+              trust: 'external_untrusted',
+              acquired_at: '2026-12-30T09:00:11Z',
+              source_status: 'available',
+            },
+            {
+              evidence_id: 'ev-c',
+              source_type: 'search_result',
+              source_uri: 'https://example.test/source-c',
+              locator: 'section:3',
+              content_sha256: '3'.repeat(64),
+              trust: 'external_untrusted',
+              acquired_at: '2026-12-30T09:00:12Z',
+              source_status: 'available',
+            },
+          ],
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+      onExcerpt: async (route, evidenceId) => {
+        excerptRequests.push(evidenceId);
+        await route.fulfill({ status: 404, body: '{}' });
+      },
+    });
+
+    await page.goto(`/app/runs/${runId}`);
+
+    // 1. Positive matching: finding-1 has a resolvable citation for ev-a.
+    const matchingClaim = page.locator('li.run-claim').filter({
+      hasText: 'Positive matching claim cites resolvable evidence A.',
+    });
+    await expect(matchingClaim.getByText('Supported', { exact: true })).toBeVisible();
+    await expect(
+      matchingClaim.getByText(
+        'Linked evidence excerpts load on demand from the inline report citations above.',
+      ),
+    ).toBeVisible();
+    await expect(page.getByText(/Claim claim-matching/i)).toHaveCount(0);
+
+    // 2. Mismatched B: finding-1 cites only ev-a (ev-b is cited only in finding-2 for another claim).
+    const mismatchedClaim = page.locator('li.run-claim').filter({
+      hasText: 'Mismatched claim references available evidence B while finding cites only A.',
+    });
+    await expect(mismatchedClaim.getByText(/Unknown support/)).toBeVisible();
+    await expect(mismatchedClaim.getByText('Supported', { exact: true })).toHaveCount(0);
+    await expect(
+      mismatchedClaim.getByText(
+        'Linked evidence excerpts load on demand from the inline report citations above.',
+      ),
+    ).toHaveCount(0);
+    await expect(
+      mismatchedClaim.getByText(
+        '1 linked evidence record has no resolvable inline report citation for this claim, so the reported support cannot be independently verified.',
+      ),
+    ).toBeVisible();
+    await expect(
+      page.getByText(
+        'Claim claim-mismatched references evidence ev-b, which has no resolvable citation in the corresponding report finding; reported support cannot be independently verified.',
+      ),
+    ).toBeVisible();
+
+    // 3. Unresolved citation: finding-3 cites ev-c with resolvable: false.
+    const unresolvedClaim = page.locator('li.run-claim').filter({
+      hasText: 'Unresolved citation claim references available evidence C with resolvable false.',
+    });
+    await expect(unresolvedClaim.getByText(/Unknown support/)).toBeVisible();
+    await expect(unresolvedClaim.getByText('Supported', { exact: true })).toHaveCount(0);
+    await expect(
+      unresolvedClaim.getByText(
+        'Linked evidence excerpts load on demand from the inline report citations above.',
+      ),
+    ).toHaveCount(0);
+    await expect(
+      unresolvedClaim.getByText(
+        '1 linked evidence record has no resolvable inline report citation for this claim, so the reported support cannot be independently verified.',
+      ),
+    ).toBeVisible();
+    await expect(
+      page.getByText(
+        'Claim claim-unresolved references evidence ev-c, which has no resolvable citation in the corresponding report finding; reported support cannot be independently verified.',
+      ),
+    ).toBeVisible();
+
+    expect(excerptRequests).toEqual([]);
+  });
+
+  n5Test('active run with empty cached evidence recovers v2 evidence metadata after failed terminal artifacts retry without fetching excerpts', async ({
+    page,
+  }) => {
+    const runId = 'run-n5-empty-running-retry-v2';
+    let isCompleted = false;
+    let artifactsShouldFail = true;
+    let lastFailedArtifactAt = 0;
+    const excerptRequests: string[] = [];
+
+    const completedRun = {
+      run_id: runId,
+      status: 'completed',
+      dry_run: true,
+      objective: 'Verify v2 evidence metadata updates after retrying a failed terminal artifacts refresh from an empty running cache.',
+      workflow_id: 'literature-review',
+      workflow_version: '2.0.0',
+      routing_policy_version: '1.0.0',
+      created_at: '2026-12-30T09:00:00Z',
+      updated_at: '2026-12-30T09:01:00Z',
+      started_at: '2026-12-30T09:00:01Z',
+      completed_at: '2026-12-30T09:01:00Z',
+      artifact_ids: [`art-${runId}`],
+      evidence_ids: ['ev-v2-terminal'],
+    };
+
+    const v2FindingText = 'Terminal v2 evidence metadata should populate without excerpt reads.';
+    const v2Artifact = {
+      artifact_id: `art-${runId}`,
+      run_id: runId,
+      type: 'research_report',
+      schema_version: '2.0.0',
+      workflow_id: 'literature-review',
+      workflow_version: '2.0.0',
+      status: 'final',
+      content_sha256: 'd'.repeat(64),
+      report_status: 'v2',
+      content: { title: 'Unused legacy fallback', summary: 'Unused' },
+      report_view: {
+        report_version: 'v2',
+        inventory_version: 'material-claim:1.0',
+        prose_sha256: 'e'.repeat(64),
+        display_text: v2FindingText,
+        findings: [
+          {
+            finding_id: 'finding-1',
+            ordinal: 0,
+            text: v2FindingText,
+            prose_span: [0, Array.from(v2FindingText).length],
+            claim_ids: [],
+            citations: [
+              {
+                handle: 'cit:f1-terminal',
+                evidence_id: 'ev-v2-terminal',
+                source_ref: 'Terminal V2 Source',
+                resolvable: true,
+              },
+            ],
+            unresolved_refs: [],
+          },
+        ],
+      },
+      evidence_ids: ['ev-v2-terminal'],
+      claims: [],
+    };
+
+    let runningEvidenceCount = 0;
+    await installN5RunRouter(page, {
+      runId,
+      getRun: () =>
+        isCompleted
+          ? completedRun
+          : {
+              ...completedRun,
+              status: 'running',
+              completed_at: null,
+              artifact_ids: [],
+              evidence_ids: [],
+            },
+      getArtifacts: () => (isCompleted ? [v2Artifact] : []),
+      getEvaluations: () => ({
+        run_id: runId,
+        items: [],
+        evaluator_states: [],
+        claim_supports: [],
+      }),
+      onEvidence: async (route) => {
+        if (!isCompleted || artifactsShouldFail) {
+          runningEvidenceCount += 1;
+          await fulfillJson(route, {
+            run_id: runId,
+            items: [],
+            next_cursor: null,
+            has_more: false,
+          });
+          return;
+        }
+        await fulfillJson(route, {
+          run_id: runId,
+          items: [
+            {
+              evidence_id: 'ev-v2-terminal',
+              source_type: 'uploaded_document',
+              source_uri: 'uploaded://terminal-v2-doc',
+              locator: 'section:4',
+              content_sha256: '4'.repeat(64),
+              trust: 'user_supplied',
+              acquired_at: '2026-12-30T09:00:50Z',
+              source_status: 'available',
+            },
+          ],
+          next_cursor: null,
+          has_more: false,
+        });
+      },
+      onExcerpt: async (route, evidenceId) => {
+        excerptRequests.push(evidenceId);
+        await fulfillJson(route, {
+          evidence_id: evidenceId,
+          run_id: runId,
+          locator: 'section:4',
+          content_sha256: '4'.repeat(64),
+          availability: 'available',
+          excerpt: 'Unexpected automatic v2 excerpt read.',
+        });
+      },
+    });
+
+    await page.route(`**/runs/${runId}/artifacts*`, async (route) => {
+      if (isCompleted && artifactsShouldFail) {
+        lastFailedArtifactAt = Date.now();
+        await route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ detail: 'terminal artifacts temporarily unavailable' }),
+        });
+        return;
+      }
+      await route.fallback();
+    });
+
+    await page.goto(`/app/runs/${runId}`);
+    await page.getByRole('heading', { name: 'Run detail' }).click();
+    await expect.poll(() => page.evaluate(() => document.hasFocus())).toBe(true);
+    await expect(page.getByText('Running', { exact: true }).first()).toBeVisible();
+    await expect.poll(() => runningEvidenceCount).toBeGreaterThanOrEqual(1);
+
+    isCompleted = true;
+    const retryArtifactsButton = page.getByRole('button', { name: 'Retry artifacts' });
+    await expect(page.getByText('Completed', { exact: true }).first()).toBeVisible({
+      timeout: 10_000,
+    });
+    await expect(retryArtifactsButton).toBeVisible({ timeout: 10_000 });
+    await expect
+      .poll(() => Date.now() - lastFailedArtifactAt, { timeout: 12_000 })
+      .toBeGreaterThanOrEqual(2_500);
+    await expect(page.getByRole('article', { name: 'section:4' })).toHaveCount(0);
+    expect(excerptRequests).toEqual([]);
+
+    artifactsShouldFail = false;
+    await retryArtifactsButton.dispatchEvent('click');
+
+    await expect(page.getByText(v2FindingText)).toBeVisible({ timeout: 5_000 });
+    await expect(page.getByRole('article', { name: 'section:4' })).toBeVisible({ timeout: 5_000 });
+    expect(excerptRequests).toEqual([]);
+  });
+
+  n5Test('active run with empty cached evidence recovers legacy evidence metadata and excerpt after failed terminal artifacts retry', async ({
+    page,
+  }) => {
+    const runId = 'run-n5-empty-running-retry-legacy';
+    const fixtures = buildLegacyCompletionFixtures(runId, {
+      dryRun: false,
+      objective: 'Verify legacy evidence metadata and excerpts update after retrying a failed terminal artifacts refresh from an empty running cache.',
+      title: 'Recovered Legacy Terminal Report',
+      summary: 'Legacy report recovered after empty running cache and terminal artifact retry.',
+    });
+    let isCompleted = false;
+    let artifactsShouldFail = true;
+    let lastFailedArtifactAt = 0;
+    let runningEvidenceCount = 0;
+    let excerptCalls = 0;
+
+    await installN5RunRouter(page, {
+      runId,
+      getRun: () =>
+        isCompleted
+          ? fixtures.run
+          : {
+              ...fixtures.run,
+              status: 'running',
+              completed_at: null,
+              artifact_ids: [],
+              evidence_ids: [],
+            },
+      getArtifacts: () => (isCompleted ? [fixtures.artifact] : []),
+      getEvaluations: () => ({
+        run_id: runId,
+        items: [],
+        evaluator_states: [],
+        claim_supports: [],
+      }),
+      onEvidence: async (route) => {
+        if (!isCompleted || artifactsShouldFail) {
+          runningEvidenceCount += 1;
+          await fulfillJson(route, {
+            run_id: runId,
+            items: [],
+            next_cursor: null,
+            has_more: false,
+          });
+          return;
+        }
+        await fulfillJson(route, fixtures.evidencePage);
+      },
+      onExcerpt: async (route) => {
+        excerptCalls += 1;
+        await fulfillJson(route, {
+          evidence_id: 'ev-legacy-1',
+          run_id: runId,
+          locator: 'section:1',
+          content_sha256: '5'.repeat(64),
+          availability: 'available',
+          excerpt: 'Recovered legacy excerpt after empty running cache.',
+        });
+      },
+    });
+
+    await page.route(`**/runs/${runId}/artifacts*`, async (route) => {
+      if (isCompleted && artifactsShouldFail) {
+        lastFailedArtifactAt = Date.now();
+        await route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ detail: 'terminal artifacts temporarily unavailable' }),
+        });
+        return;
+      }
+      await route.fallback();
+    });
+
+    await page.goto(`/app/runs/${runId}`);
+    await page.getByRole('heading', { name: 'Run detail' }).click();
+    await expect.poll(() => page.evaluate(() => document.hasFocus())).toBe(true);
+    await expect(page.getByText('Running', { exact: true }).first()).toBeVisible();
+    await expect.poll(() => runningEvidenceCount).toBeGreaterThanOrEqual(1);
+
+    isCompleted = true;
+    const retryArtifactsButton = page.getByRole('button', { name: 'Retry artifacts' });
+    await expect(page.getByText('Completed', { exact: true }).first()).toBeVisible({
+      timeout: 10_000,
+    });
+    await expect(retryArtifactsButton).toBeVisible({ timeout: 10_000 });
+    await expect
+      .poll(() => Date.now() - lastFailedArtifactAt, { timeout: 12_000 })
+      .toBeGreaterThanOrEqual(2_500);
+    await expect(page.getByText('Recovered legacy excerpt after empty running cache.')).toHaveCount(0);
+    expect(excerptCalls).toBe(0);
+
+    artifactsShouldFail = false;
+    await retryArtifactsButton.dispatchEvent('click');
+
+    await expect(page.getByText('Recovered Legacy Terminal Report')).toBeVisible({
+      timeout: 5_000,
+    });
+    await expect(page.getByText('Recovered legacy excerpt after empty running cache.')).toBeVisible({
+      timeout: 5_000,
+    });
+    expect(excerptCalls).toBeGreaterThanOrEqual(1);
+  });
 });

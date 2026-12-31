@@ -3552,3 +3552,145 @@ class TestUploadInstructionTokenBudget:
             },
         )
         assert estimate_prompt_tokens(final_prompt) <= fit_window - output_reserve
+
+
+class TestUploadSnapshotArtifactIdBinding:
+    """LibraryEvidenceRecorder preserves attached.snapshot_artifact_id for v2 upload bindings."""
+
+    @pytest.mark.asyncio
+    async def test_upload_recording_preserves_snapshot_artifact_id_digest_and_locator(
+        self, tmp_path: Path
+    ) -> None:
+        from src.agents.literature_review_agent import _trusted_source_snapshots
+        from src.core.acquisition.search_result import (
+            render_selection_sources_v2,
+            select_bounded_sources,
+        )
+        from src.models.db.evidence import AgentEvidence as EvidenceRow
+
+        session_factory, engine = await _make_db(tmp_path)
+        store = FilesystemSnapshotStore(root=tmp_path / "snaps")
+        cipher = MemoryEncryption(key=Fernet.generate_key().decode())
+        try:
+            org_id = uuid.uuid4()
+            user_id = uuid.uuid4()
+            upload_text = f"Prefix résumé text. {SENTINEL} in upload body."
+            text_sha = snapshot_digest(upload_text.encode("utf-8"))
+            start_idx = upload_text.index(SENTINEL)
+            end_idx = len(upload_text)
+            loc = locate("char", start_idx, end_idx)
+            expected_excerpt = upload_text[start_idx:end_idx]
+            expected_digest = snapshot_digest(expected_excerpt.encode("utf-8"))
+
+            async with session_factory() as session:
+                doc = await UploadedDocumentRepository(session, cipher).create(
+                    organization_id=org_id,
+                    user_id=user_id,
+                    filename="notes.txt",
+                    media_type="plain",
+                    extracted=ExtractedText(
+                        text=upload_text,
+                        pages=(),
+                        text_sha256=text_sha,
+                        source_sha256=text_sha,
+                    ),
+                    extractor_version="test-1",
+                    invisible_chars_removed=0,
+                    declared_authors=["Author"],
+                    expires_at=NOW + timedelta(days=7),
+                )
+                await LibraryPassageRepository(session).upsert_upload_passages(
+                    [
+                        UploadPassageRecord(
+                            content_sha256=text_sha,
+                            locator=loc,
+                            passage_sha256=expected_digest,
+                            embedding=_unit_vec(0),
+                            embedding_space=DEFAULT_EMBEDDING_SPACE,
+                        )
+                    ],
+                    organization_id=org_id,
+                    document_id=doc.id,
+                )
+                await session.commit()
+                doc_id = doc.id
+
+            grants_live = await _seed_run(
+                session_factory,
+                org_id=org_id,
+                run_id="run-up-snap",
+                task_id="task-up-snap",
+                attempt_id="att-up-snap",
+                requested_by=str(user_id),
+            )
+            backend = SessionLibrarySearchBackend(
+                session_factory=session_factory,
+                organization_id=org_id,
+                embedder=_FixedEmbedder(),
+                clock=lambda: NOW,
+            )
+            recorder = LibraryEvidenceRecorder(
+                session_factory=session_factory,
+                store=store,
+                cipher_provider=lambda: cipher,
+                clock=lambda: NOW,
+            )
+            integ = MCPIntegration(
+                enable_fallback=False,
+                audit_store=SessionToolAuditStore(session_factory),
+                identity=ToolCallIdentity(
+                    "run-up-snap", "task-up-snap", "att-up-snap", str(org_id)
+                ),
+                grants=grants_live,
+                library_backend=backend,
+                library_recorder=recorder,
+            )
+            res = await integ.search_library("upload query", k=5)
+            assert len(res["sources"]) == 1
+            rec = res["sources"][0]
+            ev_id = rec["evidence_id"]
+
+            async with session_factory() as session:
+                ev_row = (
+                    await session.execute(
+                        select(EvidenceRow).where(EvidenceRow.evidence_id == ev_id)
+                    )
+                ).scalar_one()
+                expected_snap_id = ev_row.snapshot_artifact_id
+
+            outcome = res["source_evidence"]["sources"][0]
+            assert outcome["snapshot_artifact_id"] == expected_snap_id
+            assert SENTINEL not in json.dumps(rec)
+            assert SENTINEL not in json.dumps(res["source_evidence"])
+
+            snapshots = _trusted_source_snapshots(res)
+            assert snapshots[ev_id] == expected_snap_id
+
+            selection = select_bounded_sources(
+                res["sources"],
+                query="upload query",
+                evidence_budget_tokens=4000,
+                source_evidence=res["source_evidence"],
+                upload_texts=res["upload_texts"],
+            )
+            assert len(selection.prompt_entries) == 1
+            assert selection.prompt_entries[0].excerpt == ""
+            assert selection.prompt_entries[0].rendered_block == ""
+
+            rendered_v2, bindings = render_selection_sources_v2(
+                selection,
+                upload_texts=res["upload_texts"],
+                source_snapshots=snapshots,
+            )
+            assert SENTINEL in rendered_v2
+            assert len(bindings) == 1
+            binding = bindings[0]
+            assert binding.is_upload is True
+            assert binding.evidence_id == ev_id
+            assert binding.document_id == str(doc_id)
+            assert binding.snapshot_id == expected_snap_id
+            assert binding.locator == loc
+            assert binding.excerpt_sha256 == expected_digest
+            assert SENTINEL not in json.dumps(binding.as_dict())
+        finally:
+            await engine.dispose()
