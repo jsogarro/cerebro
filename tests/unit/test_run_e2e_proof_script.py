@@ -1016,7 +1016,26 @@ def test_e2e_workflow_routes_n6_reopen_to_mandatory_step_after_compose_teardown(
     assert reopen_idx > stop_idx
     assert not reopen_step.get("continue-on-error", False)
     assert "if" not in reopen_step
+    reopen_env = reopen_step.get("env") or {}
+    artifact_dir = reopen_env.get("FIXTURE_ARTIFACT_DIR", "")
+    assert artifact_dir.startswith("${{ runner.temp }}/"), reopen_env
     run_cmd = reopen_step["run"]
     assert "set +e" not in run_cmd
     assert "|| true" not in run_cmd
     assert "exit 0" not in run_cmd
+    for leaked_var in (
+        "BASE_URL",
+        "PROOF_STAGING",
+        "PROOF_PUBLISH",
+        "PROOF_UPLOAD",
+        "E2E_DATABASE_URL",
+        "E2E_APP_DATABASE_URL",
+        "E2E_REDIS_URL",
+        "E2E_QDRANT_URL",
+        "E2E_OTLP_SINK_URL",
+        "E2E_STACK_ID",
+        "E2E_NEEDLES_DIR",
+        "E2E_CONTROL_TOKEN",
+    ):
+        assert leaked_var in run_cmd, f"expected step to unset inherited {leaked_var}"
+    assert "unset " in run_cmd

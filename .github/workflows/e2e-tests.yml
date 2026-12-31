@@ -220,5 +220,9 @@ jobs:
       timeout-minutes: 5
       env:
         CI: 'true'
+        FIXTURE_ARTIFACT_DIR: ${{ runner.temp }}/fixture-workbench-no-manifest
       run: |
+        unset BASE_URL PROOF_STAGING PROOF_PUBLISH PROOF_UPLOAD \
+          E2E_DATABASE_URL E2E_APP_DATABASE_URL E2E_REDIS_URL E2E_QDRANT_URL \
+          E2E_OTLP_SINK_URL E2E_STACK_ID E2E_NEEDLES_DIR E2E_CONTROL_TOKEN
         FIXTURE_PROFILE=no-manifest bash scripts/run_fixture_workbench.sh

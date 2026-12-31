@@ -1,6 +1,7 @@
-import { execFileSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import process from 'node:process';
+import { promisify } from 'node:util';
 import { expect, test, type Page, type TestInfo } from '@playwright/test';
 import { finishRuntime, observeRuntime } from '../helpers/runtime-observer';
 import {
@@ -27,6 +28,7 @@ const FIXTURE_V2_METADATA_SENTINEL =
   'Metadata sentinel sentence must never appear as a material claim.';
 const OWNER_ISOLATION_OBJECTIVE = 'Tenant isolation check for Playwright';
 const RESTART_COMMAND = process.env.PLAYWRIGHT_RESTART_CMD ?? '';
+const execFileAsync = promisify(execFile);
 
 interface DetailedFixtureStatus {
   fixture_providers: boolean;
@@ -119,7 +121,9 @@ async function fetchRunResearchReport(
 }
 
 async function fetchDetailedFixtureStatus(): Promise<DetailedFixtureStatus> {
-  const resp = await fetch(`${backendUrl}/_e2e/fixture-status?detail=1`);
+  const resp = await fetch(`${backendUrl}/_e2e/fixture-status?detail=1`, {
+    headers: { Connection: 'close' },
+  });
   expect(resp.status, 'detailed fixture status HTTP status').toBe(200);
   return (await resp.json()) as DetailedFixtureStatus;
 }
@@ -547,8 +551,9 @@ test.describe('real-backend workflows and runs', () => {
     await finishRuntime(runtime, testInfo);
     await context.clearCookies();
 
-    // Restart API retaining storage.
-    execFileSync('bash', [RESTART_COMMAND], { stdio: 'inherit' });
+    // Restart API retaining storage without blocking the Node event loop so
+    // pooled keep-alive sockets closed by the old server are drained cleanly.
+    await execFileAsync('bash', [RESTART_COMMAND]);
     const afterRestartStatus = await fetchDetailedFixtureStatus();
     expect(afterRestartStatus.model_call_count).toBe(0);
     expect(afterRestartStatus.external_request_count).toBe(0);
