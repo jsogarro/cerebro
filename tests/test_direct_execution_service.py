@@ -41,11 +41,16 @@ from src.api.services.execution_authority_resolver import (
     MappingExecutionAuthorityResolver,
 )
 from src.core.budget import BUDGET_LEDGER_CONTEXT_KEY, BudgetLedger
-from src.core.capabilities import CAPABILITY_GRANTS_CONTEXT_KEY, PlanCapabilityIssuer
+from src.core.capabilities import (
+    CAPABILITY_GRANTS_CONTEXT_KEY,
+    PINNED_VERSIONS_CONTEXT_KEY,
+    PlanCapabilityIssuer,
+)
 from src.core.contracts import (
     CapabilityGrant,
     ExecutionBudget,
     FallbackMode,
+    PinnedVersions,
     ProviderModelPolicy,
     ProviderModelRoute,
     RoutingEdge,
@@ -59,6 +64,7 @@ from src.core.kernel.component_keys import SUPERVISOR_KEYS
 from src.models.db.base import Base
 from src.models.db.capability import AgentCapabilityGrant
 from src.models.db.model_call_reservation import ModelCallReservation
+from src.models.db.run_event import EVENT_ENVELOPE_VERSION
 from src.models.db.run_lifecycle import AgentRun, AgentRunTask, AgentTaskAttempt
 from src.models.execution_authority import (
     ExecutionAuthorityBinding,
@@ -185,6 +191,16 @@ def _authority_binding(
         evaluator_requirements=(),
         deadline=now.replace(year=2027),
         compiled_at=now,
+    )
+
+
+def _pinned_versions(binding: ExecutionAuthorityBinding) -> PinnedVersions:
+    return PinnedVersions(
+        workflow_definition_id=binding.run.workflow_definition_id,
+        workflow_definition_version=binding.run.workflow_definition_version,
+        routing_policy_id=binding.run.routing_policy_id,
+        routing_policy_version=binding.run.routing_policy_version,
+        event_envelope_version=EVENT_ENVELOPE_VERSION,
     )
 
 
@@ -399,7 +415,8 @@ class TestDirectExecutionService:
         )
         # This test isolates the lifecycle identity wiring from the existing
         # config-snapshot/event/checkpoint persistence paths.
-        service._persist_config_snapshot = AsyncMock(return_value=None)
+        pinned_versions = _pinned_versions(binding)
+        service._persist_config_snapshot = AsyncMock(return_value=pinned_versions)
         service._append_event = AsyncMock()
         try:
             execution_id = await service.start_research_execution(
@@ -446,6 +463,7 @@ class TestDirectExecutionService:
                 ATTEMPT_ID_CONTEXT_KEY: attempt_row.attempt_id,
                 ORGANIZATION_ID_CONTEXT_KEY: str(run_row.organization_id),
                 "capability_grants": (),
+                PINNED_VERSIONS_CONTEXT_KEY: pinned_versions,
                 BUDGET_LEDGER_CONTEXT_KEY: plan_task.context[BUDGET_LEDGER_CONTEXT_KEY],
                 MODEL_INVOCATION_CONTEXT_KEY: replace(
                     ModelInvocationContext.for_ledger(
@@ -532,7 +550,9 @@ class TestDirectExecutionService:
             session_factory=session_factory,
             capability_issuer=PlanCapabilityIssuer(),
         )
-        service._persist_config_snapshot = AsyncMock(return_value=None)
+        service._persist_config_snapshot = AsyncMock(
+            return_value=_pinned_versions(binding)
+        )
         service._append_event = AsyncMock()
         try:
             await service._admit_run(execution_status, binding, project)

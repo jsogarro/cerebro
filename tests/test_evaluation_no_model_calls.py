@@ -219,7 +219,7 @@ async def test_standalone_evaluators_make_zero_transport_calls(
                     artifact_id="report-1",
                     run_id="run-1",
                     kind="research_report",
-                    media_type="application/json",
+                    media_type="text/plain",
                     storage_uri="inline://report-1",
                     content_sha256=hashlib.sha256(REPORT.encode()).hexdigest(),
                     status=ArtifactStatus.FINAL,
