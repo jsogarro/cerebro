@@ -85,6 +85,7 @@ from tests.e2e.fixture_workbench import (
     is_outbound_network_blocked,
     reset_fixture_counters,
     uninstall_fixture_outbound_guard,
+    uninstall_fixture_provider_readiness,
     uninstall_fixture_source_fetcher,
 )
 
@@ -244,6 +245,7 @@ async def fixture_workbench_stack(
         llm_worker_base._PLAN_ROUTERS.clear()
         mcp_tool_specs.ResearchToolSet.academic_search = orig_search_prop  # type: ignore[method-assign]
         mcp_tool_specs.ResearchToolSet.citation = orig_citation_prop  # type: ignore[method-assign]
+        uninstall_fixture_provider_readiness()
         uninstall_fixture_source_fetcher()
 
 
@@ -261,7 +263,7 @@ async def test_fixture_workbench_full_pipeline_containment_restart_and_cancel(
             "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
             "objective": "Summarize recent literature on sleep and memory.",
             "dry_run": False,
-            "budget": {"max_cost_usd": "0"},
+            "budget": {"max_cost_usd": "0.10"},
         },
     )
     assert launched.status_code == 201, launched.text
@@ -389,7 +391,7 @@ async def test_fixture_workbench_full_pipeline_containment_restart_and_cancel(
             "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
             "objective": f"Summarize recent literature on held cancellation {FIXTURE_HOLD_SENTINEL}",
             "dry_run": False,
-            "budget": {"max_cost_usd": "0"},
+            "budget": {"max_cost_usd": "0.10"},
         },
     )
     assert held.status_code == 201, held.text
@@ -435,7 +437,7 @@ async def _launch_and_read_v2(
             "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
             "objective": "Summarize recent literature on sleep and memory.",
             "dry_run": False,
-            "budget": {"max_cost_usd": "0"},
+            "budget": {"max_cost_usd": "0.10"},
         },
     )
     assert launched.status_code == 201, launched.text
@@ -612,7 +614,7 @@ async def test_fixture_late_assessment_defers_only_sentinel_runs(
             "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
             "objective": "Summarize recent literature on sleep and memory.",
             "dry_run": False,
-            "budget": {"max_cost_usd": "0"},
+            "budget": {"max_cost_usd": "0.10"},
         },
     )
     assert normal_launched.status_code == 201
@@ -626,7 +628,7 @@ async def test_fixture_late_assessment_defers_only_sentinel_runs(
             "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
             "objective": "Summarize recent literature on sleep and memory [fixture:late-assessment]",
             "dry_run": False,
-            "budget": {"max_cost_usd": "0"},
+            "budget": {"max_cost_usd": "0.10"},
         },
     )
     assert late_launched.status_code == 201
@@ -884,7 +886,7 @@ async def test_e2e_trigger_late_evaluation_writes_deferred_verdicts(
             "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
             "objective": "Summarize recent literature on sleep and memory [fixture:late-assessment]",
             "dry_run": False,
-            "budget": {"max_cost_usd": "0"},
+            "budget": {"max_cost_usd": "0.10"},
         },
     )
     assert launched.status_code == 201, launched.text
@@ -1065,3 +1067,843 @@ def test_runner_script_gates_on_tcp_postgres_and_redis_readiness_on_timeout() ->
         line.startswith('if ! docker exec "${redis_container}" redis-cli ping')
         for line in redis_ping_lines
     ), redis_ping_lines
+
+
+@pytest.mark.asyncio
+async def test_fixture_workbench_readiness_and_live_admission_without_api_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Installed deterministic fixture provider is ready and admittable without API keys,
+    while preserving missing-config rejection and isolation when disabled or uninstalled."""
+    from src.api.main import app
+    from src.core import provider_readiness
+    from tests.e2e.fixture_workbench import (
+        get_fixture_model_call_count,
+        is_fixture_workbench_installed,
+    )
+
+    snapshot_dir = tmp_path / "snapshots"
+    snapshot_dir.mkdir(parents=True, exist_ok=True)
+
+    # Explicitly clear all provider API keys and disable llama so no live credentials exist.
+    monkeypatch.setattr(settings, "DEEPSEEK_ENABLED", True)
+    monkeypatch.setattr(settings, "DEEPSEEK_API_KEY", None)
+    monkeypatch.setattr(settings, "GEMINI_ENABLED", True)
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", None)
+    monkeypatch.setattr(settings, "OPENROUTER_ENABLED", True)
+    monkeypatch.setattr(settings, "OPENROUTER_API_KEY", None)
+    monkeypatch.setattr(settings, "LLAMA_ENABLED", False)
+    monkeypatch.setattr(settings, "SOURCE_SNAPSHOT_DIR", str(snapshot_dir))
+    monkeypatch.setattr(settings, "CLAIM_SUPPORT_FIXTURE_MANIFEST", None)
+    monkeypatch.setattr(settings, "CLAIM_SUPPORT_FIXTURE_MANIFEST_SHA256", None)
+    monkeypatch.setattr(settings, "MCP_TOOL_PATH_ENABLED", True)
+    monkeypatch.setattr(settings, "RESEARCH_REPORT_V2_ENABLED", False)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+
+    orig_deepseek = component_catalog._PROVIDER_COMPONENTS["deepseek"]
+    orig_search_prop = mcp_tool_specs.ResearchToolSet.academic_search
+    orig_citation_prop = mcp_tool_specs.ResearchToolSet.citation
+    install_fixture_workbench_adapters()
+
+    engine: AsyncEngine = create_async_engine(
+        f"sqlite+aiosqlite:///{tmp_path / 'fixture_readiness.db'}"
+    )
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all, tables=_TABLES)
+    factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+    registry = component_catalog.build_application_component_registry()
+    bridge = MASRSupervisorBridge(
+        component_registry=registry,
+        session_factory=factory,
+    )
+    resolver = PersistedExecutionAuthorityResolver(session_factory=factory)
+    # Match stack_app.py / src/api/main.py: live MASRouter with fixture_mode=False.
+    router = MASRouter(
+        config=settings_to_router_config(get_settings(), fixture_mode=False)
+    )
+    exec_service = DirectExecutionService(
+        masr_router=router,
+        supervisor_bridge=bridge,
+        supervisor_factory=Mock(),
+        session_factory=factory,
+        component_registry=registry,
+        execution_authority_resolver=resolver,
+        execution_plan_compiler=ExecutionPlanCompiler(),
+    )
+    catalog = ExecutableWorkflowCatalog(
+        default_workflow_entries(), registered_workers=tuple(AGENT_KEYS)
+    )
+    launch_service = WorkflowLaunchService(
+        catalog,
+        execution_service=exec_service,
+        session_factory=factory,
+    )
+
+    async def session_override() -> AsyncIterator[AsyncSession]:
+        async with factory() as db:
+            yield db
+
+    prev_exec = getattr(app.state, "direct_execution_service", None)
+    prev_launch = getattr(app.state, "workflow_launch_service", None)
+    prev_catalog = getattr(app.state, "workflow_catalog", None)
+    app.state.direct_execution_service = exec_service
+    app.state.workflow_launch_service = launch_service
+    app.state.workflow_catalog = catalog
+    app.dependency_overrides[get_jwt_service] = _ScopedJWT
+    app.dependency_overrides[get_session] = session_override
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://fixture-test"
+        ) as client:
+            # No dummy credentials injected.
+            assert settings.DEEPSEEK_API_KEY is None
+            assert is_fixture_workbench_installed() is True
+
+            # 1. Workflow summary reports deepseek configured & launchable without API key.
+            wf_resp = await client.get(
+                "/api/v1/workflows", headers=_auth(ORG_A, USER_A)
+            )
+            assert wf_resp.status_code == 200, wf_resp.text
+            wf_item = next(
+                w
+                for w in wf_resp.json()["workflows"]
+                if w["workflow_id"] == DEFAULT_RESEARCH_WORKFLOW_ID
+            )
+            assert wf_item["readiness"]["status"] == "configured", wf_item["readiness"]
+            assert wf_item["readiness"]["launchable"] is True
+            assert wf_item["readiness"]["provider_configured"] is True
+            assert wf_item["readiness"]["blocking_reasons"] == []
+            assert wf_item["provider_policy"]["configured_provider"] == "deepseek"
+            assert wf_item["provider_policy"]["configured_providers"] == ["deepseek"]
+
+            # 2. Live admission succeeds without API keys when deterministic adapter is installed.
+            launched = await client.post(
+                "/api/v1/runs",
+                headers=_auth(ORG_A, USER_A, idem_key="fixture_no_key_admit_1"),
+                json={
+                    "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
+                    "objective": "Summarize recent literature on sleep and memory.",
+                    "dry_run": False,
+                    "budget": {"max_cost_usd": "0.10"},
+                },
+            )
+            assert launched.status_code == 201, launched.text
+            run_id = launched.json()["run_id"]
+            settled = await _wait_terminal(factory, run_id)
+            assert settled.status == "succeeded", settled.status_reason
+
+            # 3. Unaffordable budget is still refused with 422 BUDGET_EXCEEDED.
+            unaffordable = await client.post(
+                "/api/v1/runs",
+                headers=_auth(ORG_A, USER_A, idem_key="u1"),
+                json={
+                    "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
+                    "objective": "Summarize recent literature on sleep and memory.",
+                    "dry_run": False,
+                    "budget": {"max_cost_usd": "0"},
+                },
+            )
+            assert unaffordable.status_code == 422, unaffordable.text
+            assert unaffordable.json()["error"]["code"] == "BUDGET_EXCEEDED"
+
+            # 4. Disabling DEEPSEEK_ENABLED still fails closed even while fixture adapter is installed.
+            calls_before_disabled = get_fixture_model_call_count()
+            monkeypatch.setattr(settings, "DEEPSEEK_ENABLED", False)
+            wf_disabled = await client.get(
+                "/api/v1/workflows", headers=_auth(ORG_A, USER_A)
+            )
+            assert wf_disabled.status_code == 200
+            wf_disabled_item = next(
+                w
+                for w in wf_disabled.json()["workflows"]
+                if w["workflow_id"] == DEFAULT_RESEARCH_WORKFLOW_ID
+            )
+            assert wf_disabled_item["readiness"]["status"] == "unconfigured"
+            assert wf_disabled_item["readiness"]["launchable"] is False
+            assert wf_disabled_item["readiness"]["provider_configured"] is False
+            assert (
+                "PROVIDER_NOT_CONFIGURED"
+                in wf_disabled_item["readiness"]["blocking_reasons"]
+            )
+            assert wf_disabled_item["provider_policy"]["configured_provider"] is None
+
+            refused_disabled = await client.post(
+                "/api/v1/runs",
+                headers=_auth(ORG_A, USER_A, idem_key="fixture_disabled_1"),
+                json={
+                    "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
+                    "objective": "Summarize recent literature on sleep and memory.",
+                    "dry_run": False,
+                    "budget": {"max_cost_usd": "0.10"},
+                },
+            )
+            assert refused_disabled.status_code == 503, refused_disabled.text
+            assert refused_disabled.json()["error"]["code"] == "PROVIDER_NOT_CONFIGURED"
+            assert get_fixture_model_call_count() == calls_before_disabled
+
+            # 5. Restoring production provider restores unconfigured refusal and isolation.
+            from src.api.routes import workflows as workflows_route
+            from src.api.services import direct_execution_service
+
+            monkeypatch.setattr(settings, "DEEPSEEK_ENABLED", True)
+            component_catalog._PROVIDER_COMPONENTS["deepseek"] = orig_deepseek
+            component_catalog.get_default_component_registry.cache_clear()
+            assert is_fixture_workbench_installed() is False
+            assert provider_readiness.configured_providers()["deepseek"] is False
+            uninstall_fixture_provider_readiness()
+            assert (
+                direct_execution_service.configured_providers
+                is provider_readiness.configured_providers
+            )
+            assert (
+                workflows_route.configured_providers
+                is provider_readiness.configured_providers
+            )
+            assert provider_readiness.configured_providers()["deepseek"] is False
+
+            wf_prod = await client.get(
+                "/api/v1/workflows", headers=_auth(ORG_A, USER_A)
+            )
+            assert wf_prod.status_code == 200
+            wf_prod_item = next(
+                w
+                for w in wf_prod.json()["workflows"]
+                if w["workflow_id"] == DEFAULT_RESEARCH_WORKFLOW_ID
+            )
+            assert wf_prod_item["readiness"]["status"] == "unconfigured"
+            assert wf_prod_item["readiness"]["launchable"] is False
+            assert (
+                "PROVIDER_NOT_CONFIGURED"
+                in wf_prod_item["readiness"]["blocking_reasons"]
+            )
+
+            refused_prod = await client.post(
+                "/api/v1/runs",
+                headers=_auth(ORG_A, USER_A, idem_key="fixture_prod_unconfigured_1"),
+                json={
+                    "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
+                    "objective": "Summarize recent literature on sleep and memory.",
+                    "dry_run": False,
+                    "budget": {"max_cost_usd": "0.10"},
+                },
+            )
+            assert refused_prod.status_code == 503, refused_prod.text
+            assert refused_prod.json()["error"]["code"] == "PROVIDER_NOT_CONFIGURED"
+    finally:
+        app.dependency_overrides.pop(get_jwt_service, None)
+        app.dependency_overrides.pop(get_session, None)
+        if prev_exec is None:
+            if hasattr(app.state, "direct_execution_service"):
+                delattr(app.state, "direct_execution_service")
+        else:
+            app.state.direct_execution_service = prev_exec
+        if prev_launch is None:
+            if hasattr(app.state, "workflow_launch_service"):
+                delattr(app.state, "workflow_launch_service")
+        else:
+            app.state.workflow_launch_service = prev_launch
+        if prev_catalog is None:
+            if hasattr(app.state, "workflow_catalog"):
+                delattr(app.state, "workflow_catalog")
+        else:
+            app.state.workflow_catalog = prev_catalog
+        await exec_service.close()
+        await engine.dispose()
+        component_catalog._PROVIDER_COMPONENTS["deepseek"] = orig_deepseek
+        component_catalog.get_default_component_registry.cache_clear()
+        llm_worker_base._PLAN_ROUTERS.clear()
+        mcp_tool_specs.ResearchToolSet.academic_search = orig_search_prop  # type: ignore[method-assign]
+        mcp_tool_specs.ResearchToolSet.citation = orig_citation_prop  # type: ignore[method-assign]
+        uninstall_fixture_provider_readiness()
+        uninstall_fixture_source_fetcher()
+
+
+def _clean_offline_subprocess_env(
+    extra: dict[str, str] | None = None,
+) -> dict[str, str]:
+    import os
+
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in {
+            "DEEPSEEK_ENABLED",
+            "DEEPSEEK_API_KEY",
+            "GEMINI_ENABLED",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "OPENROUTER_ENABLED",
+            "OPENROUTER_API_KEY",
+            "LLAMA_ENABLED",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+        }
+    }
+    env["CEREBRO_DISABLE_DOTENV"] = "true"
+    env.setdefault("SECRET_KEY", "fixture-subprocess-secret-key-32-bytes-min")
+    env.setdefault("JWT_SECRET_KEY", "fixture-subprocess-jwt-key-32-bytes-min-1")
+    if extra:
+        env.update(extra)
+    return env
+
+
+def test_stack_app_startup_defaults_fixture_deepseek_ready_and_respects_explicit_disable() -> (
+    None
+):
+    """Fresh tests.e2e.stack_app startup is ready without API keys and respects explicit DEEPSEEK_ENABLED=false."""
+    import json
+    import subprocess
+    import sys
+
+    probe = (
+        "import asyncio, json\n"
+        "from datetime import UTC, datetime, timedelta\n"
+        "import httpx\n"
+        "import tests.e2e.stack_app as stack_app\n"
+        "from src.auth.models import TokenPayload\n"
+        "from src.core.config import settings\n"
+        "from src.core import provider_readiness\n"
+        "from src.middleware.auth_middleware import get_jwt_service\n"
+        "from tests.e2e.fixture_workbench import is_fixture_workbench_installed\n"
+        "class _JWT:\n"
+        "  async def validate_token(self, token):\n"
+        "    now = datetime.now(UTC)\n"
+        "    return TokenPayload(sub='11111111-1111-1111-1111-111111111111', email='t@example.com', "
+        "organization_id='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', jti='j', iat=now, exp=now+timedelta(minutes=5))\n"
+        "stack_app.product_app.dependency_overrides[get_jwt_service] = _JWT\n"
+        "async def run():\n"
+        "  async with httpx.AsyncClient(transport=httpx.ASGITransport(app=stack_app.app), base_url='http://t') as c:\n"
+        "    r = await c.get('/api/v1/workflows', headers={'Authorization': 'Bearer tok'})\n"
+        "    wf = r.json()['workflows'][0]\n"
+        "    print(json.dumps({\n"
+        "      'installed': is_fixture_workbench_installed(),\n"
+        "      'deepseek_key': settings.DEEPSEEK_API_KEY,\n"
+        "      'configured': provider_readiness.configured_providers(),\n"
+        "      'status_code': r.status_code,\n"
+        "      'readiness': wf['readiness'],\n"
+        "      'provider_policy': wf['provider_policy'],\n"
+        "    }))\n"
+        "asyncio.run(run())\n"
+    )
+
+    default_proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=_clean_offline_subprocess_env(),
+    )
+    default_data = json.loads(default_proc.stdout.strip().splitlines()[-1])
+    assert default_data["installed"] is True
+    assert default_data["deepseek_key"] is None
+    assert default_data["configured"] == {
+        "deepseek": True,
+        "gemini": False,
+        "llama": False,
+        "openrouter": False,
+    }
+    assert default_data["status_code"] == 200
+    assert default_data["readiness"]["status"] == "configured"
+    assert default_data["readiness"]["launchable"] is True
+    assert default_data["readiness"]["blocking_reasons"] == []
+    assert default_data["provider_policy"]["configured_provider"] == "deepseek"
+
+    disabled_proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=_clean_offline_subprocess_env({"DEEPSEEK_ENABLED": "false"}),
+    )
+    disabled_data = json.loads(disabled_proc.stdout.strip().splitlines()[-1])
+    assert disabled_data["installed"] is True
+    assert disabled_data["deepseek_key"] is None
+    assert disabled_data["configured"]["deepseek"] is False
+    assert disabled_data["readiness"]["status"] == "unconfigured"
+    assert disabled_data["readiness"]["launchable"] is False
+    assert "PROVIDER_NOT_CONFIGURED" in disabled_data["readiness"]["blocking_reasons"]
+
+
+def test_priced_provider_stack_readiness_launch_journal_and_explicit_disable() -> None:
+    """tests.e2e.priced_provider_stack recognizes its FixtureDeepSeekProvider subclass, serves
+    read-model/journal/outbox tables without API keys, and respects explicit DEEPSEEK_ENABLED=false."""
+    import json
+    import subprocess
+    import sys
+
+    probe = (
+        "import asyncio, json, shutil\n"
+        "import httpx\n"
+        "import tests.e2e.priced_provider_stack as pps\n"
+        "from src.core.config import settings\n"
+        "from src.core import provider_readiness\n"
+        "from tests.e2e.fixture_workbench import is_fixture_workbench_installed\n"
+        "async def run():\n"
+        "  engine, exec_service = await pps._configure_stack()\n"
+        "  try:\n"
+        "    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=pps.app), base_url='http://t') as c:\n"
+        "      wf_r = await c.get('/api/v1/workflows', headers={'Authorization': 'Bearer tok'})\n"
+        "      wf = wf_r.json()['workflows'][0]\n"
+        "      launch_r = await c.post(\n"
+        "        '/api/v1/runs',\n"
+        "        headers={'Authorization': 'Bearer tok', 'Idempotency-Key': 'priced_probe_1'},\n"
+        "        json={\n"
+        "          'workflow_id': wf['workflow_id'],\n"
+        "          'objective': 'Summarize recent literature on sleep and memory.',\n"
+        "          'dry_run': False,\n"
+        "          'budget': {'max_cost_usd': '0.124999999999999999'},\n"
+        "        },\n"
+        "      )\n"
+        "      detail = None\n"
+        "      subresources = {}\n"
+        "      if launch_r.status_code == 201:\n"
+        "        run_id = launch_r.json()['run_id']\n"
+        "        for _ in range(300):\n"
+        "          dr = await c.get(f'/api/v1/runs/{run_id}', headers={'Authorization': 'Bearer tok'})\n"
+        "          detail = dr.json()\n"
+        "          if detail.get('status') in ('succeeded', 'failed', 'cancelled'):\n"
+        "            break\n"
+        "          await asyncio.sleep(0.02)\n"
+        "        for name in ('artifacts', 'evidence', 'tasks', 'event-history', 'evaluations'):\n"
+        "          sr = await c.get(f'/api/v1/runs/{run_id}/{name}', headers={'Authorization': 'Bearer tok'})\n"
+        "          subresources[name] = sr.status_code\n"
+        "      calls = (await c.get('/_test/recorded-calls')).json()\n"
+        "      print(json.dumps({\n"
+        "        'installed': is_fixture_workbench_installed(),\n"
+        "        'deepseek_key': settings.DEEPSEEK_API_KEY,\n"
+        "        'configured': provider_readiness.configured_providers(),\n"
+        "        'readiness': wf['readiness'],\n"
+        "        'provider_policy': wf['provider_policy'],\n"
+        "        'launch_status': launch_r.status_code,\n"
+        "        'launch_body': launch_r.json(),\n"
+        "        'detail': detail,\n"
+        "        'subresources': subresources,\n"
+        "        'calls': calls,\n"
+        "      }))\n"
+        "  finally:\n"
+        "    await exec_service.close()\n"
+        "    await engine.dispose()\n"
+        "    shutil.rmtree(pps._TMP_DIR, ignore_errors=True)\n"
+        "asyncio.run(run())\n"
+    )
+
+    default_proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=_clean_offline_subprocess_env(),
+    )
+    data = json.loads(default_proc.stdout.strip().splitlines()[-1])
+    assert data["installed"] is True
+    assert data["deepseek_key"] is None
+    assert data["configured"] == {
+        "deepseek": True,
+        "gemini": False,
+        "llama": False,
+        "openrouter": False,
+    }
+    assert data["readiness"]["status"] == "configured"
+    assert data["readiness"]["launchable"] is True
+    assert data["provider_policy"]["configured_provider"] == "deepseek"
+    assert data["launch_status"] == 201, data["launch_body"]
+    assert data["detail"]["status"] == "succeeded", data["detail"]
+    assert data["detail"]["evaluation_delivery_state"] == "disabled"
+    from decimal import Decimal
+
+    cost = data["detail"]["cost_summary"]
+    assert cost["status"] == "known"
+    assert cost["known_calls"] == data["calls"]["count"] >= 1
+    assert cost["open_calls"] == 0
+    assert cost["unknown_calls"] == 0
+    assert cost["total_cost_usd"] == cost["settled_known_cost_usd"]
+    assert Decimal(cost["total_cost_usd"]) == Decimal("0.005") * data["calls"]["count"]
+    assert data["subresources"] == {
+        "artifacts": 200,
+        "evidence": 200,
+        "tasks": 200,
+        "event-history": 200,
+        "evaluations": 200,
+    }
+
+    disabled_proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=_clean_offline_subprocess_env({"DEEPSEEK_ENABLED": "false"}),
+    )
+    disabled = json.loads(disabled_proc.stdout.strip().splitlines()[-1])
+    assert disabled["installed"] is True
+    assert disabled["configured"]["deepseek"] is False
+    assert disabled["readiness"]["status"] == "unconfigured"
+    assert disabled["readiness"]["launchable"] is False
+    assert disabled["launch_status"] == 503
+    assert disabled["launch_body"]["error"]["code"] == "PROVIDER_NOT_CONFIGURED"
+    assert disabled["calls"]["count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_late_assessment_relay_race_reaches_completed_delivery_state(
+    fixture_workbench_stack: _FixtureWorkbenchStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reproduces t101b: real OutboxRelay must hold deferred evaluation as queued until
+    explicit trigger, then acknowledge delivered so evaluation_delivery_state == 'completed'."""
+    from src.api.services.evaluation_outbox_handler import EvaluationOutboxHandler
+    from src.api.services.outbox_relay import OutboxRelay
+    from src.core.evaluation.events import EVALUATION_DESTINATION
+    from src.models.db.run_event import EventDeliveryStatus
+    from src.models.db.session import tenant_session
+    from tests.e2e.fixture_workbench import (
+        LateEvaluationGate,
+        run_deferred_fixture_evaluation,
+        trigger_fixture_late_evaluation,
+    )
+
+    class _NoopPublisher:
+        async def publish_run_event(self, **_kwargs: object) -> bool:
+            return True
+
+    client, factory, exec_service = fixture_workbench_stack
+    monkeypatch.setattr(settings, "RESEARCH_REPORT_V2_ENABLED", False)
+    exec_service.routable_destinations = frozenset({EVALUATION_DESTINATION})
+
+    orig_eval = EvaluationDispatcher.evaluate_run
+    bypass: set[str] = set()
+    gate = LateEvaluationGate()
+
+    async def _patched_eval(
+        self: EvaluationDispatcher, *args: object, **kwargs: object
+    ) -> int:
+        return await run_deferred_fixture_evaluation(
+            self,
+            orig_eval,
+            *args,
+            bypass_run_ids=bypass,
+            late_eval_gate=gate,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(EvaluationDispatcher, "evaluate_run", _patched_eval)
+
+    launched = await client.post(
+        "/api/v1/runs",
+        headers=_auth(ORG_A, USER_A, idem_key="r1"),
+        json={
+            "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
+            "objective": "Summarize recent literature on sleep and memory [fixture:late-assessment]",
+            "dry_run": False,
+            "budget": {"max_cost_usd": "0.10"},
+        },
+    )
+    assert launched.status_code == 201, launched.text
+    run_id = launched.json()["run_id"]
+    assert (await _wait_terminal(factory, run_id)).status == "succeeded"
+
+    handler = EvaluationOutboxHandler(
+        session_factory=factory,
+        registry=build_default_registry(),
+    )
+    relay = OutboxRelay(
+        session_factory=factory,
+        event_publisher=_NoopPublisher(),  # type: ignore[arg-type]
+        handlers={EVALUATION_DESTINATION: handler},
+        destinations=frozenset({EVALUATION_DESTINATION}),
+        poll_interval_seconds=0.05,
+        handler_timeout_seconds=10.0,
+    )
+    relay.start()
+    try:
+        # Wait until the relay has claimed the evaluation outbox row at least once.
+        for _ in range(100):
+            async with factory() as session:
+                row = (
+                    await session.execute(
+                        select(AgentRunEventOutbox).where(
+                            AgentRunEventOutbox.run_id == run_id,
+                            AgentRunEventOutbox.destination == EVALUATION_DESTINATION,
+                        )
+                    )
+                ).scalar_one()
+                if row.attempts >= 1:
+                    break
+            await asyncio.sleep(0.05)
+        else:
+            raise AssertionError("OutboxRelay never claimed evaluation outbox row")
+
+        # Give a brief moment so a fake immediate failure would have finalized to 'failed'.
+        await asyncio.sleep(0.15)
+
+        before_evals = (
+            await client.get(
+                f"/api/v1/runs/{run_id}/evaluations", headers=_auth(ORG_A, USER_A)
+            )
+        ).json()
+        assert not [
+            e
+            for e in before_evals["items"]
+            if e["evaluator_id"] == "fixture.claim_support"
+        ]
+
+        before_run = (
+            await client.get(f"/api/v1/runs/{run_id}", headers=_auth(ORG_A, USER_A))
+        ).json()
+        assert before_run["evaluation_delivery_state"] == "queued"
+
+        # Wrong tenant must be rejected with 404 and must not release the deferred run.
+        wrong_status, _ = await trigger_fixture_late_evaluation(
+            factory,
+            run_id=run_id,
+            organization_id=ORG_B,
+            bypass_run_ids=bypass,
+            late_eval_gate=gate,
+            session_context=tenant_session,
+        )
+        assert wrong_status == 404
+        assert not gate.is_released(run_id)
+
+        status_code, body = await trigger_fixture_late_evaluation(
+            factory,
+            run_id=run_id,
+            organization_id=ORG_A,
+            bypass_run_ids=bypass,
+            late_eval_gate=gate,
+            session_context=tenant_session,
+        )
+        assert status_code == 200
+        assert body["run_id"] == run_id
+        assert body["written"] >= 2
+        assert not gate.has_waiter(run_id)
+
+        after_evals = (
+            await client.get(
+                f"/api/v1/runs/{run_id}/evaluations", headers=_auth(ORG_A, USER_A)
+            )
+        ).json()
+        fixture_eval = next(
+            e
+            for e in after_evals["items"]
+            if e["evaluator_id"] == "fixture.claim_support"
+        )
+        assert fixture_eval["status"] == "passed"
+
+        after_run = (
+            await client.get(f"/api/v1/runs/{run_id}", headers=_auth(ORG_A, USER_A))
+        ).json()
+        assert after_run["evaluation_delivery_state"] == "completed"
+
+        async with factory() as session:
+            final_row = (
+                await session.execute(
+                    select(AgentRunEventOutbox).where(
+                        AgentRunEventOutbox.run_id == run_id,
+                        AgentRunEventOutbox.destination == EVALUATION_DESTINATION,
+                    )
+                )
+            ).scalar_one()
+            assert final_row.status == EventDeliveryStatus.DELIVERED.value
+    finally:
+        await relay.stop()
+
+
+@pytest.mark.asyncio
+async def test_late_assessment_trigger_before_relay_poll_prevents_lost_wakeup(
+    fixture_workbench_stack: _FixtureWorkbenchStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Triggering before OutboxRelay polls must not lose the wakeup or stall delivery."""
+    from src.api.services.evaluation_outbox_handler import EvaluationOutboxHandler
+    from src.api.services.outbox_relay import OutboxRelay
+    from src.core.evaluation.events import EVALUATION_DESTINATION
+    from src.models.db.run_event import EventDeliveryStatus
+    from src.models.db.session import tenant_session
+    from tests.e2e.fixture_workbench import (
+        LateEvaluationGate,
+        run_deferred_fixture_evaluation,
+        trigger_fixture_late_evaluation,
+    )
+
+    class _NoopPublisher:
+        async def publish_run_event(self, **_kwargs: object) -> bool:
+            return True
+
+    client, factory, exec_service = fixture_workbench_stack
+    monkeypatch.setattr(settings, "RESEARCH_REPORT_V2_ENABLED", False)
+    exec_service.routable_destinations = frozenset({EVALUATION_DESTINATION})
+
+    orig_eval = EvaluationDispatcher.evaluate_run
+    bypass: set[str] = set()
+    gate = LateEvaluationGate()
+
+    async def _patched_eval(
+        self: EvaluationDispatcher, *args: object, **kwargs: object
+    ) -> int:
+        return await run_deferred_fixture_evaluation(
+            self,
+            orig_eval,
+            *args,
+            bypass_run_ids=bypass,
+            late_eval_gate=gate,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(EvaluationDispatcher, "evaluate_run", _patched_eval)
+
+    launched = await client.post(
+        "/api/v1/runs",
+        headers=_auth(ORG_A, USER_A, idem_key="x1"),
+        json={
+            "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
+            "objective": "Summarize recent literature on sleep and memory [fixture:late-assessment]",
+            "dry_run": False,
+            "budget": {"max_cost_usd": "0.10"},
+        },
+    )
+    assert launched.status_code == 201, launched.text
+    run_id = launched.json()["run_id"]
+    assert (await _wait_terminal(factory, run_id)).status == "succeeded"
+
+    handler = EvaluationOutboxHandler(
+        session_factory=factory,
+        registry=build_default_registry(),
+    )
+    relay = OutboxRelay(
+        session_factory=factory,
+        event_publisher=_NoopPublisher(),  # type: ignore[arg-type]
+        handlers={EVALUATION_DESTINATION: handler},
+        destinations=frozenset({EVALUATION_DESTINATION}),
+        poll_interval_seconds=0.05,
+        handler_timeout_seconds=10.0,
+    )
+
+    # Start trigger BEFORE the relay has started polling so the release arrives first.
+    trigger_task = asyncio.create_task(
+        trigger_fixture_late_evaluation(
+            factory,
+            run_id=run_id,
+            organization_id=ORG_A,
+            bypass_run_ids=bypass,
+            late_eval_gate=gate,
+            session_context=tenant_session,
+        )
+    )
+    await asyncio.sleep(0.05)
+    assert gate.is_released(run_id)
+
+    relay.start()
+    try:
+        status_code, body = await trigger_task
+        assert status_code == 200
+        assert body["run_id"] == run_id
+        assert body["written"] >= 2
+
+        after_run = (
+            await client.get(f"/api/v1/runs/{run_id}", headers=_auth(ORG_A, USER_A))
+        ).json()
+        assert after_run["evaluation_delivery_state"] == "completed"
+
+        async with factory() as session:
+            final_row = (
+                await session.execute(
+                    select(AgentRunEventOutbox).where(
+                        AgentRunEventOutbox.run_id == run_id,
+                        AgentRunEventOutbox.destination == EVALUATION_DESTINATION,
+                    )
+                )
+            ).scalar_one()
+            assert final_row.status == EventDeliveryStatus.DELIVERED.value
+    finally:
+        await relay.stop()
+
+
+@pytest.mark.asyncio
+async def test_late_evaluation_gate_bounds_wait_cleans_up_on_timeout_and_cancellation() -> (
+    None
+):
+    """LateEvaluationGate bounds waits, prevents lost wakeups, and cleans up leaked barriers."""
+    from tests.e2e.fixture_workbench import LateEvaluationGate
+
+    gate = LateEvaluationGate(max_released_history=2)
+
+    # 1. Timeout returns False and removes the waiter entry.
+    assert await gate.wait_for_release("run-timeout", timeout_s=0.02) is False
+    assert gate.has_waiter("run-timeout") is False
+    assert gate._waiters == {}
+
+    # 2. Cancellation removes the waiter entry without leaking.
+    wait_task = asyncio.create_task(gate.wait_for_release("run-cancel", timeout_s=5.0))
+    await asyncio.sleep(0.02)
+    assert gate.has_waiter("run-cancel") is True
+    wait_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await wait_task
+    assert gate.has_waiter("run-cancel") is False
+    assert gate._waiters == {}
+
+    # 3. Release before wait succeeds immediately (no lost wakeup) and history is bounded.
+    assert gate.release("run-pre-1") is False
+    assert await gate.wait_for_release("run-pre-1", timeout_s=0.05) is True
+    gate.release("run-pre-2")
+    gate.release("run-pre-3")
+    assert gate.is_released("run-pre-1") is False
+    assert gate.is_released("run-pre-2") is True
+    assert gate.is_released("run-pre-3") is True
+
+
+@pytest.mark.asyncio
+async def test_late_assessment_trigger_returns_504_when_outbox_relay_times_out(
+    fixture_workbench_stack: _FixtureWorkbenchStack,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When an evaluation outbox row exists with a gate, timeout returns 504 instead of manual fallback."""
+    from src.core.evaluation.events import EVALUATION_DESTINATION
+    from src.models.db.session import tenant_session
+    from tests.e2e.fixture_workbench import (
+        LateEvaluationGate,
+        trigger_fixture_late_evaluation,
+    )
+
+    client, factory, exec_service = fixture_workbench_stack
+    monkeypatch.setattr(settings, "RESEARCH_REPORT_V2_ENABLED", False)
+    exec_service.routable_destinations = frozenset({EVALUATION_DESTINATION})
+
+    launched = await client.post(
+        "/api/v1/runs",
+        headers=_auth(ORG_A, USER_A, idem_key="t1"),
+        json={
+            "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
+            "objective": "Summarize recent literature on sleep and memory [fixture:late-assessment]",
+            "dry_run": False,
+            "budget": {"max_cost_usd": "0.10"},
+        },
+    )
+    assert launched.status_code == 201, launched.text
+    run_id = launched.json()["run_id"]
+    assert (await _wait_terminal(factory, run_id)).status == "succeeded"
+
+    gate = LateEvaluationGate()
+    status_code, body = await trigger_fixture_late_evaluation(
+        factory,
+        run_id=run_id,
+        organization_id=ORG_A,
+        bypass_run_ids=set(),
+        late_eval_gate=gate,
+        session_context=tenant_session,
+        relay_wait_timeout_s=0.1,
+    )
+    assert status_code == 504
+    assert body["run_id"] == run_id
+    assert body["outbox_status"] == "pending"
+
+    evals = (
+        await client.get(
+            f"/api/v1/runs/{run_id}/evaluations", headers=_auth(ORG_A, USER_A)
+        )
+    ).json()
+    assert not [
+        e for e in evals["items"] if e["evaluator_id"] == "fixture.claim_support"
+    ]

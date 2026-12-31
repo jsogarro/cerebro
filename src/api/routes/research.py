@@ -423,6 +423,7 @@ async def create_research_project(
             if session is not None and hasattr(
                 resolved_exec, "prepare_research_execution"
             ):
+                admitted_for_cleanup: Any = None
                 try:
                     db_project = await repo.create(**auth_create_kwargs)
                     project = _db_project_to_response(db_project, scope=request.scope)
@@ -432,6 +433,7 @@ async def create_research_project(
                         organization_id=tenant_context.organization_id,
                         session=session,
                     )
+                    admitted_for_cleanup = admitted
                     db_project.status = ProjectStatus.IN_PROGRESS
                     if hasattr(db_project, "workflow_id"):
                         db_project.workflow_id = admitted.execution_id
@@ -445,14 +447,9 @@ async def create_research_project(
                     if hasattr(session, "flush"):
                         await session.flush()
                     await _safe_commit(repo)
-                    if hasattr(session, "refresh"):
-                        await session.refresh(db_project)
-                    response_project = _db_project_to_response(
-                        db_project,
-                        scope=request.scope,
-                        replayed=True if admitted.replayed else None,
-                    )
                 except IntegrityError as exc:
+                    if hasattr(resolved_exec, "release_admitted_execution"):
+                        resolved_exec.release_admitted_execution(admitted_for_cleanup)
                     await _safe_rollback(repo)
                     _restore_tenant_scope(repo, tenant_context.organization_id)
                     if creation_key is not None and hasattr(
@@ -471,13 +468,26 @@ async def create_research_project(
                         "project creation idempotency key conflict"
                     ) from exc
                 except Exception:
+                    if hasattr(resolved_exec, "release_admitted_execution"):
+                        resolved_exec.release_admitted_execution(admitted_for_cleanup)
                     await _safe_rollback(repo)
                     raise
+                except BaseException:
+                    if hasattr(resolved_exec, "release_admitted_execution"):
+                        resolved_exec.release_admitted_execution(admitted_for_cleanup)
+                    raise
 
-                # Dispatch ONLY after the single project+run transaction commits.
+                # Dispatch immediately after commit before any post-commit await
+                # so refresh failures or cancellation never skip scheduling or leak capacity.
                 if not admitted.replayed:
                     resolved_exec.schedule_admitted_execution(admitted)
-                return response_project
+                if hasattr(session, "refresh"):
+                    await session.refresh(db_project)
+                return _db_project_to_response(
+                    db_project,
+                    scope=request.scope,
+                    replayed=True if admitted.replayed else None,
+                )
 
             try:
                 db_project = await repo.create(**auth_create_kwargs)
@@ -561,6 +571,7 @@ async def create_research_project(
         )
 
         session = getattr(repo, "session", None)
+        launch_for_cleanup: Any = None
         try:
             db_project = await repo.create(
                 title=request.title,
@@ -583,6 +594,7 @@ async def create_research_project(
                 project=project,
                 session=session,
             )
+            launch_for_cleanup = launch_result
             if launch_result.replayed:
                 raise WorkflowIdempotencyConflictError(
                     "idempotency key is already bound to a different launch"
@@ -602,12 +614,9 @@ async def create_research_project(
             if session is not None and hasattr(session, "flush"):
                 await session.flush()
             await _safe_commit(repo)
-            if session is not None and hasattr(session, "refresh"):
-                await session.refresh(db_project)
-            response_project = _db_project_to_response(
-                db_project, scope=request.scope, replayed=False
-            )
         except IntegrityError as exc:
+            if hasattr(resolved_launch_service, "release_admitted"):
+                resolved_launch_service.release_admitted(launch_for_cleanup)
             await _safe_rollback(repo)
             _restore_tenant_scope(repo, tenant_context.organization_id)
             if hasattr(repo, "get_by_creation_idempotency_key"):
@@ -623,12 +632,25 @@ async def create_research_project(
                 "project creation idempotency key conflict"
             ) from exc
         except Exception:
+            if hasattr(resolved_launch_service, "release_admitted"):
+                resolved_launch_service.release_admitted(launch_for_cleanup)
             await _safe_rollback(repo)
             raise
+        except BaseException:
+            if hasattr(resolved_launch_service, "release_admitted"):
+                resolved_launch_service.release_admitted(launch_for_cleanup)
+            raise
 
-        # Dispatch ONLY after the single project+run transaction commits.
+        # Dispatch immediately after commit before any post-commit await
+        # so refresh failures or cancellation never skip scheduling or leak capacity.
         if not launch_result.replayed and launch_result.admitted is not None:
             resolved_launch_service.schedule_admitted(launch_result)
+
+        if session is not None and hasattr(session, "refresh"):
+            await session.refresh(db_project)
+        response_project = _db_project_to_response(
+            db_project, scope=request.scope, replayed=False
+        )
 
         logger.info(
             "Created and started research project",
@@ -729,6 +751,7 @@ async def start_research_project(
             parent_run_id=request.parent_run_id,
         )
         session = getattr(repo, "session", None)
+        launch_for_cleanup: Any = None
         try:
             launch_result = await resolved_launch_service.launch(
                 launch_request,
@@ -737,6 +760,7 @@ async def start_research_project(
                 project=project,
                 session=session,
             )
+            launch_for_cleanup = launch_result
             if launch_result.project_id != str(project_id):
                 raise WorkflowIdempotencyConflictError(
                     "idempotency key is already bound to a different launch"
@@ -762,10 +786,9 @@ async def start_research_project(
             if session is not None and hasattr(session, "flush"):
                 await session.flush()
             await _safe_commit(repo)
-            if session is not None and hasattr(session, "refresh"):
-                await session.refresh(db_project)
-            response_project = _db_project_to_response(db_project, replayed=False)
         except IntegrityError as exc:
+            if hasattr(resolved_launch_service, "release_admitted"):
+                resolved_launch_service.release_admitted(launch_for_cleanup)
             await _safe_rollback(repo)
             _restore_tenant_scope(repo, tenant_context.organization_id)
             winner = await resolved_launch_service.resolve_idempotent_replay(
@@ -789,13 +812,23 @@ async def start_research_project(
             response_project.metadata.setdefault("execution_id", winner.execution_id)
             return response_project
         except Exception:
+            if hasattr(resolved_launch_service, "release_admitted"):
+                resolved_launch_service.release_admitted(launch_for_cleanup)
             await _safe_rollback(repo)
             raise
+        except BaseException:
+            if hasattr(resolved_launch_service, "release_admitted"):
+                resolved_launch_service.release_admitted(launch_for_cleanup)
+            raise
 
-        if launch_result.admitted is not None:
+        # Dispatch immediately after commit before any post-commit await
+        # so refresh failures or cancellation never skip scheduling or leak capacity.
+        if not launch_result.replayed and launch_result.admitted is not None:
             resolved_launch_service.schedule_admitted(launch_result)
 
-        return response_project
+        if session is not None and hasattr(session, "refresh"):
+            await session.refresh(db_project)
+        return _db_project_to_response(db_project, replayed=False)
     except Exception as exc:
         raise_launch_http_error(exc, operation="start_research_project", log=logger)
 

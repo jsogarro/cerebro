@@ -886,8 +886,19 @@ async def test_post_runs_project_id_validation_and_symmetric_idempotency_conflic
 async def test_post_runs_concurrent_same_key_coalesces_integrity_error_and_conflicts_on_mismatch(
     mounted_stack, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from src.api.main import app
+    from src.api.services.workflow_launch_service import (
+        get_application_workflow_launch_service,
+    )
+
     client, factory, exec_service, bridge = mounted_stack
     original_route = exec_service.masr_router.route
+    launch_service_a: WorkflowLaunchService = app.state.workflow_launch_service
+    launch_service_b = WorkflowLaunchService(
+        launch_service_a.catalog,
+        execution_service=exec_service,
+        session_factory=factory,
+    )
 
     async def _run_raced_pair(
         key: str, payload_a: dict[str, Any], payload_b: dict[str, Any]
@@ -903,6 +914,13 @@ async def test_post_runs_concurrent_same_key_coalesces_integrity_error_and_confl
             await asyncio.wait_for(both_past_precheck.wait(), timeout=2.0)
             return await original_route(*args, **kwargs)
 
+        services = iter((launch_service_a, launch_service_b))
+        prev_override = app.dependency_overrides.get(
+            get_application_workflow_launch_service
+        )
+        app.dependency_overrides[get_application_workflow_launch_service] = lambda: (
+            next(services)
+        )
         monkeypatch.setattr(exec_service.masr_router, "route", _synchronized_route)
         try:
             resp_a, resp_b = await asyncio.gather(
@@ -919,6 +937,14 @@ async def test_post_runs_concurrent_same_key_coalesces_integrity_error_and_confl
             )
         finally:
             monkeypatch.setattr(exec_service.masr_router, "route", original_route)
+            if prev_override is None:
+                app.dependency_overrides.pop(
+                    get_application_workflow_launch_service, None
+                )
+            else:
+                app.dependency_overrides[get_application_workflow_launch_service] = (
+                    prev_override
+                )
         return resp_a, resp_b
 
     same_payload = {

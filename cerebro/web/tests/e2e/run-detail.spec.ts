@@ -209,6 +209,13 @@ async function installDualUploadRevalidationRoutes(
 type PlaywrightPage = Parameters<typeof installRunDetailContractApi>[0];
 type PlaywrightRoute = Parameters<Parameters<PlaywrightPage['route']>[1]>[0];
 
+async function pauseClockAtFutureTick(page: PlaywrightPage, bufferMs = 1_000): Promise<number> {
+  const now = await page.evaluate(() => Date.now());
+  const pauseTarget = now + bufferMs;
+  await page.clock.pauseAt(pauseTarget);
+  return pauseTarget;
+}
+
 async function installRunApiRouter(
   page: PlaywrightPage,
   config: {
@@ -1208,8 +1215,7 @@ test.describe('inspectable run detail', () => {
     await page.goto(`/app/runs/${runId}`);
 
     await tracker.waitForEarlyWave(1);
-    const beforeSleep = await page.evaluate(() => Date.now());
-    await page.clock.pauseAt(beforeSleep);
+    const beforeSleep = await pauseClockAtFutureTick(page);
     await page.clock.setSystemTime(beforeSleep + 65_000);
     await page.clock.runFor(0);
 
@@ -1676,8 +1682,7 @@ test.describe('inspectable run detail', () => {
     await page.clock.runFor(10_000);
     await expect(page.getByText(secretExcerpt)).toBeVisible();
 
-    const beforeSleep = await page.evaluate(() => Date.now());
-    await page.clock.pauseAt(beforeSleep);
+    const beforeSleep = await pauseClockAtFutureTick(page);
     await page.clock.setSystemTime(beforeSleep + 65_000);
     await page.clock.runFor(0);
     await expect(page.getByText(secretExcerpt)).toBeVisible();
@@ -2016,8 +2021,7 @@ test.describe('inspectable run detail', () => {
     await page.clock.runFor(5_000);
     await expect(page.getByText(secretExcerpt)).toBeVisible();
 
-    const beforeSleep = await page.evaluate(() => Date.now());
-    await page.clock.pauseAt(beforeSleep);
+    const beforeSleep = await pauseClockAtFutureTick(page);
     // 5m backward wall-clock rollback + 65s sleep with NO intervening timer tick.
     await page.clock.setSystemTime(beforeSleep - 300_000 + 65_000);
     await page.clock.runFor(0);
@@ -2076,11 +2080,11 @@ test.describe('inspectable run detail', () => {
     await page.clock.runFor(5_000);
     await expect(page.getByText(secretExcerpt)).toBeVisible();
 
+    await pauseClockAtFutureTick(page);
     const beforeSleep = await page.evaluate(() => ({
       wall: Date.now(),
       mono: performance.now(),
     }));
-    await page.clock.pauseAt(beforeSleep.wall);
     // 65s sleep + 30s rollback with NO intermediate tick: positive +35s wall delta, 0ms monotonic.
     await page.clock.setSystemTime(beforeSleep.wall + 65_000 - 30_000);
     await page.clock.runFor(0);
@@ -4086,7 +4090,8 @@ test.describe('inspectable run detail', () => {
     const uploadIds = Array.from({ length: 24 }, (_, idx) => `ev-upload-starve-${idx + 1}`);
     const counts = new Map<string, number>();
     const activeGates = new Map<string, () => void>();
-    let inFlight = 0;
+    let gatedInFlight = 0;
+    let pendingFulfills = 0;
     let peakInFlight = 0;
     let evidenceCount = 0;
 
@@ -4115,21 +4120,26 @@ test.describe('inspectable run detail', () => {
       onExcerpt: async (route, id) => {
         const count = (counts.get(id) ?? 0) + 1;
         counts.set(id, count);
-        inFlight += 1;
-        peakInFlight = Math.max(peakInFlight, inFlight);
+        gatedInFlight += 1;
+        peakInFlight = Math.max(peakInFlight, gatedInFlight);
         const gate = createDeferred();
         const key = `${id}#${count}`;
         activeGates.set(key, gate.resolve);
         await gate.promise;
-        inFlight -= 1;
-        await fulfillJson(route, {
-          evidence_id: id,
-          run_id: runId,
-          locator: 'char:0-48',
-          content_sha256: 'b'.repeat(64),
-          availability: 'available',
-          excerpt: `Upload ${id} wave ${count}`,
-        });
+        gatedInFlight -= 1;
+        pendingFulfills += 1;
+        try {
+          await fulfillJson(route, {
+            evidence_id: id,
+            run_id: runId,
+            locator: 'char:0-48',
+            content_sha256: 'b'.repeat(64),
+            availability: 'available',
+            excerpt: `Upload ${id} wave ${count}`,
+          });
+        } finally {
+          pendingFulfills -= 1;
+        }
       },
     });
 
@@ -4139,6 +4149,9 @@ test.describe('inspectable run detail', () => {
       const batch = Array.from(activeGates.entries());
       for (const [key] of batch) activeGates.delete(key);
       await page.clock.runFor(12_000);
+      if (counts.size >= uploadIds.length) {
+        await pauseClockAtFutureTick(page);
+      }
       for (const [, release] of batch) release();
     };
 
@@ -4152,21 +4165,28 @@ test.describe('inspectable run detail', () => {
         await advanceUploadWave();
       }
 
-      // Finish any remaining in-flight requests from the final wave so fetchRunEvidence settles.
-      for (let drain = 0; drain < 12; drain += 1) {
-        releaseGateBatch(activeGates);
-        await page.clock.runFor(200);
-        if (inFlight === 0 && activeGates.size === 0) break;
-      }
-
       const firstUploadId = uploadIds[0];
       const lastUploadId = uploadIds[23];
       if (!firstUploadId || !lastUploadId) throw new Error('Expected 24 upload IDs');
+      const lastUploadExcerpt = page.getByText(`Upload ${lastUploadId} wave 1`);
+
+      // Finish any remaining in-flight requests from the final wave so fetchRunEvidence settles
+      // while the browser clock stays paused, preventing post-settle 1ms revalidation timers
+      // from firing a second /evidence fetch before asserting single-pass completion.
+      await expect
+        .poll(async () => {
+          releaseGateBatch(activeGates);
+          await page.clock.runFor(0);
+          const visible = await lastUploadExcerpt.isVisible();
+          return visible && gatedInFlight === 0 && activeGates.size === 0 && pendingFulfills === 0;
+        })
+        .toBe(true);
+
       expect(counts.size).toBe(24);
       expect(peakInFlight).toBe(4);
       expect(evidenceCount).toBe(1);
       expect(counts.get(firstUploadId)).toBeGreaterThanOrEqual(2);
-      await expect(page.getByText(`Upload ${lastUploadId} wave 1`)).toBeVisible();
+      await expect(lastUploadExcerpt).toBeVisible();
     } finally {
       releaseGateBatch(activeGates);
     }
@@ -6064,12 +6084,18 @@ n5Test.describe('N5 research report v2 citation rendering', () => {
       },
     };
 
+    await page.clock.install({ time: new Date('2026-12-30T10:00:00Z') });
+
     await installN5RunRouter(page, {
       runId,
-      getRun: () => runPayload,
+      getRun: () => ({
+        ...runPayload,
+        evaluation_delivery_state: includeLateAssessment ? 'completed' : 'queued',
+      }),
       getArtifacts: () => [artifactPayload],
       getEvaluations: () => ({
         run_id: runId,
+        evaluation_delivery_state: includeLateAssessment ? 'completed' : 'queued',
         items: [],
         evaluator_states: includeLateAssessment
           ? []
@@ -6206,6 +6232,7 @@ n5Test.describe('N5 research report v2 citation rendering', () => {
 
     // Late assessment: once evaluations return claim_supports, Claim Register updates.
     includeLateAssessment = true;
+    await page.clock.runFor(10_000);
     await expect(
       page.getByText('Verified after late assessment completed.'),
     ).toBeVisible({ timeout: 6_000 });

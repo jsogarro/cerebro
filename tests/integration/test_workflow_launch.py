@@ -1015,3 +1015,588 @@ async def test_http_concurrent_create_and_start_leaves_zero_orphan_projects_on_p
     finally:
         await exec_a.close()
         await exec_b.close()
+
+
+# ---------------------------------------------------------------------------
+# N7 A: Real-Postgres capacity, coalescing, rollback, delayed dispatch & pre-dispatch
+# ---------------------------------------------------------------------------
+
+
+async def test_pg_capacity_coalescing_rollback_and_delayed_dispatch(
+    app: Factory, maint: Factory, admin: Factory
+) -> None:
+    from src.api.services.direct_execution_service import (
+        ExecutionCapacitySaturatedError,
+    )
+    from src.api.services.launch_errors import map_launch_error
+
+    launch_service, exec_service, bridge = _stack(app, maint)
+    exec_service.max_concurrent_executions = 1
+    ctx = TenantContext(user_id=USER_A, organization_id=ORG_A)
+    req = _request(objective="Compare neural plasticity mechanisms")
+
+    entered_admit = asyncio.Event()
+    release_admit = asyncio.Event()
+    orig_admit = exec_service._admit_run_in_session
+
+    async def paused_admit(*args: Any, **kwargs: Any) -> Any:
+        if not entered_admit.is_set():
+            entered_admit.set()
+            await release_admit.wait()
+        return await orig_admit(*args, **kwargs)
+
+    exec_service._admit_run_in_session = paused_admit  # type: ignore[method-assign]
+
+    try:
+        # 1. Pause winner at DB await with cap=1.
+        winner_task = asyncio.create_task(
+            launch_service.launch(
+                req,
+                tenant_context=ctx,
+                idempotency_key="c1",
+                execution_policy=RoutingExecutionPolicy.fixture(),
+                fixture_result={"summary": "coalesced"},
+            )
+        )
+        await asyncio.wait_for(entered_admit.wait(), timeout=2.0)
+
+        # Distinct request hits typed local saturation (429).
+        with pytest.raises(ExecutionCapacitySaturatedError) as sat_exc:
+            await launch_service.launch(
+                req,
+                tenant_context=ctx,
+                idempotency_key="c2",
+                execution_policy=RoutingExecutionPolicy.fixture(),
+                fixture_result={"summary": "distinct"},
+            )
+        mapped = map_launch_error(sat_exc.value)
+        assert mapped.status_code == 429
+        assert mapped.detail["code"] == "CAPACITY_SATURATED"
+
+        # Conflicting reuse of same key fails closed with 409.
+        with pytest.raises(WorkflowIdempotencyConflictError):
+            await launch_service.launch(
+                _request(objective="Different conflicting objective"),
+                tenant_context=ctx,
+                idempotency_key="c1",
+                execution_policy=RoutingExecutionPolicy.fixture(),
+                fixture_result={"summary": "conflict"},
+            )
+
+        # Identical duplicate coalesces without consuming capacity.
+        dup_task = asyncio.create_task(
+            launch_service.launch(
+                req,
+                tenant_context=ctx,
+                idempotency_key="c1",
+                execution_policy=RoutingExecutionPolicy.fixture(),
+                fixture_result={"summary": "coalesced"},
+            )
+        )
+        await asyncio.sleep(0)
+        assert not dup_task.done()
+
+        release_admit.set()
+        res_winner, res_dup = await asyncio.gather(winner_task, dup_task)
+        assert res_winner.run_id == res_dup.run_id
+        assert res_winner.execution_id == res_dup.execution_id
+        assert res_winner.replayed is False
+        assert res_dup.replayed is True
+        assert bridge.admit_calls == 1
+        assert (
+            await _wait_run_terminal(app, res_winner.run_id, ORG_A)
+            == RunStatus.SUCCEEDED.value
+        )
+
+        # 2. Caller-owned session rollback releases local capacity automatically.
+        exec_service._admit_run_in_session = orig_admit  # type: ignore[method-assign]
+        async with tenant_session(app, ORG_A) as rb_session:
+            rb_result = await launch_service.launch(
+                req,
+                tenant_context=ctx,
+                idempotency_key="r1",
+                execution_policy=RoutingExecutionPolicy.fixture(),
+                fixture_result={"summary": "rollback"},
+                session=rb_session,
+            )
+            assert rb_result.admitted is not None
+            with pytest.raises(ExecutionCapacitySaturatedError):
+                await launch_service.launch(
+                    req,
+                    tenant_context=ctx,
+                    idempotency_key="r2",
+                    execution_policy=RoutingExecutionPolicy.fixture(),
+                    fixture_result={"summary": "blocked"},
+                )
+            await rb_session.rollback()
+
+        # After rollback, capacity is free and same key can be launched cleanly.
+        # 3. Delayed dispatch holds capacity across commit until schedule_admitted transfers it.
+        async with tenant_session(app, ORG_A) as commit_session:
+            delayed = await launch_service.launch(
+                req,
+                tenant_context=ctx,
+                idempotency_key="r1",
+                execution_policy=RoutingExecutionPolicy.fixture(),
+                fixture_result={"summary": "delayed"},
+                session=commit_session,
+            )
+            await commit_session.commit()
+
+        # Still held before schedule_admitted.
+        with pytest.raises(ExecutionCapacitySaturatedError):
+            await launch_service.launch(
+                req,
+                tenant_context=ctx,
+                idempotency_key="r3",
+                execution_policy=RoutingExecutionPolicy.fixture(),
+                fixture_result={"summary": "blocked"},
+            )
+
+        launch_service.schedule_admitted(delayed)
+        assert (
+            await _wait_run_terminal(app, delayed.run_id, ORG_A)
+            == RunStatus.SUCCEEDED.value
+        )
+
+        # Capacity returns after terminal completion.
+        after = await launch_service.launch(
+            req,
+            tenant_context=ctx,
+            idempotency_key="r4",
+            execution_policy=RoutingExecutionPolicy.fixture(),
+            fixture_result={"summary": "after"},
+        )
+        assert (
+            await _wait_run_terminal(app, after.run_id, ORG_A)
+            == RunStatus.SUCCEEDED.value
+        )
+
+        async with admin() as session:
+            run_count = await session.scalar(text("SELECT count(*) FROM agent_runs"))
+            assert run_count == 3
+    finally:
+        release_admit.set()
+        await exec_service.close()
+
+
+async def test_pg_pre_dispatch_unconfigured_provider_and_unaffordable_budget_zero_runs(
+    app: Factory, maint: Factory, admin: Factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from decimal import Decimal
+
+    from src.api.services.direct_execution_service import ProviderNotConfiguredError
+    from src.api.services.launch_errors import map_launch_error
+    from src.api.services.workflow_launch_service import (
+        BudgetHint,
+        WorkflowLaunchRejectedError,
+    )
+    from src.core.config import settings
+
+    bridge = _RealTopologyCountingBridge()
+    resolver = PersistedExecutionAuthorityResolver(
+        session_factory=maint,
+        write_session_factory=app,
+    )
+    exec_service = DirectExecutionService(
+        masr_router=MASRouter(
+            config=settings_to_router_config(get_settings(), fixture_mode=False)
+        ),
+        supervisor_bridge=bridge,
+        supervisor_factory=Mock(),
+        session_factory=app,
+        maintenance_session_factory=maint,
+        execution_authority_resolver=resolver,
+        execution_plan_compiler=ExecutionPlanCompiler(),
+    )
+    launch_service = WorkflowLaunchService(
+        _catalog(),
+        execution_service=exec_service,
+        session_factory=app,
+    )
+    ctx = TenantContext(user_id=USER_A, organization_id=ORG_A)
+
+    try:
+        # 1. Unconfigured provider -> 503 PROVIDER_NOT_CONFIGURED, zero runs, zero calls.
+        monkeypatch.setattr(
+            "src.api.services.direct_execution_service.configured_providers",
+            lambda: {
+                "deepseek": False,
+                "gemini": False,
+                "llama": False,
+                "openrouter": False,
+            },
+        )
+        with pytest.raises(ProviderNotConfiguredError) as uncfg:
+            await launch_service.launch(
+                _request(),
+                tenant_context=ctx,
+                idempotency_key="u1",
+            )
+        mapped = map_launch_error(uncfg.value)
+        assert mapped.status_code == 503
+        assert mapped.detail["code"] == "PROVIDER_NOT_CONFIGURED"
+
+        # 2. Configured provider, unaffordable per-run max_cost_usd -> 422 BUDGET_EXCEEDED.
+        monkeypatch.setattr(
+            "src.api.services.direct_execution_service.configured_providers",
+            lambda: {
+                "deepseek": True,
+                "gemini": False,
+                "llama": False,
+                "openrouter": False,
+            },
+        )
+        with pytest.raises(WorkflowLaunchRejectedError) as unaffordable:
+            await launch_service.launch(
+                _request(budget=BudgetHint(max_cost_usd=Decimal("0.0001"))),
+                tenant_context=ctx,
+                idempotency_key="b1",
+            )
+        assert unaffordable.value.http_status == 422
+        assert unaffordable.value.code == "BUDGET_EXCEEDED"
+
+        # 3. Configured provider, daily spend cap below minimum initial call cost -> 429 DAILY_SPEND_CAP_EXCEEDED.
+        monkeypatch.setattr(settings, "COST_DAILY_BUDGET_LIMIT", 0.0005)
+        with pytest.raises(WorkflowLaunchRejectedError) as daily_cap:
+            await launch_service.launch(
+                _request(),
+                tenant_context=ctx,
+                idempotency_key="d1",
+            )
+        assert daily_cap.value.http_status == 429
+        assert daily_cap.value.code == "DAILY_SPEND_CAP_EXCEEDED"
+
+        assert bridge.admit_calls == 0
+        assert bridge.execute_calls == 0
+        async with admin() as session:
+            run_count = await session.scalar(text("SELECT count(*) FROM agent_runs"))
+            assert run_count == 0
+    finally:
+        await exec_service.close()
+
+
+def _runs_auth_headers(
+    org_id: str, user_id: str, *, idem_key: str | None = None
+) -> dict[str, str]:
+    headers = {"Authorization": f"Bearer {org_id}|{user_id}"}
+    if idem_key is not None:
+        headers["Idempotency-Key"] = idem_key
+    return headers
+
+
+def _build_pg_runs_http_app(
+    launch_service: WorkflowLaunchService,
+    exec_service: DirectExecutionService,
+    session_factory: Factory,
+) -> Any:
+    """Mount ``runs.router`` with real ``get_tenant_context`` and ``get_session``."""
+    from fastapi import FastAPI, HTTPException
+    from fastapi.exceptions import RequestValidationError
+
+    from src.api.middleware.error_envelope import (
+        http_exception_handler,
+        validation_exception_handler,
+    )
+    from src.api.routes import runs
+    from src.api.services.direct_execution_service import (
+        get_application_direct_execution_service,
+    )
+    from src.api.services.workflow_launch_service import (
+        get_application_workflow_launch_service,
+    )
+    from src.auth.models import TokenPayload
+    from src.middleware.auth_middleware import get_jwt_service
+    from src.models.db.session import get_session
+
+    class _ScopedJWT:
+        async def validate_token(self, token: str) -> TokenPayload:
+            org_id, user_id = token.split("|", 1)
+            now = datetime.now(UTC)
+            return TokenPayload(
+                sub=user_id,
+                email=f"{user_id}@example.com",
+                organization_id=org_id,
+                jti="j",
+                iat=now,
+                exp=now + timedelta(minutes=5),
+                device_id=None,
+                mfa=False,
+            )
+
+    async def _constrained_session() -> Any:
+        async with session_factory() as db:
+            try:
+                yield db
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
+
+    http_app = FastAPI()
+    http_app.add_exception_handler(HTTPException, http_exception_handler)  # type: ignore[arg-type]
+    http_app.add_exception_handler(RequestValidationError, validation_exception_handler)  # type: ignore[arg-type]
+    http_app.include_router(runs.router, prefix="/api/v1")
+    http_app.dependency_overrides[get_jwt_service] = _ScopedJWT
+    http_app.dependency_overrides[get_session] = _constrained_session
+    http_app.dependency_overrides[get_application_workflow_launch_service] = lambda: (
+        launch_service
+    )
+    http_app.dependency_overrides[get_application_direct_execution_service] = lambda: (
+        exec_service
+    )
+    return http_app
+
+
+async def _seed_org_a_project(factory: Factory) -> str:
+    async with tenant_session(factory, ORG_A) as seed_session:
+        project_row = DBResearchProject(
+            title="Pool Starvation Regression Project",
+            query="What is photosynthesis?",
+            domains=["research"],
+            status=ProjectStatus.DRAFT,
+            user_id=uuid.UUID(USER_A),
+            organization_id=uuid.UUID(ORG_A),
+        )
+        seed_session.add(project_row)
+        await seed_session.commit()
+        return str(project_row.id)
+
+
+@pytest.mark.parametrize("with_project", [True, False])
+async def test_http_post_runs_releases_tenant_read_tx_before_launch_under_constrained_pg_pool(
+    server: PostgresContainer, maint: Factory, admin: Factory, with_project: bool
+) -> None:
+    """Real-Postgres HTTP regression: POST /api/v1/runs must release the request
+    read transaction opened by get_tenant_context (and optional project
+    authorization) BEFORE calling launch(), so concurrent same-key POSTs do not
+    starve a pool_size=1, max_overflow=0 PostgreSQL pool while preserving FORCE
+    RLS, replay authorization, waiter cancellation, tenant isolation, and
+    subsequent admissions."""
+    import httpx
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from sqlalchemy.pool import QueuePool
+
+    from tests.integration.test_rls_roles import _role_url
+
+    await _seed_pg_users(admin)
+
+    host, port = server.get_container_host_ip(), server.get_exposed_port(5432)
+    admin_url = (
+        f"postgresql://{server.username}:{server.password}"
+        f"@{host}:{port}/{server.dbname}"
+    )
+    constrained_engine = create_async_engine(
+        _role_url(admin_url, "cerebro_app"),
+        pool_size=1,
+        max_overflow=0,
+        pool_timeout=2.0,
+    )
+    constrained_pool = constrained_engine.pool
+    assert isinstance(constrained_pool, QueuePool)
+    constrained_factory: Factory = async_sessionmaker(
+        constrained_engine, expire_on_commit=False
+    )
+
+    project_id = (
+        await _seed_org_a_project(constrained_factory) if with_project else None
+    )
+    launch_service, exec_service, bridge = _stack(constrained_factory, maint)
+    exec_service.max_concurrent_executions = 2
+    http_app = _build_pg_runs_http_app(
+        launch_service, exec_service, constrained_factory
+    )
+
+    entered_precheck = asyncio.Event()
+    release_precheck = asyncio.Event()
+    waiters_entered = 0
+    two_waiters_entered = asyncio.Event()
+    checked_out_at_launch: list[int] = []
+
+    orig_precheck = launch_service._precheck_launch
+    orig_launch = launch_service.launch
+
+    async def paused_precheck(*args: Any, **kwargs: Any) -> Any:
+        if not entered_precheck.is_set():
+            entered_precheck.set()
+            await release_precheck.wait()
+        return await orig_precheck(*args, **kwargs)
+
+    async def tracked_launch(*args: Any, **kwargs: Any) -> Any:
+        nonlocal waiters_entered
+        checked_out_at_launch.append(constrained_pool.checkedout())
+        if entered_precheck.is_set() and not release_precheck.is_set():
+            waiters_entered += 1
+            if waiters_entered >= 2:
+                two_waiters_entered.set()
+        return await orig_launch(*args, **kwargs)
+
+    launch_service._precheck_launch = paused_precheck  # type: ignore[method-assign]
+    launch_service.launch = tracked_launch  # type: ignore[method-assign]
+
+    payload: dict[str, Any] = {
+        "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
+        "objective": "What is photosynthesis?",
+        "dry_run": False,
+    }
+    if project_id is not None:
+        payload["project_id"] = project_id
+
+    idem_key = f"pg-pool-race-{'proj' if with_project else 'noproj'}"
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=http_app),
+            base_url="http://testserver",
+        ) as client:
+            # 1. Start winner; pause it before its own DB acquisition.
+            winner_task = asyncio.create_task(
+                client.post(
+                    "/api/v1/runs",
+                    headers=_runs_auth_headers(ORG_A, USER_A, idem_key=idem_key),
+                    json=payload,
+                )
+            )
+            await asyncio.wait_for(entered_precheck.wait(), timeout=5.0)
+            assert constrained_pool.checkedout() == 0
+
+            # 2. Launch two same-key concurrent waiters on the pool_size=1 pool.
+            waiter_cancel_task = asyncio.create_task(
+                client.post(
+                    "/api/v1/runs",
+                    headers=_runs_auth_headers(ORG_A, USER_A, idem_key=idem_key),
+                    json=payload,
+                )
+            )
+            waiter_coalesce_task = asyncio.create_task(
+                client.post(
+                    "/api/v1/runs",
+                    headers=_runs_auth_headers(ORG_A, USER_A, idem_key=idem_key),
+                    json=payload,
+                )
+            )
+            await asyncio.wait_for(two_waiters_entered.wait(), timeout=5.0)
+            await asyncio.sleep(0.05)
+            assert checked_out_at_launch == [0, 0, 0]
+            assert constrained_pool.checkedout() == 0
+
+            # 3. Cancel one waiter while in-flight; winner and other waiter stay healthy.
+            waiter_cancel_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter_cancel_task
+            assert not winner_task.done()
+            assert not waiter_coalesce_task.done()
+
+            # 4. Release winner -> both winner and surviving waiter return 201 with RLS read.
+            release_precheck.set()
+            resp_winner, resp_waiter = await asyncio.gather(
+                winner_task, waiter_coalesce_task
+            )
+            assert resp_winner.status_code == 201, resp_winner.text
+            assert resp_waiter.status_code == 201, resp_waiter.text
+            winner_body = resp_winner.json()
+            waiter_body = resp_waiter.json()
+            run_id = winner_body["run_id"]
+            assert waiter_body["run_id"] == run_id
+            assert winner_body["replayed"] is False
+            assert waiter_body["replayed"] is True
+            assert bridge.admit_calls == 1
+
+            assert (
+                await _wait_run_terminal(constrained_factory, run_id, ORG_A)
+                == RunStatus.SUCCEEDED.value
+            )
+
+            async with admin() as session:
+                run_count = await session.scalar(
+                    text("SELECT count(*) FROM agent_runs")
+                )
+                started_count = await session.scalar(
+                    text(
+                        "SELECT count(*) FROM agent_run_events "
+                        "WHERE event_type = 'run.started'"
+                    )
+                )
+                assert run_count == 1
+                assert started_count == 1
+
+            # 5. Subsequent replay succeeds with RLS-scoped response read and no extra dispatch.
+            replay_resp = await client.post(
+                "/api/v1/runs",
+                headers=_runs_auth_headers(ORG_A, USER_A, idem_key=idem_key),
+                json=payload,
+            )
+            assert replay_resp.status_code == 201, replay_resp.text
+            assert replay_resp.json()["run_id"] == run_id
+            assert replay_resp.json()["replayed"] is True
+            assert bridge.admit_calls == 1
+
+            # 6. Tenant isolation & replay authorization under FORCE RLS.
+            foreign_read = await client.get(
+                f"/api/v1/runs/{run_id}",
+                headers=_runs_auth_headers(ORG_B, USER_B),
+            )
+            assert foreign_read.status_code == 404, foreign_read.text
+
+            own_read = await client.get(
+                f"/api/v1/runs/{run_id}",
+                headers=_runs_auth_headers(ORG_A, USER_A),
+            )
+            assert own_read.status_code == 200, own_read.text
+            assert own_read.json()["run_id"] == run_id
+
+            if with_project:
+                foreign_replay = await client.post(
+                    "/api/v1/runs",
+                    headers=_runs_auth_headers(ORG_B, USER_B, idem_key=idem_key),
+                    json=payload,
+                )
+                assert foreign_replay.status_code == 404, foreign_replay.text
+                assert run_id not in foreign_replay.text
+
+            # 7. Successful later admissions prove tenant isolation and no leaked resources.
+            launch_service._precheck_launch = orig_precheck  # type: ignore[method-assign]
+            launch_service.launch = orig_launch  # type: ignore[method-assign]
+
+            org_b_launch = await client.post(
+                "/api/v1/runs",
+                headers=_runs_auth_headers(ORG_B, USER_B, idem_key=idem_key),
+                json={
+                    "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
+                    "objective": "What is photosynthesis?",
+                    "dry_run": False,
+                },
+            )
+            assert org_b_launch.status_code == 201, org_b_launch.text
+            org_b_run_id = org_b_launch.json()["run_id"]
+            assert org_b_run_id != run_id
+            assert org_b_launch.json()["replayed"] is False
+            assert (
+                await _wait_run_terminal(constrained_factory, org_b_run_id, ORG_B)
+                == RunStatus.SUCCEEDED.value
+            )
+
+            later_a = await client.post(
+                "/api/v1/runs",
+                headers=_runs_auth_headers(ORG_A, USER_A, idem_key=f"{idem_key}-later"),
+                json={
+                    "workflow_id": DEFAULT_RESEARCH_WORKFLOW_ID,
+                    "objective": "What is photosynthesis?",
+                    "dry_run": False,
+                },
+            )
+            assert later_a.status_code == 201, later_a.text
+            later_a_run_id = later_a.json()["run_id"]
+            assert later_a_run_id not in {run_id, org_b_run_id}
+            assert later_a.json()["replayed"] is False
+            assert (
+                await _wait_run_terminal(constrained_factory, later_a_run_id, ORG_A)
+                == RunStatus.SUCCEEDED.value
+            )
+            assert bridge.admit_calls == 3
+        await exec_service.close()
+        assert constrained_pool.checkedout() == 0
+    finally:
+        release_precheck.set()
+        await exec_service.close()
+        await constrained_engine.dispose()

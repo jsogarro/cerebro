@@ -1039,3 +1039,412 @@ def test_e2e_workflow_routes_n6_reopen_to_mandatory_step_after_compose_teardown(
     ):
         assert leaked_var in run_cmd, f"expected step to unset inherited {leaked_var}"
     assert "unset " in run_cmd
+
+
+FIXTURE_WORKBENCH_SCRIPT = REPO_ROOT / "scripts" / "run_fixture_workbench.sh"
+
+GOLDEN_TITLES = [
+    "backend is reachable",
+    "starts and inspects the fixture-backed Golden Run without intercepted workbench APIs",
+    "submits the browser form default fractional-cent ceiling to a positive-priced recording provider",
+]
+LEGACY_LATE_TITLES = [
+    "@n6-legacy-late manifest-backed late assessment updates after deferred evaluation",
+]
+NO_MANIFEST_TITLES = [
+    "@n6-reopen cold browser reopen, keyboard walkthrough, multi-passage and unresolved citations",
+    "@n6-reopen open source purge, expiry, and delayed response after invalidation",
+    "@n6-reopen contradictory, insufficient evidence, and provider failure cases",
+]
+
+
+def _playwright_report_payload(
+    titles: list[str],
+    *,
+    expected: int | None = None,
+    unexpected: int = 0,
+    flaky: int = 0,
+    skipped: int = 0,
+    spec_status: str = "expected",
+) -> dict[str, Any]:
+    return {
+        "suites": [
+            {
+                "title": "stub.spec.ts",
+                "specs": [
+                    {
+                        "title": title,
+                        "tests": [{"status": spec_status}],
+                    }
+                    for title in titles
+                ],
+            }
+        ],
+        "stats": {
+            "expected": len(titles) if expected is None else expected,
+            "unexpected": unexpected,
+            "flaky": flaky,
+            "skipped": skipped,
+        },
+    }
+
+
+def _setup_fixture_workbench_stubs(
+    tmp_path: Path,
+    *,
+    reports_by_call: list[dict[str, Any]],
+    kill_restarted_api_after_first_npx: bool = False,
+) -> tuple[Path, Path, dict[str, str]]:
+    stub_dir = tmp_path / "fw_stubs"
+    stub_dir.mkdir(parents=True, exist_ok=True)
+    log_file = tmp_path / "fw_events.jsonl"
+    state_dir = tmp_path / "fw_state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    reports_file = tmp_path / "reports.json"
+    reports_file.write_text(json.dumps(reports_by_call), encoding="utf-8")
+    real_py = sys.executable
+
+    _make_executable(
+        stub_dir / "docker",
+        f"""#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+with Path({str(log_file)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "docker", "args": sys.argv[1:]}}) + "\\n")
+sys.exit(0)
+""",
+    )
+
+    _make_executable(
+        stub_dir / "npm",
+        "#!/usr/bin/env bash\nexit 0\n",
+    )
+
+    _make_executable(
+        stub_dir / "curl",
+        f"""#!/usr/bin/env python3
+import json, os, re, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+url = next((a for a in args if a.startswith("http")), "")
+m = re.search(r":(\\d+)/ready$", url)
+alive = False
+pid = None
+if m:
+    pid_file = Path({str(state_dir)!r}) / f"api_{{m.group(1)}}.pid"
+    if pid_file.is_file():
+        try:
+            pid = int(pid_file.read_text(encoding="utf-8").strip())
+            os.kill(pid, 0)
+            alive = True
+        except (ValueError, ProcessLookupError, PermissionError):
+            alive = False
+with Path({str(log_file)!r}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"tool": "curl", "url": url, "alive": alive, "pid": pid}}) + "\\n")
+sys.exit(0 if alive else 7)
+""",
+    )
+
+    _make_executable(
+        stub_dir / "python_stub",
+        f"""#!/usr/bin/env python3
+import json, os, signal, subprocess, sys, time
+from pathlib import Path
+
+args = sys.argv[1:]
+log_path = Path({str(log_file)!r})
+state_dir = Path({str(state_dir)!r})
+
+if len(args) >= 2 and args[0] == "-m" and args[1] == "uvicorn":
+    port = args[args.index("--port") + 1]
+    pid = os.getpid()
+    (state_dir / f"api_{{port}}.pid").write_text(str(pid), encoding="utf-8")
+    env_snapshot = {{
+        "port": port,
+        "pid": pid,
+        "SOURCE_SNAPSHOT_DIR": os.environ.get("SOURCE_SNAPSHOT_DIR"),
+        "DATABASE_URL": os.environ.get("DATABASE_URL"),
+        "REDIS_URL": os.environ.get("REDIS_URL"),
+        "JWT_PRIVATE_KEY_PATH": os.environ.get("JWT_PRIVATE_KEY_PATH"),
+        "RESEARCH_REPORT_V2_ENABLED": os.environ.get("RESEARCH_REPORT_V2_ENABLED"),
+        "CLAIM_SUPPORT_FIXTURE_MANIFEST": os.environ.get("CLAIM_SUPPORT_FIXTURE_MANIFEST"),
+    }}
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"tool": "uvicorn_start", **env_snapshot}}) + "\\n")
+    running = True
+    def _stop(_signum, _frame):
+        global running
+        running = False
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    while running:
+        time.sleep(0.05)
+    sys.exit(0)
+
+if (args and args[0].endswith("apply_roles.py")) or (len(args) >= 2 and args[0] == "-m" and args[1] == "alembic"):
+    sys.exit(0)
+
+proc = subprocess.run([{real_py!r}, *args], check=False)
+sys.exit(proc.returncode)
+""",
+    )
+
+    _make_executable(
+        stub_dir / "npx",
+        f"""#!/usr/bin/env python3
+import json, os, re, signal, subprocess, sys, time
+from pathlib import Path
+
+args = sys.argv[1:]
+log_path = Path({str(log_file)!r})
+state_dir = Path({str(state_dir)!r})
+counter_file = state_dir / "npx_count"
+idx = int(counter_file.read_text(encoding="utf-8")) if counter_file.is_file() else 0
+counter_file.write_text(str(idx + 1), encoding="utf-8")
+
+backend_url = os.environ.get("PLAYWRIGHT_BACKEND_URL", "")
+m = re.search(r":(\\d+)$", backend_url)
+port = m.group(1) if m else ""
+pid_file = state_dir / f"api_{{port}}.pid"
+
+def _api_alive() -> tuple[bool, int | None]:
+    if not pid_file.is_file():
+        return False, None
+    try:
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
+        os.kill(pid, 0)
+        return True, pid
+    except (ValueError, ProcessLookupError, PermissionError):
+        return False, None
+
+alive_at_start, pid_at_start = _api_alive()
+with log_path.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{
+        "tool": "npx",
+        "call_index": idx,
+        "args": args,
+        "backend_url": backend_url,
+        "api_alive_at_start": alive_at_start,
+        "api_pid_at_start": pid_at_start,
+    }}) + "\\n")
+
+if not alive_at_start:
+    print(f"connect ECONNREFUSED {{backend_url}}", file=sys.stderr)
+    sys.exit(1)
+
+if {kill_restarted_api_after_first_npx} and idx == 0:
+    restart_cmd = os.environ["PLAYWRIGHT_RESTART_CMD"]
+    res = subprocess.run(["bash", "-c", restart_cmd], check=False)
+    if res.returncode != 0:
+        sys.exit(res.returncode)
+    alive_after_restart, restarted_pid = _api_alive()
+    if not alive_after_restart or restarted_pid is None:
+        sys.exit(2)
+    # Simulate playwright-gate cleaning up the restarted child server when the first npx exits.
+    os.kill(restarted_pid, signal.SIGTERM)
+    for _ in range(50):
+        try:
+            os.kill(restarted_pid, 0)
+            time.sleep(0.02)
+        except ProcessLookupError:
+            break
+
+reports = json.loads(Path({str(reports_file)!r}).read_text(encoding="utf-8"))
+report_out = os.environ.get("PLAYWRIGHT_JSON_OUTPUT_NAME")
+if report_out and idx < len(reports):
+    Path(report_out).write_text(json.dumps(reports[idx]), encoding="utf-8")
+sys.exit(0)
+""",
+    )
+
+    env = {
+        "PATH": f"{_path_without_timeout(stub_dir)}:{Path(shutil.which('seq') or '/usr/bin/seq').parent}",
+        "HOME": os.environ.get("HOME", str(tmp_path)),
+        "TMPDIR": str(tmp_path),
+        "PYTHON_BIN": str(stub_dir / "python_stub"),
+        "FIXTURE_ARTIFACT_DIR": str(tmp_path / "artifacts"),
+    }
+    return stub_dir, log_file, env
+
+
+def _run_fixture_workbench(
+    tmp_path: Path,
+    *,
+    profile: str,
+    reports: list[dict[str, Any]],
+    extra_env: dict[str, str] | None = None,
+    kill_restarted_api: bool = False,
+) -> tuple[subprocess.CompletedProcess[str], Path]:
+    _, log_file, env = _setup_fixture_workbench_stubs(
+        tmp_path,
+        reports_by_call=reports,
+        kill_restarted_api_after_first_npx=kill_restarted_api,
+    )
+    env["FIXTURE_PROFILE"] = profile
+    if extra_env:
+        env.update(extra_env)
+    proc = subprocess.run(
+        ["bash", str(FIXTURE_WORKBENCH_SCRIPT)],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    return proc, log_file
+
+
+def test_fixture_workbench_restarts_api_between_primary_and_extra_suite_preserving_storage(
+    tmp_path: Path,
+) -> None:
+    proc, log_file = _run_fixture_workbench(
+        tmp_path,
+        profile="legacy",
+        reports=[
+            _playwright_report_payload(GOLDEN_TITLES),
+            _playwright_report_payload(LEGACY_LATE_TITLES),
+        ],
+        kill_restarted_api=True,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+
+    events = _read_calls(log_file)
+    npx_calls = [e for e in events if e["tool"] == "npx"]
+    assert len(npx_calls) == 2, events
+    assert npx_calls[0]["api_alive_at_start"] is True
+    assert npx_calls[1]["api_alive_at_start"] is True
+    assert "--retries=0" in npx_calls[0]["args"]
+    assert "--retries=0" in npx_calls[1]["args"]
+
+    # Initial start + in-test restart + outer recovery restart before extra suite.
+    uvicorn_starts = [e for e in events if e["tool"] == "uvicorn_start"]
+    assert len(uvicorn_starts) == 3, uvicorn_starts
+    for key in (
+        "port",
+        "SOURCE_SNAPSHOT_DIR",
+        "DATABASE_URL",
+        "REDIS_URL",
+        "JWT_PRIVATE_KEY_PATH",
+        "RESEARCH_REPORT_V2_ENABLED",
+        "CLAIM_SUPPORT_FIXTURE_MANIFEST",
+    ):
+        assert uvicorn_starts[2][key] == uvicorn_starts[0][key], (key, uvicorn_starts)
+    assert uvicorn_starts[2]["pid"] == npx_calls[1]["api_pid_at_start"]
+
+    # Confirm a /ready health check ran for the outer-restarted PID before the second npx.
+    idx_first_npx = next(
+        i for i, e in enumerate(events) if e["tool"] == "npx" and e["call_index"] == 0
+    )
+    idx_second_npx = next(
+        i for i, e in enumerate(events) if e["tool"] == "npx" and e["call_index"] == 1
+    )
+    between = events[idx_first_npx + 1 : idx_second_npx]
+    ready_checks = [e for e in between if e["tool"] == "curl" and e["alive"] is True]
+    assert any(c["pid"] == uvicorn_starts[2]["pid"] for c in ready_checks), between
+
+
+def test_fixture_workbench_default_profiles_require_exact_titles_and_reject_mismatches(
+    tmp_path: Path,
+) -> None:
+    ok_proc, _ = _run_fixture_workbench(
+        tmp_path / "ok",
+        profile="all",
+        reports=[
+            _playwright_report_payload(GOLDEN_TITLES),
+            _playwright_report_payload(LEGACY_LATE_TITLES),
+            _playwright_report_payload(NO_MANIFEST_TITLES),
+        ],
+    )
+    assert ok_proc.returncode == 0, f"stdout={ok_proc.stdout}\nstderr={ok_proc.stderr}"
+
+    mismatch_cases = [
+        (
+            "bad_golden",
+            "legacy",
+            [
+                _playwright_report_payload(GOLDEN_TITLES[:2]),
+                _playwright_report_payload(LEGACY_LATE_TITLES),
+            ],
+        ),
+        (
+            "bad_late",
+            "legacy",
+            [
+                _playwright_report_payload(GOLDEN_TITLES),
+                _playwright_report_payload(["@n6-legacy-late wrong title"]),
+            ],
+        ),
+        (
+            "bad_no_manifest",
+            "no-manifest",
+            [_playwright_report_payload(NO_MANIFEST_TITLES[:2])],
+        ),
+    ]
+    for name, profile, reports in mismatch_cases:
+        proc, _ = _run_fixture_workbench(
+            tmp_path / name, profile=profile, reports=reports
+        )
+        assert proc.returncode != 0, (name, proc.stdout)
+
+
+def test_fixture_workbench_preserves_custom_tag_subset_and_rejects_bad_outcomes(
+    tmp_path: Path,
+) -> None:
+    custom_nm, _ = _run_fixture_workbench(
+        tmp_path / "custom_nm",
+        profile="no-manifest",
+        reports=[_playwright_report_payload([NO_MANIFEST_TITLES[1]])],
+        extra_env={"FIXTURE_NO_MANIFEST_TAG": "@n6-reopen.*purge"},
+    )
+    assert custom_nm.returncode == 0, (
+        f"stdout={custom_nm.stdout}\nstderr={custom_nm.stderr}"
+    )
+
+    custom_late, _ = _run_fixture_workbench(
+        tmp_path / "custom_late",
+        profile="legacy",
+        reports=[
+            _playwright_report_payload(GOLDEN_TITLES),
+            _playwright_report_payload(["@custom-late subset case"]),
+        ],
+        extra_env={"FIXTURE_LEGACY_LATE_TAG": "@custom-late"},
+    )
+    assert custom_late.returncode == 0, (
+        f"stdout={custom_late.stdout}\nstderr={custom_late.stderr}"
+    )
+
+    bad_outcomes = [
+        (
+            "flaky",
+            _playwright_report_payload(
+                [NO_MANIFEST_TITLES[0]], expected=0, flaky=1, spec_status="flaky"
+            ),
+            "flaky",
+        ),
+        (
+            "skipped",
+            _playwright_report_payload([NO_MANIFEST_TITLES[0]], expected=1, skipped=1),
+            "skipped",
+        ),
+        (
+            "unexpected_exit0",
+            _playwright_report_payload(
+                [NO_MANIFEST_TITLES[0]],
+                expected=0,
+                unexpected=1,
+                spec_status="unexpected",
+            ),
+            "unexpected",
+        ),
+    ]
+    for name, report, expected_err in bad_outcomes:
+        proc, _ = _run_fixture_workbench(
+            tmp_path / name,
+            profile="no-manifest",
+            reports=[report],
+            extra_env={"FIXTURE_NO_MANIFEST_TAG": "@n6-reopen.*cold"},
+        )
+        assert proc.returncode != 0, (name, proc.stdout)
+        assert expected_err in proc.stderr.lower(), (name, proc.stderr)

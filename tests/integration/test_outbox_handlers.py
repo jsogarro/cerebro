@@ -821,3 +821,66 @@ async def test_requested_delivery_bounds_a_trigger_expanded_by_redaction(factory
         "abstained",
         "no_final_report",
     )
+
+
+@pytest.mark.asyncio
+async def test_run_read_service_reports_evaluation_delivery_states_across_outbox_lifecycle(
+    factory: async_sessionmaker[AsyncSession], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.api.services.run_read_service import RunReadService
+
+    # 1. Disabled: EVALUATION_DISPATCH_ENABLED=False produces no evaluation outbox row.
+    monkeypatch.setattr(settings, "EVALUATION_DISPATCH_ENABLED", False)
+    await _seed(factory, run_id="deliv-disabled", destinations=())
+    async with factory() as session:
+        reader = RunReadService(session, str(ORG))
+        assert (
+            await reader.get_run("deliv-disabled")
+        ).evaluation_delivery_state == "disabled"
+        assert (
+            await reader.evaluations("deliv-disabled", limit=None)
+        ).evaluation_delivery_state == "disabled"
+
+    # 2. Queued -> Completed: dispatch enabled enqueues evaluation row, then relay delivers.
+    monkeypatch.setattr(settings, "EVALUATION_DISPATCH_ENABLED", True)
+    await _seed(factory, run_id="deliv-ok", destinations=())
+    async with factory() as session:
+        reader = RunReadService(session, str(ORG))
+        assert (await reader.get_run("deliv-ok")).evaluation_delivery_state == "queued"
+        assert (
+            await reader.evaluations("deliv-ok", limit=None)
+        ).evaluation_delivery_state == "queued"
+
+    handler = EvaluationOutboxHandler(
+        session_factory=factory, registry=build_default_registry()
+    )
+    assert await _relay(factory, {"evaluation": handler}).run_once() == 1
+    async with factory() as session:
+        reader = RunReadService(session, str(ORG))
+        assert (
+            await reader.get_run("deliv-ok")
+        ).evaluation_delivery_state == "completed"
+        assert (
+            await reader.evaluations("deliv-ok", limit=None)
+        ).evaluation_delivery_state == "completed"
+
+    # 3. Failed: handler failure marks outbox row failed and read service reports failed.
+    await _seed(factory, run_id="deliv-fail", destinations=())
+
+    async def failing_handler(row: AgentRunEventOutbox) -> bool:
+        raise ConnectionError("evaluation backend unreachable")
+
+    assert (
+        await _relay(
+            factory, {"evaluation": failing_handler}, max_attempts=1
+        ).run_once()
+        == 0
+    )
+    async with factory() as session:
+        reader = RunReadService(session, str(ORG))
+        assert (
+            await reader.get_run("deliv-fail")
+        ).evaluation_delivery_state == "failed"
+        assert (
+            await reader.evaluations("deliv-fail", limit=None)
+        ).evaluation_delivery_state == "failed"

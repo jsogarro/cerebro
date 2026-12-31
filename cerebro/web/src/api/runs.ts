@@ -56,6 +56,9 @@ export interface RunDto {
   operational_metrics?: unknown;
   warnings?: unknown;
   failure_summary?: unknown;
+  terminal_outcome_code?: unknown;
+  cost_summary?: unknown;
+  evaluation_delivery_state?: unknown;
 }
 
 export interface TaskDto {
@@ -204,6 +207,59 @@ export interface CitedPassageExcerptResult {
   excerptSha256: string | null;
 }
 
+export type TerminalOutcomeCode =
+  | 'COMPLETED'
+  | 'CANCELLED'
+  | 'MISSING_CONFIGURATION'
+  | 'INSUFFICIENT_EVIDENCE'
+  | 'UNGROUNDED_ANSWER'
+  | 'TIMEOUT'
+  | 'BUDGET_EXCEEDED'
+  | 'EXECUTION_FAILED';
+
+export type EvaluationDeliveryState = 'disabled' | 'queued' | 'completed' | 'failed';
+
+export type RunCostStatus = 'known' | 'pending' | 'unknown' | 'absent';
+
+export interface RunCostSummary {
+  status: RunCostStatus;
+  totalCostUsd: string | null;
+  settledKnownCostUsd: string;
+  settledKnownTokens: number;
+  settledUnknownReservedCostUsd: string;
+  settledUnknownReservedTokens: number;
+  openReservedCostUsd: string;
+  openReservedTokens: number;
+  knownCalls: number;
+  unknownCalls: number;
+  openCalls: number;
+  releasedUnsentCalls: number;
+  totalCalls: number;
+}
+
+export interface RunRecord extends Run {
+  terminalOutcomeCode?: TerminalOutcomeCode | null;
+  costSummary?: RunCostSummary | null;
+  evaluationDeliveryState?: EvaluationDeliveryState | null;
+}
+
+export interface RunCostPresentation {
+  label: string;
+  amountText: string;
+  detail: string;
+  isTrueZero: boolean;
+  isUnknown: boolean;
+  isPending: boolean;
+  isAbsent: boolean;
+}
+
+export interface TerminalOutcomePresentation {
+  title: string;
+  guidance: string;
+  actionLabel: string | null;
+  isFailure: boolean;
+}
+
 export interface RunSubresourceOptions {
   runStatus?: LifecycleState;
   keepPolling?: boolean;
@@ -224,6 +280,9 @@ export const runKeys = {
 };
 
 const ACTIVE_POLL_INTERVAL_MS = 2_000;
+export const POST_TERMINAL_EVAL_POLL_INTERVAL_MS = 10_000;
+export const POST_TERMINAL_EVAL_MAX_ROUNDS = 6;
+export const POST_TERMINAL_EVAL_WINDOW_MS = 60_000;
 export const UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS = 30_000;
 export const UPLOAD_EVIDENCE_FRESHNESS_TTL_MS = UPLOAD_EVIDENCE_REVALIDATE_INTERVAL_MS * 2;
 export const EXCERPT_REQUEST_TIMEOUT_MS = 15_000;
@@ -305,30 +364,277 @@ function unknownStateIssue(kind: string, raw: string | null): string {
   return raw === null ? `${kind} is missing.` : `${kind} "${raw}" is unknown.`;
 }
 
-export function adaptRun(value: unknown): ResourceContract<Run> {
-  if (!isRecord(value)) {
-    return { value: null, presentation: presentation.malformed(['Run payload is not an object.']) };
-  }
-  const required = requiredStrings(value, [
-    { canonical: 'run_id', aliases: ['id'] },
-    { canonical: 'workflow_id' },
-    { canonical: 'workflow_version' },
-  ]);
-  if (required.issues.length > 0) {
-    return { value: null, presentation: presentation.malformed(required.issues) };
-  }
+const TERMINAL_OUTCOME_CODES: ReadonlySet<TerminalOutcomeCode> = new Set([
+  'COMPLETED',
+  'CANCELLED',
+  'MISSING_CONFIGURATION',
+  'INSUFFICIENT_EVIDENCE',
+  'UNGROUNDED_ANSWER',
+  'TIMEOUT',
+  'BUDGET_EXCEEDED',
+  'EXECUTION_FAILED',
+]);
 
-  const issues: string[] = [];
-  const status = parseLifecycleState(value.status);
-  const rawMode =
-    value.mode ??
-    value.execution_mode ??
-    (typeof value.dry_run === 'boolean' ? (value.dry_run ? 'fixture' : 'live') : undefined);
-  const mode = parseExecutionMode(rawMode);
-  if (status.state === 'unknown') issues.push(unknownStateIssue('status', status.raw));
-  if (mode.mode === 'unknown') issues.push(unknownStateIssue('execution mode', mode.raw));
-  const inputs = readRecord(value, 'inputs') ?? readRecord(value, 'normalized_inputs');
-  if (inputs === null) issues.push('inputs are unavailable.');
+const EVALUATION_DELIVERY_STATES: ReadonlySet<EvaluationDeliveryState> = new Set([
+  'disabled',
+  'queued',
+  'completed',
+  'failed',
+]);
+
+const RUN_COST_STATUSES: ReadonlySet<RunCostStatus> = new Set([
+  'known',
+  'pending',
+  'unknown',
+  'absent',
+]);
+
+const USD_DECIMAL_PATTERN = /^-?\d+(?:\.\d+)?$/;
+const ZERO_DECIMAL_PATTERN = /^0+(?:\.0+)?$/;
+
+export function parseTerminalOutcomeCode(value: unknown): TerminalOutcomeCode | null {
+  if (typeof value !== 'string') return null;
+  const normalized = value.trim().toUpperCase() as TerminalOutcomeCode;
+  return TERMINAL_OUTCOME_CODES.has(normalized) ? normalized : null;
+}
+
+export function parseEvaluationDeliveryState(value: unknown): EvaluationDeliveryState | null {
+  if (typeof value !== 'string') return null;
+  const normalized = value.trim().toLowerCase() as EvaluationDeliveryState;
+  return EVALUATION_DELIVERY_STATES.has(normalized) ? normalized : null;
+}
+
+function readDecimalString(record: Record<string, unknown>, key: string): string | null {
+  const raw = record[key];
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return USD_DECIMAL_PATTERN.test(trimmed) ? trimmed : null;
+}
+
+function readNonNegativeInt(record: Record<string, unknown>, key: string): number | null {
+  const raw = record[key];
+  return typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 ? raw : null;
+}
+
+const COST_SUMMARY_DECIMAL_FIELDS = {
+  settledKnownCostUsd: 'settled_known_cost_usd',
+  settledUnknownReservedCostUsd: 'settled_unknown_reserved_cost_usd',
+  openReservedCostUsd: 'open_reserved_cost_usd',
+} as const;
+
+const COST_SUMMARY_INT_FIELDS = {
+  settledKnownTokens: 'settled_known_tokens',
+  settledUnknownReservedTokens: 'settled_unknown_reserved_tokens',
+  openReservedTokens: 'open_reserved_tokens',
+  knownCalls: 'known_calls',
+  unknownCalls: 'unknown_calls',
+  openCalls: 'open_calls',
+  releasedUnsentCalls: 'released_unsent_calls',
+  totalCalls: 'total_calls',
+} as const;
+
+function readRequiredFields<K extends string, V>(
+  record: Record<string, unknown>,
+  spec: Record<K, string>,
+  reader: (rec: Record<string, unknown>, key: string) => V | null,
+): Record<K, V> | null {
+  const result = {} as Record<K, V>;
+  for (const [prop, key] of Object.entries(spec) as [K, string][]) {
+    const parsed = reader(record, key);
+    if (parsed === null) return null;
+    result[prop] = parsed;
+  }
+  return result;
+}
+
+function parseTotalCostUsd(
+  value: Record<string, unknown>,
+  status: RunCostStatus,
+): { totalCostUsd: string | null; issue: string | null } {
+  if (value.total_cost_usd === undefined || value.total_cost_usd === null) {
+    if (status === 'known') {
+      return { totalCostUsd: null, issue: 'cost_summary total_cost_usd is required when status is known.' };
+    }
+    return { totalCostUsd: null, issue: null };
+  }
+  const parsedTotal = readDecimalString(value, 'total_cost_usd');
+  if (parsedTotal === null) {
+    return { totalCostUsd: null, issue: 'cost_summary total_cost_usd is invalid.' };
+  }
+  return { totalCostUsd: status === 'known' ? parsedTotal : null, issue: null };
+}
+
+export function adaptRunCostSummary(value: unknown): {
+  summary: RunCostSummary | null;
+  issue: string | null;
+} {
+  if (value === undefined || value === null) return { summary: null, issue: null };
+  if (!isRecord(value)) {
+    return { summary: null, issue: 'cost_summary is not an object.' };
+  }
+  const rawStatus = typeof value.status === 'string' ? value.status.trim().toLowerCase() : '';
+  if (!RUN_COST_STATUSES.has(rawStatus as RunCostStatus)) {
+    return { summary: null, issue: 'cost_summary status is missing or unknown.' };
+  }
+  const status = rawStatus as RunCostStatus;
+  const totalResult = parseTotalCostUsd(value, status);
+  if (totalResult.issue !== null) {
+    return { summary: null, issue: totalResult.issue };
+  }
+  const decimals = readRequiredFields(value, COST_SUMMARY_DECIMAL_FIELDS, readDecimalString);
+  const ints = readRequiredFields(value, COST_SUMMARY_INT_FIELDS, readNonNegativeInt);
+  if (decimals === null || ints === null) {
+    return { summary: null, issue: 'cost_summary contains missing or invalid fields.' };
+  }
+  return {
+    summary: { status, totalCostUsd: totalResult.totalCostUsd, ...decimals, ...ints },
+    issue: null,
+  };
+}
+
+export function formatUsdDecimal(value: string): string {
+  const trimmed = value.trim();
+  if (!USD_DECIMAL_PATTERN.test(trimmed)) return value;
+  const negative = trimmed.startsWith('-');
+  const unsigned = negative ? trimmed.slice(1) : trimmed;
+  const [whole, rawFraction = ''] = unsigned.split('.');
+  const trimmedFraction = rawFraction.replace(/0+$/, '');
+  const fraction =
+    trimmedFraction.length <= 2 ? trimmedFraction.padEnd(2, '0') : trimmedFraction;
+  return `${negative ? '-' : ''}$${whole}.${fraction}`;
+}
+
+function buildCostPresentation(
+  params: Pick<RunCostPresentation, 'label' | 'amountText' | 'detail'> &
+    Partial<Pick<RunCostPresentation, 'isTrueZero' | 'isUnknown' | 'isPending' | 'isAbsent'>>,
+): RunCostPresentation {
+  return {
+    label: params.label,
+    amountText: params.amountText,
+    detail: params.detail,
+    isTrueZero: params.isTrueZero ?? false,
+    isUnknown: params.isUnknown ?? false,
+    isPending: params.isPending ?? false,
+    isAbsent: params.isAbsent ?? false,
+  };
+}
+
+export function describeRunCostSummary(summary: RunCostSummary): RunCostPresentation {
+  if (summary.status === 'absent') {
+    const detail =
+      summary.releasedUnsentCalls > 0
+        ? `${String(summary.releasedUnsentCalls)} unsent reservation(s) released; no settled or open cost journal records exist for this run.`
+        : 'No cost journal records exist for this run.';
+    return buildCostPresentation({
+      label: 'No journal records',
+      amountText: 'No cost journal records',
+      detail,
+      isAbsent: true,
+    });
+  }
+  if (summary.status === 'pending') {
+    return buildCostPresentation({
+      label: 'Pending settlement',
+      amountText: 'Pending settlement (open)',
+      detail: `${String(summary.openCalls)} open call(s) (${formatUsdDecimal(summary.openReservedCostUsd)} reserved, not settled); ${String(summary.knownCalls)} settled call(s) (${formatUsdDecimal(summary.settledKnownCostUsd)}).`,
+      isPending: true,
+    });
+  }
+  if (summary.status === 'unknown') {
+    return buildCostPresentation({
+      label: 'Unknown',
+      amountText: 'Cost unknown',
+      detail: `${String(summary.unknownCalls)} unpriced/unknown call(s); ${String(summary.knownCalls)} settled known call(s) (${formatUsdDecimal(summary.settledKnownCostUsd)}). Total cost remains unknown.`,
+      isUnknown: true,
+    });
+  }
+  const total = summary.totalCostUsd ?? summary.settledKnownCostUsd;
+  const tokens = summary.settledKnownTokens.toLocaleString('en-US');
+  if (ZERO_DECIMAL_PATTERN.test(total.trim())) {
+    return buildCostPresentation({
+      label: 'Recorded (true zero)',
+      amountText: '$0.00 (recorded)',
+      detail: `${String(summary.knownCalls)} settled call(s), ${tokens} settled tokens at zero recorded USD.`,
+      isTrueZero: true,
+    });
+  }
+  return buildCostPresentation({
+    label: 'Settled',
+    amountText: formatUsdDecimal(total),
+    detail: `${String(summary.knownCalls)} settled call(s), ${tokens} settled tokens across the lifetime of this run.`,
+  });
+}
+
+const TERMINAL_OUTCOME_PRESENTATIONS: Record<TerminalOutcomeCode, TerminalOutcomePresentation> = {
+  MISSING_CONFIGURATION: {
+    title: 'Provider or configuration missing',
+    guidance:
+      'No model calls were completed because the configured provider is unavailable or missing credentials. Verify provider setup before relaunching.',
+    actionLabel: 'Review setup in Workflows',
+    isFailure: true,
+  },
+  INSUFFICIENT_EVIDENCE: {
+    title: 'Insufficient evidence retrieved',
+    guidance:
+      'Retrieved sources did not provide enough grounded evidence to answer this question. Refine your objective or source pack and try again.',
+    actionLabel: 'Refine objective in Workflows',
+    isFailure: true,
+  },
+  UNGROUNDED_ANSWER: {
+    title: 'Answer could not be grounded',
+    guidance:
+      'Generated findings could not be grounded in retrieved passages and were withheld to prevent unsupported claims. Narrow the question and retry.',
+    actionLabel: 'Adjust objective in Workflows',
+    isFailure: true,
+  },
+  TIMEOUT: {
+    title: 'Run timed out',
+    guidance:
+      'Execution exceeded the configured time limit before finishing. Narrow the scope or relaunch from Workflows.',
+    actionLabel: 'Retry in Workflows',
+    isFailure: true,
+  },
+  BUDGET_EXCEEDED: {
+    title: 'Budget limit reached',
+    guidance:
+      'Execution stopped because the configured run or daily spend ceiling was reached. Review your budget limit or narrow the objective before relaunching.',
+    actionLabel: 'Adjust budget in Workflows',
+    isFailure: true,
+  },
+  EXECUTION_FAILED: {
+    title: 'Execution failed',
+    guidance:
+      'The run stopped before completing. Inspect the execution log below or relaunch with the preserved objective from Workflows.',
+    actionLabel: 'Return to Workflows',
+    isFailure: true,
+  },
+  CANCELLED: {
+    title: 'Run cancelled',
+    guidance: 'This run was cancelled before completion.',
+    actionLabel: 'Relaunch in Workflows',
+    isFailure: false,
+  },
+  COMPLETED: {
+    title: 'Run completed',
+    guidance: 'Execution finished. Inspect the findings and cited passages below.',
+    actionLabel: null,
+    isFailure: false,
+  },
+};
+
+export function describeTerminalOutcome(code: TerminalOutcomeCode): TerminalOutcomePresentation {
+  return TERMINAL_OUTCOME_PRESENTATIONS[code];
+}
+
+function parseRunMode(value: Record<string, unknown>) {
+  let dryRunMode: 'fixture' | 'live' | undefined;
+  if (typeof value.dry_run === 'boolean') {
+    dryRunMode = value.dry_run ? 'fixture' : 'live';
+  }
+  return parseExecutionMode(value.mode ?? value.execution_mode ?? dryRunMode);
+}
+
+function collectRunReferences(value: Record<string, unknown>, issues: string[]) {
   const taskReferences = optionalReferences(value, 'task_ids', 'tasks');
   const artifactReferences = optionalReferences(value, 'artifact_ids', 'artifacts');
   const evidenceReferences = optionalReferences(value, 'evidence_ids', 'evidence');
@@ -341,7 +647,72 @@ export function adaptRun(value: unknown): ResourceContract<Run> {
   ]) {
     if (reference.issue !== null) issues.push(reference.issue);
   }
+  return { taskReferences, artifactReferences, evidenceReferences, evaluationReferences };
+}
 
+function parseOptionalRunExtras(
+  value: Record<string, unknown>,
+  issues: string[],
+): Partial<Pick<RunRecord, 'terminalOutcomeCode' | 'costSummary' | 'evaluationDeliveryState'>> {
+  const extras: Partial<
+    Pick<RunRecord, 'terminalOutcomeCode' | 'costSummary' | 'evaluationDeliveryState'>
+  > = {};
+  if (value.terminal_outcome_code !== undefined) {
+    extras.terminalOutcomeCode = parseTerminalOutcomeCode(value.terminal_outcome_code);
+  }
+  if (value.evaluation_delivery_state !== undefined) {
+    extras.evaluationDeliveryState = parseEvaluationDeliveryState(value.evaluation_delivery_state);
+  }
+  const adaptedCost = adaptRunCostSummary(value.cost_summary);
+  if (adaptedCost.issue !== null) issues.push(adaptedCost.issue);
+  if (value.cost_summary !== undefined) {
+    extras.costSummary = adaptedCost.summary;
+  }
+  return extras;
+}
+
+function buildRunTimestampsAndRefs(
+  value: Record<string, unknown>,
+  refs: ReturnType<typeof collectRunReferences>,
+) {
+  return {
+    createdAt: optionalTimestamp(value, 'created_at'),
+    startedAt: optionalTimestamp(value, 'started_at'),
+    updatedAt: optionalTimestamp(value, 'updated_at'),
+    completedAt: optionalTimestamp(value, 'completed_at'),
+    providerPolicySnapshot: readRecord(value, 'provider_policy_snapshot'),
+    taskIds: refs.taskReferences.ids,
+    taskReferencesReported: refs.taskReferences.reported,
+    artifactIds: refs.artifactReferences.ids,
+    artifactReferencesReported: refs.artifactReferences.reported,
+    evidenceIds: refs.evidenceReferences.ids,
+    evidenceReferencesReported: refs.evidenceReferences.reported,
+    evaluationIds: refs.evaluationReferences.ids,
+    evaluationReferencesReported: refs.evaluationReferences.reported,
+  };
+}
+
+export function adaptRun(value: unknown): ResourceContract<RunRecord> {
+  if (!isRecord(value)) {
+    return { value: null, presentation: presentation.malformed(['Run payload is not an object.']) };
+  }
+  const required = requiredStrings(value, [
+    { canonical: 'run_id', aliases: ['id'] },
+    { canonical: 'workflow_id' },
+    { canonical: 'workflow_version' },
+  ]);
+  if (required.issues.length > 0) {
+    return { value: null, presentation: presentation.malformed(required.issues) };
+  }
+  const issues: string[] = [];
+  const status = parseLifecycleState(value.status);
+  const mode = parseRunMode(value);
+  if (status.state === 'unknown') issues.push(unknownStateIssue('status', status.raw));
+  if (mode.mode === 'unknown') issues.push(unknownStateIssue('execution mode', mode.raw));
+  const inputs = readRecord(value, 'inputs') ?? readRecord(value, 'normalized_inputs');
+  if (inputs === null) issues.push('inputs are unavailable.');
+  const refs = collectRunReferences(value, issues);
+  const extras = parseOptionalRunExtras(value, issues);
   return {
     value: {
       id: required.values.run_id,
@@ -355,22 +726,11 @@ export function adaptRun(value: unknown): ResourceContract<Run> {
       rawMode: mode.raw,
       status: status.state,
       rawStatus: status.raw,
-      createdAt: optionalTimestamp(value, 'created_at'),
-      startedAt: optionalTimestamp(value, 'started_at'),
-      updatedAt: optionalTimestamp(value, 'updated_at'),
-      completedAt: optionalTimestamp(value, 'completed_at'),
-      providerPolicySnapshot: readRecord(value, 'provider_policy_snapshot'),
-      taskIds: taskReferences.ids,
-      taskReferencesReported: taskReferences.reported,
-      artifactIds: artifactReferences.ids,
-      artifactReferencesReported: artifactReferences.reported,
-      evidenceIds: evidenceReferences.ids,
-      evidenceReferencesReported: evidenceReferences.reported,
-      evaluationIds: evaluationReferences.ids,
-      evaluationReferencesReported: evaluationReferences.reported,
+      ...buildRunTimestampsAndRefs(value, refs),
       metrics: adaptOperationalMetrics(value.operational_metrics ?? value.metrics),
       warnings: readStringArray(value, 'warnings'),
       failureSummary: readString(value, 'failure_summary') ?? readString(value, 'error_summary'),
+      ...extras,
     },
     presentation: presentation.ready(issues),
   };
@@ -389,11 +749,14 @@ function adaptCollection<T>(
       presentation: presentation.malformed([`${label} collection is not an array.`]),
     };
   }
-  const hasMore = isRecord(value) && value.has_more === true;
-  const nextCursor =
-    hasMore && typeof value.next_cursor === 'string' && value.next_cursor.length > 0
+  const rawNextCursor =
+    isRecord(value) && typeof value.next_cursor === 'string' && value.next_cursor.length > 0
       ? value.next_cursor
       : null;
+  const hasMore =
+    isRecord(value) &&
+    (value.has_more === true || (value.has_more === undefined && rawNextCursor !== null));
+  const nextCursor = hasMore ? rawNextCursor : null;
   const items: T[] = [];
   const issues: string[] = [];
   payload.forEach((item, index) => {
@@ -421,7 +784,7 @@ function adaptCollection<T>(
   return { items, presentation: presentation.ready(issues) };
 }
 
-export function adaptRunCollection(value: unknown): CollectionContract<Run> {
+export function adaptRunCollection(value: unknown): CollectionContract<RunRecord> {
   return adaptCollection(value, ['items', 'runs', 'results'], 'Runs', adaptRun);
 }
 
@@ -1198,8 +1561,10 @@ export function adaptEvaluation(value: unknown): ResourceContract<Evaluation> {
 
 export interface EvaluationCollectionContract extends CollectionContract<Evaluation> {
   hasPendingEvaluations?: boolean;
+  evaluationDeliveryState?: EvaluationDeliveryState | null;
   evaluatorStates?: readonly EvaluatorStateSummary[];
   claimSupports?: readonly ClaimSupport[];
+  confirmedTerminal?: boolean;
 }
 
 export function adaptEvaluationCollection(value: unknown): EvaluationCollectionContract {
@@ -1233,16 +1598,28 @@ export function adaptEvaluationCollection(value: unknown): EvaluationCollectionC
             },
           ];
         });
-  const hasPendingEvaluations =
-    states !== null && evaluatorStates.some((entry) => entry.status === 'not-attempted');
+  const evaluationDeliveryState =
+    value.evaluation_delivery_state === undefined
+      ? undefined
+      : parseEvaluationDeliveryState(value.evaluation_delivery_state);
+  const hasExplicitDelivery =
+    evaluationDeliveryState !== undefined && evaluationDeliveryState !== null;
+  const hasPendingEvaluations = hasExplicitDelivery
+    ? evaluationDeliveryState === 'queued'
+    : states !== null && evaluatorStates.some((entry) => entry.status === 'not-attempted');
   const rawClaimSupports = Array.isArray(value.claim_supports) ? value.claim_supports : [];
   const claimSupports = rawClaimSupports.flatMap((item) => {
     const adapted = adaptClaimSupport(item);
-    return adapted.value !== null ? [adapted.value] : [];
+    return adapted.value === null ? [] : [adapted.value];
   });
+  const hasDeliveryState = evaluationDeliveryState !== undefined;
+  const hasStates = states !== null;
   return {
     ...base,
-    ...(states !== null ? { hasPendingEvaluations, evaluatorStates } : {}),
+    ...(hasDeliveryState ? { evaluationDeliveryState } : {}),
+    ...(hasStates || hasDeliveryState
+      ? { hasPendingEvaluations, ...(hasStates ? { evaluatorStates } : {}) }
+      : {}),
     ...(rawClaimSupports.length > 0 ? { claimSupports } : {}),
   };
 }
@@ -1258,7 +1635,7 @@ function runParams(filters: RunListFilters): Record<string, string | number> {
 
 export async function fetchRuns(
   filters: RunListFilters = {},
-): Promise<CollectionContract<Run>> {
+): Promise<CollectionContract<RunRecord>> {
   const { data } = await apiClient.get<unknown>('/runs', {
     params: runParams(filters),
     handleErrorLocally: true,
@@ -1266,7 +1643,7 @@ export async function fetchRuns(
   return adaptRunCollection(data);
 }
 
-export async function fetchRun(runId: string): Promise<ResourceContract<Run>> {
+export async function fetchRun(runId: string): Promise<ResourceContract<RunRecord>> {
   const { data } = await apiClient.get<unknown>(`/runs/${encodeURIComponent(runId)}`, {
     handleErrorLocally: true,
   });
@@ -1280,7 +1657,7 @@ export function generateIdempotencyKey(): string {
   return `run-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-export async function createRun(input: CreateRunInput): Promise<ResourceContract<Run>> {
+export async function createRun(input: CreateRunInput): Promise<ResourceContract<RunRecord>> {
   const idempotencyKey = input.idempotencyKey?.trim() || generateIdempotencyKey();
   const budget: { max_cost_usd?: string | number; max_total_tokens?: number } = {};
   const maxCostUsd = input.budget?.maxCostUsd ?? input.budget?.maxCost;
@@ -1320,7 +1697,7 @@ export async function createRun(input: CreateRunInput): Promise<ResourceContract
   return adaptRun(data);
 }
 
-export async function cancelRun(runId: string): Promise<ResourceContract<Run>> {
+export async function cancelRun(runId: string): Promise<ResourceContract<RunRecord>> {
   const { data } = await apiClient.post<unknown>(
     `/runs/${encodeURIComponent(runId)}/cancel`,
     undefined,
@@ -3226,6 +3603,162 @@ export function subresourceRefetchInterval(
   return lifecycleIsActive(runStatus) ? ACTIVE_POLL_INTERVAL_MS : false;
 }
 
+export function isEvaluationDeliveryEligibleStatus(
+  runStatus: LifecycleState | undefined,
+): boolean {
+  return runStatus === 'completed' || runStatus === 'completed-with-warnings';
+}
+
+function isPendingEvaluationDelivery(
+  evalDeliveryState: EvaluationDeliveryState | null | undefined,
+  hasPendingEvaluations: boolean | undefined,
+): boolean {
+  return (
+    evalDeliveryState === 'queued' ||
+    ((evalDeliveryState === undefined || evalDeliveryState === null) &&
+      hasPendingEvaluations === true)
+  );
+}
+
+export function needsTerminalEvaluationReconciliation(params: {
+  runStatus?: LifecycleState;
+  runDeliveryState?: EvaluationDeliveryState | null;
+  evalDeliveryState?: EvaluationDeliveryState | null;
+  hasPendingEvaluations?: boolean;
+  evaluationsConfirmedTerminal?: boolean;
+  runUpdatedAt?: number;
+  evaluationsUpdatedAt?: number;
+}): boolean {
+  if (!isEvaluationDeliveryEligibleStatus(params.runStatus)) {
+    return false;
+  }
+  if (params.evaluationsConfirmedTerminal === false) {
+    return true;
+  }
+  if (
+    params.evaluationsConfirmedTerminal !== true &&
+    params.evalDeliveryState === 'disabled' &&
+    (params.runDeliveryState === 'completed' || params.runDeliveryState === 'failed')
+  ) {
+    return true;
+  }
+  if (!isPendingEvaluationDelivery(params.evalDeliveryState, params.hasPendingEvaluations)) {
+    return false;
+  }
+  const runReportsSettled =
+    params.runDeliveryState !== undefined &&
+    params.runDeliveryState !== null &&
+    params.runDeliveryState !== 'queued';
+  if (!runReportsSettled) {
+    return false;
+  }
+  const evalRefetchedStrictlyAfterRun =
+    params.runUpdatedAt !== undefined &&
+    params.evaluationsUpdatedAt !== undefined &&
+    params.evaluationsUpdatedAt > params.runUpdatedAt;
+  return !evalRefetchedStrictlyAfterRun;
+}
+
+export function resolveEvaluationDeliveryState(
+  runDeliveryState: EvaluationDeliveryState | null | undefined,
+  evalDeliveryState: EvaluationDeliveryState | null | undefined,
+  options?: {
+    runStatus?: LifecycleState;
+    runIsTerminal?: boolean;
+    evaluationsConfirmedTerminal?: boolean;
+    runUpdatedAt?: number;
+    evaluationsUpdatedAt?: number;
+  },
+): EvaluationDeliveryState | null {
+  if (options?.runStatus !== undefined && !isEvaluationDeliveryEligibleStatus(options.runStatus)) {
+    return null;
+  }
+  const staleQueuedBehindSettledRun =
+    options?.runIsTerminal === true &&
+    evalDeliveryState === 'queued' &&
+    runDeliveryState !== undefined &&
+    runDeliveryState !== null &&
+    runDeliveryState !== 'queued' &&
+    (options.runUpdatedAt === undefined ||
+      options.evaluationsUpdatedAt === undefined ||
+      options.runUpdatedAt >= options.evaluationsUpdatedAt);
+  if (staleQueuedBehindSettledRun) {
+    return 'queued';
+  }
+  const evalFromPreTerminalPhase =
+    options?.runIsTerminal === true && options.evaluationsConfirmedTerminal === false;
+  const runIsNewer =
+    options?.runUpdatedAt !== undefined &&
+    options.evaluationsUpdatedAt !== undefined &&
+    options.runUpdatedAt > options.evaluationsUpdatedAt;
+  if (evalFromPreTerminalPhase || runIsNewer) {
+    return runDeliveryState ?? evalDeliveryState ?? null;
+  }
+  return evalDeliveryState ?? runDeliveryState ?? null;
+}
+
+export function resolveEvaluationConfirmedTerminal(
+  statusBefore: LifecycleState | undefined,
+  statusAfter: LifecycleState | undefined,
+): boolean | undefined {
+  if (statusBefore !== undefined) {
+    return lifecycleSemantics[statusBefore].isTerminal;
+  }
+  if (statusAfter !== undefined && !lifecycleSemantics[statusAfter].isTerminal) {
+    return false;
+  }
+  return undefined;
+}
+
+export function shouldRefetchEvaluationsOnMount(
+  data: EvaluationCollectionContract | undefined,
+): boolean | 'always' {
+  if (!data) return true;
+  if (
+    data.confirmedTerminal === false ||
+    isPendingEvaluationDelivery(data.evaluationDeliveryState, data.hasPendingEvaluations)
+  ) {
+    return 'always';
+  }
+  return true;
+}
+
+export function shouldPollPostTerminalEvaluation(params: {
+  runStatus?: LifecycleState;
+  deliveryState?: EvaluationDeliveryState | null;
+  hasPendingEvaluations?: boolean;
+}): boolean {
+  if (!isEvaluationDeliveryEligibleStatus(params.runStatus)) return false;
+  if (params.deliveryState === 'disabled') return false;
+  if (params.deliveryState !== undefined && params.deliveryState !== null) {
+    return params.deliveryState === 'queued';
+  }
+  return params.hasPendingEvaluations === true;
+}
+
+export function postTerminalEvalNextDelayMs(params: {
+  awaitingPostTerminalEval: boolean;
+  roundsCompleted: number;
+  elapsedMs: number;
+  failureCount?: number;
+}): number | false {
+  if (
+    !params.awaitingPostTerminalEval ||
+    (params.failureCount ?? 0) >= MAX_POLL_FAILURES ||
+    params.roundsCompleted >= POST_TERMINAL_EVAL_MAX_ROUNDS ||
+    params.elapsedMs >= POST_TERMINAL_EVAL_WINDOW_MS
+  ) {
+    return false;
+  }
+  return Math.max(
+    1,
+    Math.min(
+      POST_TERMINAL_EVAL_POLL_INTERVAL_MS,
+      POST_TERMINAL_EVAL_WINDOW_MS - params.elapsedMs,
+    ),
+  );
+}
+
 function isLiveUploadExcerpt(item: Evidence): boolean {
   return (
     item.sourceType === 'uploaded_document' &&
@@ -3968,9 +4501,9 @@ export function runsRefetchInterval(
 }
 
 export function reconcileRunCollection(
-  previous: CollectionContract<Run> | undefined,
-  next: CollectionContract<Run>,
-): CollectionContract<Run> {
+  previous: CollectionContract<RunRecord> | undefined,
+  next: CollectionContract<RunRecord>,
+): CollectionContract<RunRecord> {
   if (previous === undefined) return next;
   const previousById = new Map(previous.items.map((run) => [run.id, run]));
   return {
@@ -3987,7 +4520,7 @@ export function reconcileRunCollection(
 }
 
 export function useRuns(filters: RunListFilters = {}) {
-  return useQuery<CollectionContract<Run>>({
+  return useQuery<CollectionContract<RunRecord>>({
     queryKey: runKeys.list(filters),
     queryFn: () => fetchRuns(filters),
     staleTime: 10_000,
@@ -3997,8 +4530,8 @@ export function useRuns(filters: RunListFilters = {}) {
     refetchIntervalInBackground: false,
     structuralSharing: (previous, next) =>
       reconcileRunCollection(
-        previous as CollectionContract<Run> | undefined,
-        next as CollectionContract<Run>,
+        previous as CollectionContract<RunRecord> | undefined,
+        next as CollectionContract<RunRecord>,
       ),
   });
 }
@@ -4321,22 +4854,30 @@ export const useRunArtifacts = (runId: string, options: RunSubresourceOptions = 
   });
 };
 export function useRunEvaluations(runId: string, options: RunSubresourceOptions = {}) {
+  const queryClient = useQueryClient();
   return useQuery({
     queryKey: runKeys.evaluations(runId),
-    queryFn: ({ signal }) => fetchRunEvaluations(runId, signal),
-    enabled: runId.length > 0,
-    staleTime: 2_000,
-    retry: 2,
-    refetchInterval: (query) => {
-      if (query.state.fetchFailureCount >= MAX_POLL_FAILURES) return false;
-      if (
-        options.runStatus === 'completed' &&
-        query.state.data?.hasPendingEvaluations === true
-      ) {
-        return ACTIVE_POLL_INTERVAL_MS;
-      }
-      return subresourceRefetchInterval(options.runStatus, query.state.fetchFailureCount);
+    queryFn: async ({ signal }) => {
+      const cachedRunBefore = queryClient.getQueryData<ResourceContract<Run>>(
+        runKeys.detail(runId),
+      );
+      const statusBefore = cachedRunBefore?.value?.status ?? options.runStatus;
+      const result = await fetchRunEvaluations(runId, signal);
+      const cachedRunAfter = queryClient.getQueryData<ResourceContract<Run>>(
+        runKeys.detail(runId),
+      );
+      const confirmedTerminal = resolveEvaluationConfirmedTerminal(
+        statusBefore,
+        cachedRunAfter?.value?.status,
+      );
+      return { ...result, confirmedTerminal };
     },
+    enabled: runId.length > 0 && options.enabled !== false,
+    staleTime: 2_000,
+    refetchOnMount: (query) => shouldRefetchEvaluationsOnMount(query.state.data),
+    retry: 2,
+    refetchInterval: (query) =>
+      subresourceRefetchInterval(options.runStatus, query.state.fetchFailureCount),
     refetchIntervalInBackground: false,
   });
 }

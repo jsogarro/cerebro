@@ -175,6 +175,7 @@ def _supports_data_handoff(version: str) -> bool:
 
 
 _FAILURE_CODE = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
+_SAFE_FAILURE_REASONS = frozenset({"no_grounded_finding"})
 
 
 def _failure_code(result: AgentResult) -> str:
@@ -184,6 +185,17 @@ def _failure_code(result: AgentResult) -> str:
     if isinstance(code, str) and _FAILURE_CODE.fullmatch(code):
         return code
     return "WORKER_FAILED"
+
+
+def _failure_reason(result: AgentResult) -> str | None:
+    # Only allowlisted structured failure reasons leave the worker boundary;
+    # arbitrary error strings can carry exception details, URLs, or model text.
+    reason = result.output.get("reason") if isinstance(result.output, dict) else None
+    if isinstance(reason, str):
+        normalized = reason.strip().lower()
+        if normalized in _SAFE_FAILURE_REASONS:
+            return normalized
+    return None
 
 
 def classify_worker_result(
@@ -197,7 +209,10 @@ def classify_worker_result(
         return WorkerOutcome(worker_id, WorkerOutcomeStatus.TIMED_OUT, "WORKER_TIMEOUT")
     if status == "failed":
         return WorkerOutcome(
-            worker_id, WorkerOutcomeStatus.FAILED, _failure_code(result)
+            worker_id,
+            WorkerOutcomeStatus.FAILED,
+            _failure_code(result),
+            _failure_reason(result),
         )
     if status != "success":
         return WorkerOutcome(

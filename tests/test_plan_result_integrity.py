@@ -538,3 +538,57 @@ async def test_a_failed_worker_keeps_its_own_error_code(error_code, code):
     ).execute(_plan((_worker("a"),)), _ROOT)
 
     assert result.failures[0]["code"] == code
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("output", "expected_code", "expected_reason"),
+    [
+        (
+            {
+                "error": "ANALYSIS_FAILED: no_grounded_finding",
+                "error_code": "ANALYSIS_FAILED",
+                "reason": "no_grounded_finding",
+                "analysis_status": "analysis_failed",
+                "key_findings": [],
+            },
+            "ANALYSIS_FAILED",
+            "no_grounded_finding",
+        ),
+        (
+            {
+                "error": "ANALYSIS_FAILED: RuntimeError: sk-secret-999",
+                "error_code": "ANALYSIS_FAILED",
+                "reason": "RuntimeError: sk-secret-999",
+            },
+            "ANALYSIS_FAILED",
+            None,
+        ),
+        (
+            {
+                "error_code": "ANALYSIS_FAILED",
+                "reason": "internal_secret_token",
+            },
+            "ANALYSIS_FAILED",
+            None,
+        ),
+        (
+            {
+                "error": "INSUFFICIENT_EVIDENCE: context_budget_exhausted",
+                "error_code": "INSUFFICIENT_EVIDENCE",
+                "reason": "context_budget_exhausted",
+            },
+            "INSUFFICIENT_EVIDENCE",
+            None,
+        ),
+    ],
+)
+async def test_failed_worker_preserves_only_safe_structured_reason(
+    output, expected_code, expected_reason
+):
+    result = await _executor({"a": ("failed", output, 0.0)}).execute(
+        _plan((_worker("a"),)), _ROOT
+    )
+
+    assert result.failures[0]["code"] == expected_code
+    assert result.failures[0]["reason"] == expected_reason

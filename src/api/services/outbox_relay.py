@@ -56,10 +56,27 @@ _MAX_BACKOFF_SECONDS = 300
 _DESTINATION_NAME = re.compile(r"[a-z][a-z0-9_.-]{0,63}")
 
 OutboxHandler = Callable[[AgentRunEventOutbox], Awaitable[bool]]
+DEAD_LETTER_ERROR_PREFIX = "dead-lettered after "
 _DEFAULT_CLAIM_LEASE_SECONDS = 60.0
 # Well under the lease: a handler still running when the lease lapses would be
 # reclaimed by another relay and run twice.
 _DEFAULT_HANDLER_TIMEOUT_SECONDS = 20.0
+
+
+def is_outbox_row_dead_lettered(row: AgentRunEventOutbox) -> bool:
+    """Return True only when a FAILED outbox row carries the persisted
+    dead-letter marker.
+
+    ``OutboxRelay`` writes ``status='failed'`` both for retryable attempts
+    waiting on backoff and for permanently dead-lettered rows, and readers do
+    not know the relay's configured ``max_attempts``. Both terminal paths
+    (``_finalize`` and ``_dead_letter_abandoned_claims``) prefix ``last_error``
+    with ``DEAD_LETTER_ERROR_PREFIX``, so that persisted marker is the sole
+    authority for dead-lettered state.
+    """
+    return row.status == EventDeliveryStatus.FAILED.value and (
+        row.last_error or ""
+    ).startswith(DEAD_LETTER_ERROR_PREFIX)
 
 
 def valid_destination_name(name: str) -> bool:
@@ -461,7 +478,7 @@ class OutboxRelay:
 
     def _dead_letter_message(self, *, attempts: int, error: str) -> str:
         return (
-            f"dead-lettered after {attempts} attempts "
+            f"{DEAD_LETTER_ERROR_PREFIX}{attempts} attempts "
             f"(max_attempts={self.max_attempts}): {error}"
         )
 
@@ -564,4 +581,10 @@ def build_outbox_relays(
     return main, long
 
 
-__all__ = ["OutboxRelay", "build_outbox_relays", "valid_destination_name"]
+__all__ = [
+    "DEAD_LETTER_ERROR_PREFIX",
+    "OutboxRelay",
+    "build_outbox_relays",
+    "is_outbox_row_dead_lettered",
+    "valid_destination_name",
+]

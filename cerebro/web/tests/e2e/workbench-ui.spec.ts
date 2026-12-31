@@ -23,6 +23,7 @@ test.describe('research workbench journey', () => {
       });
       await expect(workflow).toContainText('version 1.0.0');
       await expect(page.getByRole('heading', { name: 'Ready to submit' })).toBeVisible();
+      await expect(page.getByText('Ready — Provider readiness')).toBeVisible();
       await expect(page.getByText('Ready — Approved source pack')).toBeVisible();
 
       await page.getByRole('button', { name: 'Start live run' }).click();

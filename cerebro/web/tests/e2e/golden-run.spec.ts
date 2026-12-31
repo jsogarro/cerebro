@@ -5,7 +5,7 @@ import net from 'node:net';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
-import { expect, test, type Route } from '@playwright/test';
+import { expect, test, type Locator, type Page, type Route } from '@playwright/test';
 import { assertFixtureProviderBackend } from './helpers/fixture-backend-guard';
 import { finishRuntime, observeRuntime } from './helpers/runtime-observer';
 import {
@@ -23,8 +23,11 @@ const restartCommand = process.env.PLAYWRIGHT_RESTART_CMD ?? '';
 
 const SIGNED_OUT = { cookies: [], origins: [] };
 const FIXTURE_PASSWORD = 'FixtureUser9!Pass';
+const FIXTURE_LIVE_OBJECTIVE = 'Summarize recent literature on sleep and memory.';
 const FIXTURE_HOLD_OBJECTIVE =
   'Summarize recent literature on held cancellation [fixture:hold-for-cancel]';
+const PRICED_LIVE_OBJECTIVE =
+  'Evaluate fractional-cent budget settlement with a deterministic priced provider.';
 const FIXTURE_EXPECTED_QUOTE =
   'reduced quarterly revenue forecast error by 14 percent';
 
@@ -67,6 +70,82 @@ interface StoredClaimSupportItem {
   evaluator_id: string;
   producer_kind: string;
   explanation: string;
+}
+
+interface BackendCostSummary {
+  status: string;
+  total_cost_usd: string | null;
+  settled_known_cost_usd: string;
+  settled_known_tokens: number;
+  known_calls: number;
+  unknown_calls: number;
+  open_calls: number;
+  released_unsent_calls: number;
+  total_calls: number;
+}
+
+interface SettledRunDetail {
+  status: string;
+  dry_run: boolean;
+  evaluation_delivery_state?: string;
+  cost_summary?: BackendCostSummary;
+}
+
+interface ExpectedCostJournalCounts {
+  totalCalls: number;
+  settledKnown: number;
+  open: number;
+  unknown: number;
+}
+
+async function expectCostJournalCounts(
+  costJournal: Locator,
+  expected: ExpectedCostJournalCounts,
+): Promise<void> {
+  const entries = [
+    ['Total calls', /^Total calls\s*$/, expected.totalCalls],
+    ['Settled known', /^Settled known\s*$/, expected.settledKnown],
+    ['Open', /^Open\s*$/, expected.open],
+    ['Unknown', /^Unknown\s*$/, expected.unknown],
+  ] as const;
+  const page = costJournal.page();
+  for (const [label, pattern, count] of entries) {
+    const row = costJournal.locator('dl > div', {
+      has: page.locator('dt', { hasText: pattern }),
+    });
+    await expect(row).toHaveCount(1);
+    await expect(row.locator('dt')).toHaveText(label);
+    await expect(row.locator('dd')).toHaveText(String(count));
+  }
+}
+
+function formatExpectedUsd(value: string): string {
+  const [whole, rawFraction = ''] = value.trim().split('.');
+  const trimmedFraction = rawFraction.replace(/0+$/, '');
+  const fraction =
+    trimmedFraction.length <= 2 ? trimmedFraction.padEnd(2, '0') : trimmedFraction;
+  return `$${whole}.${fraction}`;
+}
+
+async function enterLiveObjectiveByKeyboard(
+  page: Page,
+  objective: string,
+): Promise<Locator> {
+  const objectiveInput = page.getByLabel('Research objective');
+  await expect(objectiveInput).toBeVisible({ timeout: 15_000 });
+  await expect(objectiveInput).toHaveValue('');
+  await expect(page.getByText('Blocked — Research objective')).toBeVisible();
+  await expect(
+    page.getByRole('button', { name: 'Resolve blocked checks' }),
+  ).toBeDisabled();
+
+  await objectiveInput.focus();
+  await page.keyboard.type(objective);
+  await expect(objectiveInput).toHaveValue(objective);
+
+  const startButton = page.getByRole('button', { name: 'Start live run' });
+  await expect(startButton).toBeEnabled({ timeout: 15_000 });
+  return startButton;
 }
 
 test.describe('real-backend Golden Run', () => {
@@ -191,8 +270,7 @@ test.describe('real-backend Golden Run', () => {
       await expect(
         page.getByRole('heading', { name: 'Workflow catalog', exact: true }),
       ).toBeVisible();
-      const startButton = page.getByRole('button', { name: 'Start live run' });
-      await expect(startButton).toBeEnabled({ timeout: 15_000 });
+      const startButton = await enterLiveObjectiveByKeyboard(page, FIXTURE_LIVE_OBJECTIVE);
       await startButton.click();
       await expect(page).toHaveURL(/\/app\/runs\/[^/]+$/, { timeout: 15_000 });
       await expect(page.getByText('Live', { exact: true }).first()).toBeVisible({
@@ -303,9 +381,7 @@ test.describe('real-backend Golden Run', () => {
       await expect(
         page.getByRole('heading', { name: 'Workflow catalog', exact: true }),
       ).toBeVisible();
-      const holdStartButton = page.getByRole('button', { name: 'Start live run' });
-      await expect(holdStartButton).toBeEnabled({ timeout: 15_000 });
-      await page.getByLabel('Research objective').fill(FIXTURE_HOLD_OBJECTIVE);
+      const holdStartButton = await enterLiveObjectiveByKeyboard(page, FIXTURE_HOLD_OBJECTIVE);
       await holdStartButton.click();
       await expect(page).toHaveURL(/\/app\/runs\/[^/]+$/, { timeout: 15_000 });
 
@@ -422,6 +498,7 @@ test.describe('real-backend Golden Run: form to priced provider', () => {
       await page.goto('/app/workflows');
       const costInput = page.getByLabel('Cost limit');
       await expect(costInput).toHaveValue(expectedCeiling, { timeout: 15_000 });
+      const startButton = await enterLiveObjectiveByKeyboard(page, PRICED_LIVE_OBJECTIVE);
 
       const [createResponse] = await Promise.all([
         page.waitForResponse(
@@ -429,7 +506,7 @@ test.describe('real-backend Golden Run: form to priced provider', () => {
             resp.request().method() === 'POST' &&
             new URL(resp.url()).pathname === '/api/v1/runs',
         ),
-        page.getByRole('button', { name: 'Start live run' }).click(),
+        startButton.click(),
       ]);
       expect(
         createResponse.status(),
@@ -443,6 +520,7 @@ test.describe('real-backend Golden Run: form to priced provider', () => {
       const runId = decodeURIComponent(new URL(page.url()).pathname.split('/').pop() ?? '');
       expect(runId).toBeTruthy();
 
+      let recordedCount = 0;
       await expect
         .poll(
           async () => {
@@ -452,12 +530,14 @@ test.describe('real-backend Golden Run: form to priced provider', () => {
               count: number;
               calls: { provider: string; model: string }[];
             };
+            recordedCount = body.count;
             return body.count;
           },
           { timeout: 30_000, intervals: [200, 500] },
         )
         .toBeGreaterThanOrEqual(1);
 
+      const captured: { settledRun: SettledRunDetail | null } = { settledRun: null };
       await expect
         .poll(
           async () => {
@@ -465,13 +545,122 @@ test.describe('real-backend Golden Run: form to priced provider', () => {
               headers: { Authorization: 'Bearer e2e.signed-in.token' },
             });
             expect(resp.status()).toBe(200);
-            const body = (await resp.json()) as { status: string; dry_run: boolean };
+            const body = (await resp.json()) as SettledRunDetail;
             expect(body.dry_run).toBe(false);
+            captured.settledRun = body;
             return body.status;
           },
           { timeout: 30_000, intervals: [200, 500] },
         )
         .toBe('succeeded');
+
+      // Re-fetch recorded call count after terminal status so cost_summary matches all settled calls.
+      const finalCallsResp = await api.get('/_test/recorded-calls');
+      expect(finalCallsResp.status()).toBe(200);
+      recordedCount = ((await finalCallsResp.json()) as { count: number }).count;
+      expect(recordedCount).toBeGreaterThanOrEqual(1);
+
+      const settledRun = captured.settledRun;
+      expect(settledRun, 'settled run detail must be captured').toBeDefined();
+      if (!settledRun) {
+        throw new Error('Expected settled run detail to be captured');
+      }
+      const costSummary = settledRun.cost_summary;
+      expect(costSummary, 'cost_summary must be present on run detail').toBeDefined();
+      if (!costSummary || costSummary.total_cost_usd === null) {
+        throw new Error('Expected cost_summary with non-null total_cost_usd');
+      }
+      expect(costSummary.status).toBe('known');
+      expect(costSummary.total_calls).toBe(recordedCount);
+      expect(costSummary.known_calls).toBe(recordedCount);
+      expect(costSummary.open_calls).toBe(0);
+      expect(costSummary.unknown_calls).toBe(0);
+      expect(costSummary.total_cost_usd).toBe(costSummary.settled_known_cost_usd);
+      const expectedTotalUsd = Number((recordedCount * 0.005).toFixed(6));
+      expect(Number(costSummary.total_cost_usd)).toBeCloseTo(expectedTotalUsd, 6);
+      expect(settledRun.evaluation_delivery_state).toBe('disabled');
+
+      // Verify the UI displays the settled priced cost journal and disabled evaluation notice.
+      await expect(page.getByText('Completed', { exact: true }).first()).toBeVisible({
+        timeout: 15_000,
+      });
+      const expectedAmountText = formatExpectedUsd(costSummary.total_cost_usd);
+      const expectedCounts: ExpectedCostJournalCounts = {
+        totalCalls: recordedCount,
+        settledKnown: recordedCount,
+        open: 0,
+        unknown: 0,
+      };
+      const costJournal = page.locator('section[aria-label="Recorded cost journal"]');
+      await expect(costJournal).toBeVisible({ timeout: 15_000 });
+      await expect(costJournal).toContainText('Settled');
+      await expect(costJournal).toContainText(expectedAmountText);
+      await expectCostJournalCounts(costJournal, expectedCounts);
+      await expect(costJournal).not.toContainText('$0.00 (recorded)');
+      await expect(costJournal).not.toContainText('Cost unknown');
+      await expect(
+        page.locator('section[aria-labelledby="run-evaluation-heading"]'),
+      ).toContainText('Disabled · Unexamined');
+
+      // Confirm post-terminal polling stops when evaluation_delivery_state is disabled.
+      await expect(page.getByText('Loading artifacts', { exact: true })).toHaveCount(0);
+      await expect(page.getByText('Loading evidence', { exact: true })).toHaveCount(0);
+      await expect(page.getByText('Loading tasks', { exact: true })).toHaveCount(0);
+      await expect(page.getByText('Loading events', { exact: true })).toHaveCount(0);
+      const encodedRunPath = `/api/v1/runs/${encodeURIComponent(runId)}`;
+      const idleRunRequests: string[] = [];
+      const onIdleRequest = (req: { url: () => string }) => {
+        const pathname = new URL(req.url()).pathname;
+        if (pathname === encodedRunPath || pathname === `${encodedRunPath}/evaluations`) {
+          idleRunRequests.push(pathname);
+        }
+      };
+      page.on('request', onIdleRequest);
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 3_500));
+      } finally {
+        page.off('request', onIdleRequest);
+      }
+      expect(idleRunRequests).toEqual([]);
+
+      // Reopen via run history and confirm identical amount, call count, and zero new adapter calls.
+      await page.goto('/app/runs');
+      await expect(
+        page.getByRole('heading', { name: 'Run ledger', exact: true }),
+      ).toBeVisible({ timeout: 15_000 });
+      const reopenLink = page
+        .getByRole('link', { name: `Open run: ${PRICED_LIVE_OBJECTIVE}`, exact: true })
+        .first();
+      await expect(reopenLink).toBeVisible({ timeout: 15_000 });
+      await expect(reopenLink).toHaveAttribute('href', `/app/runs/${encodeURIComponent(runId)}`);
+      await reopenLink.click();
+
+      await expect(page).toHaveURL(
+        new RegExp(`/app/runs/${encodeURIComponent(runId)}$`),
+        { timeout: 15_000 },
+      );
+      await expect(page.getByText('Completed', { exact: true }).first()).toBeVisible({
+        timeout: 15_000,
+      });
+      const reopenedCostJournal = page.locator('section[aria-label="Recorded cost journal"]');
+      await expect(reopenedCostJournal).toBeVisible({ timeout: 15_000 });
+      await expect(reopenedCostJournal).toContainText('Settled');
+      await expect(reopenedCostJournal).toContainText(expectedAmountText);
+      await expectCostJournalCounts(reopenedCostJournal, expectedCounts);
+      await expect(reopenedCostJournal).not.toContainText('$0.00 (recorded)');
+      await expect(reopenedCostJournal).not.toContainText('Cost unknown');
+
+      const reopenedRunResp = await api.get(encodedRunPath, {
+        headers: { Authorization: 'Bearer e2e.signed-in.token' },
+      });
+      expect(reopenedRunResp.status()).toBe(200);
+      const reopenedRun = (await reopenedRunResp.json()) as SettledRunDetail;
+      expect(reopenedRun.cost_summary).toEqual(costSummary);
+
+      const callsAfterReopenResp = await api.get('/_test/recorded-calls');
+      expect(callsAfterReopenResp.status()).toBe(200);
+      const callsAfterReopen = (await callsAfterReopenResp.json()) as { count: number };
+      expect(callsAfterReopen.count).toBe(recordedCount);
     } finally {
       // Drain in-flight forwarded routes and unmount page polls before stopping the local server.
       closing = true;

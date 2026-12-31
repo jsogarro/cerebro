@@ -35,10 +35,10 @@ from src.api.services.run_read_service import (
     EvaluationCollection,
     EventPage,
     InvalidCursorError,
+    RunDetail,
     RunNotFoundError,
     RunPage,
     RunReadService,
-    RunSummary,
     TaskView,
 )
 from src.api.services.workflow_launch_service import (
@@ -83,7 +83,7 @@ class CreateRunRequest(BaseModel):
     project_id: UUID | None = None
 
 
-class RunLaunchResponse(RunSummary):
+class RunLaunchResponse(RunDetail):
     """Persisted run projection returned by ``POST /api/v1/runs``."""
 
     replayed: bool
@@ -135,6 +135,17 @@ async def _read(
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST, "Invalid cursor", headers=headers
         ) from error
+
+
+async def _release_read_transaction(session: AsyncSession) -> None:
+    """End an open read-only request transaction so its pooled connection is freed before launch."""
+    if not isinstance(session, AsyncSession):
+        return
+    if not session.in_transaction() or session.in_nested_transaction():
+        return
+    if session.new or session.dirty or session.deleted:
+        return
+    await session.rollback()
 
 
 @router.post(
@@ -195,6 +206,13 @@ async def create_run(
             provider_policy_id=payload.provider_policy_id,
             parent_run_id=payload.parent_run_id,
         )
+        # End the request read transaction opened by get_tenant_context (and any
+        # project_id authorization read) before entering launch() so the pooled
+        # connection is returned and does not starve WorkflowLaunchService's own
+        # sessions. scope_to_organization's after_begin hook re-applies RLS on
+        # the subsequent RunReadService transaction.
+        await _release_read_transaction(session)
+
         launch_result = await launch_service.launch(
             launch_request,
             tenant_context=tenant_context,
@@ -205,11 +223,6 @@ async def create_run(
             payload.project_id
         ):
             raise WorkflowIdempotencyConflictError()
-
-        # Release any read snapshot opened for project_id validation so the
-        # freshly committed run rows from WorkflowLaunchService are visible.
-        if payload.project_id is not None:
-            await session.rollback()
 
         summary = await RunReadService(session, tenant_context.organization_id).get_run(
             launch_result.run_id
@@ -242,14 +255,14 @@ async def list_runs(
     )
 
 
-@router.get("/{run_id}", response_model=RunSummary)
+@router.get("/{run_id}", response_model=RunDetail)
 async def get_run(
     run_id: str, service: RunReadService = Depends(_service)
-) -> RunSummary:
+) -> RunDetail:
     return await _read(lambda: service.get_run(run_id))
 
 
-@router.post("/{run_id}/cancel", response_model=RunSummary)
+@router.post("/{run_id}/cancel", response_model=RunDetail)
 async def cancel_run(
     run_id: str,
     tenant_context: TenantContext = Depends(get_tenant_context),
@@ -257,7 +270,7 @@ async def cancel_run(
     execution_service: DirectExecutionService = Depends(
         get_application_direct_execution_service
     ),
-) -> RunSummary:
+) -> RunDetail:
     """Idempotently request cancellation of a tenant-scoped run."""
     try:
         found = await execution_service.cancel_run(

@@ -756,7 +756,9 @@ async def _sqlite_claim_session_factory() -> tuple[Any, Any]:
     from src.models.db.claim_support import AgentClaimSupport
     from src.models.db.evaluation_result import AgentEvaluationResult
     from src.models.db.evidence import AgentEvidence
+    from src.models.db.model_call_reservation import ModelCallReservation
     from src.models.db.run_config_snapshot import AgentRunConfigSnapshot
+    from src.models.db.run_event import AgentRunEvent, AgentRunEventOutbox
     from src.models.db.run_lifecycle import AgentRun, AgentRunTask
 
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
@@ -765,6 +767,9 @@ async def _sqlite_claim_session_factory() -> tuple[Any, Any]:
             AgentRun,
             AgentRunConfigSnapshot,
             AgentRunTask,
+            AgentRunEvent,
+            AgentRunEventOutbox,
+            ModelCallReservation,
             AgentArtifact,
             AgentEvidence,
             AgentClaimSupport,

@@ -22,6 +22,7 @@ import {
   expireStaleUploadEvidence,
   fetchCitedPassageExcerpt,
   fetchRunEvidence,
+  fetchRuns,
   nextUploadEvidenceDeadline,
   nextUploadEvidenceRemainingMs,
   reconcileEvidenceCollection,
@@ -324,6 +325,14 @@ async function runAntiStarvationTrial(
   await Promise.all(initialTasks);
   await Promise.all(refreshTasks);
   return { normalCompleted, highCompleted, peak };
+}
+
+function makeRun(index: number) {
+  return {
+    ...workbenchContractFixtures.runs.completed,
+    run_id: `run-n8-history-${String(index).padStart(2, '0')}`,
+    objective: `Historical run #${String(index).padStart(2, '0')}`,
+  };
 }
 
 test.describe('workbench transport contracts', () => {
@@ -3809,5 +3818,62 @@ test.describe('workbench transport contracts', () => {
       { id: 'ev-upload-avail', availability: 'available', raw: null },
       { id: 'ev-purged', availability: 'unavailable', raw: 'source_purged' },
     ]);
+  });
+
+  test('N8 run history follows next_cursor across 51 runs without duplicates and handles cursor errors locally', async () => {
+    const requestedCursors: (string | undefined)[] = [];
+    const seenLocalErrorFlags: boolean[] = [];
+
+    await withMockApiAdapter(
+      async (config) => {
+        if (config.url !== '/runs') {
+          throw buildAxiosStatusError(config, 404);
+        }
+        const params = (config.params ?? {}) as Record<string, unknown>;
+        const cursor = typeof params.cursor === 'string' ? params.cursor : undefined;
+        requestedCursors.push(cursor);
+        seenLocalErrorFlags.push(Boolean(config.handleErrorLocally));
+
+        if (cursor === undefined) {
+          return buildAxiosResponse(config, {
+            items: Array.from({ length: 50 }, (_, idx) => makeRun(51 - idx)),
+            next_cursor: 'cursor-page-2',
+          });
+        }
+        if (cursor === 'cursor-page-2') {
+          return buildAxiosResponse(config, {
+            items: [makeRun(1)],
+            next_cursor: null,
+          });
+        }
+        if (cursor === 'cursor-error') {
+          throw buildAxiosStatusError(config, 503);
+        }
+        throw buildAxiosStatusError(config, 400);
+      },
+      async () => {
+        const page1 = await fetchRuns();
+        expect(page1.items).toHaveLength(50);
+        expect(page1.hasMore).toBe(true);
+        expect(page1.nextCursor).toBe('cursor-page-2');
+        expect(page1.presentation.issues).toEqual([]);
+
+        const page2 = await fetchRuns({ cursor: page1.nextCursor ?? undefined });
+        expect(page2.items).toHaveLength(1);
+        expect(page2.items[0]?.id).toBe('run-n8-history-01');
+        expect(page2.hasMore).toBeUndefined();
+        expect(page2.nextCursor).toBeUndefined();
+
+        const combinedIds = [...page1.items, ...page2.items].map((run) => run.id);
+        expect(new Set(combinedIds).size).toBe(51);
+
+        await expect(fetchRuns({ cursor: 'cursor-error' })).rejects.toMatchObject({
+          response: { status: 503 },
+        });
+      },
+    );
+
+    expect(requestedCursors).toEqual([undefined, 'cursor-page-2', 'cursor-error']);
+    expect(seenLocalErrorFlags).toEqual([true, true, true]);
   });
 });

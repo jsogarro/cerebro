@@ -20,6 +20,8 @@ from src.ai_brain.integration.execution_plan_topology import (
     ExecutionTopologyUnsupportedError,
 )
 from src.api.services.direct_execution_service import (
+    ExecutionCapacitySaturatedError,
+    ProviderNotConfiguredError,
     RunAdmissionError,
     RunIdempotencyConflictError,
     RunParamsConflictError,
@@ -103,6 +105,15 @@ def map_launch_error(
             },
         )
 
+    if isinstance(exc, ProviderNotConfiguredError):
+        return HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "code": exc.code,
+                "message": "Model provider is not configured",
+            },
+        )
+
     if isinstance(exc, PlanProviderUnavailableError):
         return HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -144,7 +155,9 @@ def map_launch_error(
             detail={"code": "BAD_REQUEST", "message": "Invalid launch request"},
         )
 
-    if isinstance(exc, RuntimeError) and "Maximum concurrent executions" in str(exc):
+    if isinstance(exc, ExecutionCapacitySaturatedError) or (
+        isinstance(exc, RuntimeError) and "Maximum concurrent executions" in str(exc)
+    ):
         return HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail={

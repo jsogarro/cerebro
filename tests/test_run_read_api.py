@@ -38,8 +38,9 @@ from src.models.db.artifact import AgentArtifact
 from src.models.db.claim_support import AgentClaimSupport
 from src.models.db.evaluation_result import AgentEvaluationResult
 from src.models.db.evidence import AgentEvidence
+from src.models.db.model_call_reservation import ModelCallReservation
 from src.models.db.run_config_snapshot import AgentRunConfigSnapshot
-from src.models.db.run_event import AgentRunEvent
+from src.models.db.run_event import AgentRunEvent, AgentRunEventOutbox
 from src.models.db.run_lifecycle import AgentRun, AgentRunTask, AgentTaskAttempt
 from src.models.db.session import get_session
 from src.models.db.tool_invocation import AgentToolInvocation
@@ -235,6 +236,8 @@ async def seeded(
             AgentClaimSupport,
             AgentEvaluationResult,
             AgentRunEvent,
+            AgentRunEventOutbox,
+            ModelCallReservation,
             UploadedDocument,
         ):
             await connection.run_sync(model.__table__.create)
@@ -10501,3 +10504,932 @@ async def test_v2_research_report_retry_and_recovery_without_duplicates() -> Non
             assert rows[0].claim_text == finding
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_terminal_outcome_codes_map_known_causes_and_redact_unknowns(
+    seeded,
+) -> None:
+    client, factory = seeded
+    leak = "OperationalError: SELECT * FROM secrets WHERE key='sk-leak-999'"
+    cases: list[
+        tuple[str, str, str | None, str | None, dict[str, Any] | None, str | None]
+    ] = [
+        (
+            "run-ok",
+            "succeeded",
+            None,
+            "run.succeeded",
+            {"status": "succeeded"},
+            "COMPLETED",
+        ),
+        (
+            "run-cancel",
+            "cancelled",
+            "Execution cancelled by request",
+            "run.cancelled",
+            {},
+            "CANCELLED",
+        ),
+        ("run-active", "running", None, None, None, None),
+        (
+            "run-missing-cfg",
+            "failed",
+            "execution failed",
+            "run.failed",
+            {"failure_code": "PLAN_PROVIDER_UNAVAILABLE"},
+            "MISSING_CONFIGURATION",
+        ),
+        (
+            "run-no-evidence",
+            "failed",
+            "worker outcomes did not satisfy the plan",
+            "run.failed",
+            {
+                "failure_code": "WORKER_FAILED",
+                "failures": [
+                    {
+                        "worker_id": "w1",
+                        "status": "failed",
+                        "code": "INSUFFICIENT_EVIDENCE",
+                    }
+                ],
+            },
+            "INSUFFICIENT_EVIDENCE",
+        ),
+        (
+            "run-ungrounded",
+            "failed",
+            "worker outcomes did not satisfy the plan",
+            "run.failed",
+            {
+                "failure_code": "WORKER_FAILED",
+                "failures": [
+                    {
+                        "worker_id": "w1",
+                        "status": "failed",
+                        "code": "NO_GROUNDED_FINDING",
+                    }
+                ],
+            },
+            "UNGROUNDED_ANSWER",
+        ),
+        (
+            "run-timeout",
+            "failed",
+            "worker outcomes did not satisfy the plan",
+            "run.failed",
+            {"failure_code": "WORKER_TIMEOUT"},
+            "TIMEOUT",
+        ),
+        (
+            "run-budget",
+            "failed",
+            "budget cap reached",
+            "run.budget_exceeded",
+            {"failure_code": "DAILY_SPEND_CAP_EXCEEDED"},
+            "BUDGET_EXCEEDED",
+        ),
+        (
+            "run-unknown-raw",
+            "failed",
+            leak,
+            "run.failed",
+            {"error": leak, "reason": leak},
+            "EXECUTION_FAILED",
+        ),
+    ]
+
+    async with factory() as db:
+        for idx, (run_id, status, reason, event_type, payload, _expected) in enumerate(
+            cases
+        ):
+            await _seed_run(db, ORG_A, run_id, minutes=idx, status=status)
+            run = await db.get(AgentRun, await _run_pk(db, run_id))
+            assert run is not None
+            run.status_reason = reason
+            if event_type is not None:
+                db.add(
+                    AgentRunEvent(
+                        event_id=f"{run_id}-terminal-evt",
+                        run_id=run_id,
+                        organization_id=uuid.UUID(ORG_A),
+                        aggregate_type="run",
+                        aggregate_id=run_id,
+                        sequence=1,
+                        event_type=event_type,
+                        event_type_version="1",
+                        occurred_at=T0 + timedelta(minutes=idx),
+                        producer="direct_execution_service",
+                        deduplication_key=f"{run_id}-terminal",
+                        payload=payload or {},
+                    )
+                )
+        await db.commit()
+
+    list_resp = await client.get("/api/v1/runs", headers=_as(ORG_A))
+    assert list_resp.status_code == 200
+    assert "sk-leak-999" not in list_resp.text
+    list_by_id = {item["run_id"]: item for item in list_resp.json()["items"]}
+
+    for run_id, _status, _reason, _event_type, _payload, expected_code in cases:
+        detail_resp = await client.get(f"/api/v1/runs/{run_id}", headers=_as(ORG_A))
+        assert detail_resp.status_code == 200
+        assert "sk-leak-999" not in detail_resp.text
+        detail = detail_resp.json()
+        assert detail["terminal_outcome_code"] == expected_code
+        assert list_by_id[run_id]["terminal_outcome_code"] == expected_code
+
+
+@pytest.mark.asyncio
+async def test_run_detail_cost_summary_distinguishes_states_lifetime_and_tenant_only_on_detail(
+    seeded,
+) -> None:
+    from decimal import Decimal
+
+    client, factory = seeded
+    org_a_uuid = uuid.UUID(ORG_A)
+    org_b_uuid = uuid.UUID(ORG_B)
+    day_1 = datetime(2026, 12, 29, 23, 55, tzinfo=UTC)
+    day_2 = datetime(2026, 12, 30, 0, 5, tzinfo=UTC)
+
+    async with factory() as db:
+        for idx, run_id in enumerate(
+            (
+                "cost-absent",
+                "cost-released-only",
+                "cost-true-zero",
+                "cost-known-multiday",
+                "cost-pending",
+                "cost-unknown",
+            )
+        ):
+            await _seed_run(db, ORG_A, run_id, minutes=idx, status="succeeded")
+
+        db.add_all(
+            [
+                ModelCallReservation(
+                    organization_id=org_a_uuid,
+                    call_id="c-rel-1",
+                    owner_kind="research_run",
+                    owner_id="cost-released-only",
+                    price_digest=DIGEST,
+                    reserved_tokens=500,
+                    reserved_cost_usd=Decimal("0.05000000"),
+                    dispatch_state="reserved",
+                    settlement_state="released_unsent",
+                    created_at=day_2,
+                    settled_at=day_2,
+                ),
+                ModelCallReservation(
+                    organization_id=org_a_uuid,
+                    call_id="c-zero-1",
+                    owner_kind="research_run",
+                    owner_id="cost-true-zero",
+                    price_digest=DIGEST,
+                    reserved_tokens=100,
+                    reserved_cost_usd=Decimal("0.00000000"),
+                    dispatch_state="may_have_sent",
+                    settlement_state="settled_known",
+                    actual_tokens=42,
+                    actual_cost_usd=Decimal("0.00000000"),
+                    created_at=day_2,
+                    settled_at=day_2,
+                ),
+                # Two settled calls across a UTC day boundary + a foreign-tenant row
+                # with the same owner_id that must never leak into ORG_A's summary.
+                ModelCallReservation(
+                    organization_id=org_a_uuid,
+                    call_id="c-multi-1",
+                    owner_kind="research_run",
+                    owner_id="cost-known-multiday",
+                    price_digest=DIGEST,
+                    reserved_tokens=1000,
+                    reserved_cost_usd=Decimal("0.10000000"),
+                    dispatch_state="may_have_sent",
+                    settlement_state="settled_known",
+                    actual_tokens=300,
+                    actual_cost_usd=Decimal("0.00123456"),
+                    created_at=day_1,
+                    settled_at=day_1,
+                ),
+                ModelCallReservation(
+                    organization_id=org_a_uuid,
+                    call_id="c-multi-2",
+                    owner_kind="research_run",
+                    owner_id="cost-known-multiday",
+                    price_digest=DIGEST,
+                    reserved_tokens=1000,
+                    reserved_cost_usd=Decimal("0.10000000"),
+                    dispatch_state="may_have_sent",
+                    settlement_state="settled_known",
+                    actual_tokens=450,
+                    actual_cost_usd=Decimal("0.00234567"),
+                    created_at=day_2,
+                    settled_at=day_2,
+                ),
+                ModelCallReservation(
+                    organization_id=org_b_uuid,
+                    call_id="c-foreign-1",
+                    owner_kind="research_run",
+                    owner_id="cost-known-multiday",
+                    price_digest=DIGEST,
+                    reserved_tokens=9999,
+                    reserved_cost_usd=Decimal("9.99000000"),
+                    dispatch_state="may_have_sent",
+                    settlement_state="settled_known",
+                    actual_tokens=9999,
+                    actual_cost_usd=Decimal("9.99000000"),
+                    created_at=day_2,
+                    settled_at=day_2,
+                ),
+                ModelCallReservation(
+                    organization_id=org_a_uuid,
+                    call_id="c-pend-1",
+                    owner_kind="research_run",
+                    owner_id="cost-pending",
+                    price_digest=DIGEST,
+                    reserved_tokens=500,
+                    reserved_cost_usd=Decimal("0.05000000"),
+                    dispatch_state="may_have_sent",
+                    settlement_state="settled_known",
+                    actual_tokens=100,
+                    actual_cost_usd=Decimal("0.01000000"),
+                    created_at=day_2,
+                    settled_at=day_2,
+                ),
+                ModelCallReservation(
+                    organization_id=org_a_uuid,
+                    call_id="c-pend-2",
+                    owner_kind="research_run",
+                    owner_id="cost-pending",
+                    price_digest=DIGEST,
+                    reserved_tokens=600,
+                    reserved_cost_usd=Decimal("0.06000000"),
+                    dispatch_state="may_have_sent",
+                    settlement_state="open",
+                    created_at=day_2,
+                ),
+                ModelCallReservation(
+                    organization_id=org_a_uuid,
+                    call_id="c-unk-1",
+                    owner_kind="research_run",
+                    owner_id="cost-unknown",
+                    price_digest=DIGEST,
+                    reserved_tokens=500,
+                    reserved_cost_usd=Decimal("0.05000000"),
+                    dispatch_state="may_have_sent",
+                    settlement_state="settled_known",
+                    actual_tokens=100,
+                    actual_cost_usd=Decimal("0.01000000"),
+                    created_at=day_2,
+                    settled_at=day_2,
+                ),
+                ModelCallReservation(
+                    organization_id=org_a_uuid,
+                    call_id="c-unk-2",
+                    owner_kind="research_run",
+                    owner_id="cost-unknown",
+                    price_digest=DIGEST,
+                    reserved_tokens=700,
+                    reserved_cost_usd=Decimal("0.07000000"),
+                    dispatch_state="may_have_sent",
+                    settlement_state="settled_unknown",
+                    created_at=day_2,
+                    settled_at=day_2,
+                ),
+            ]
+        )
+        await db.commit()
+
+    # List reads must NOT expose cost_summary (detail reads only).
+    list_items = (await client.get("/api/v1/runs", headers=_as(ORG_A))).json()["items"]
+    assert list_items
+    for item in list_items:
+        assert "cost_summary" not in item
+
+    absent = (await client.get("/api/v1/runs/cost-absent", headers=_as(ORG_A))).json()[
+        "cost_summary"
+    ]
+    assert absent["status"] == "absent"
+    assert absent["total_cost_usd"] is None
+    assert absent["total_calls"] == 0
+
+    released = (
+        await client.get("/api/v1/runs/cost-released-only", headers=_as(ORG_A))
+    ).json()["cost_summary"]
+    assert released["status"] == "absent"
+    assert released["total_cost_usd"] is None
+    assert released["released_unsent_calls"] == 1
+    assert released["total_calls"] == 1
+
+    zero = (await client.get("/api/v1/runs/cost-true-zero", headers=_as(ORG_A))).json()[
+        "cost_summary"
+    ]
+    assert zero["status"] == "known"
+    assert zero["total_cost_usd"] == "0.00000000"
+    assert zero["known_calls"] == 1
+
+    known = (
+        await client.get("/api/v1/runs/cost-known-multiday", headers=_as(ORG_A))
+    ).json()["cost_summary"]
+    assert known["status"] == "known"
+    assert known["total_cost_usd"] == "0.00358023"
+    assert known["settled_known_cost_usd"] == "0.00358023"
+    assert known["settled_known_tokens"] == 750
+    assert known["known_calls"] == 2
+
+    pending = (
+        await client.get("/api/v1/runs/cost-pending", headers=_as(ORG_A))
+    ).json()["cost_summary"]
+    assert pending["status"] == "pending"
+    assert pending["total_cost_usd"] is None
+    assert pending["open_calls"] == 1
+    assert pending["open_reserved_cost_usd"] == "0.06000000"
+
+    unknown = (
+        await client.get("/api/v1/runs/cost-unknown", headers=_as(ORG_A))
+    ).json()["cost_summary"]
+    assert unknown["status"] == "unknown"
+    assert unknown["total_cost_usd"] is None
+    assert unknown["unknown_calls"] == 1
+    assert unknown["settled_unknown_reserved_cost_usd"] == "0.07000000"
+
+
+@pytest.mark.asyncio
+async def test_run_read_exposes_explicit_evaluation_delivery_state(seeded) -> None:
+    client, factory = seeded
+    org_a_uuid = uuid.UUID(ORG_A)
+    org_b_uuid = uuid.UUID(ORG_B)
+
+    async with factory() as db:
+        for idx, run_id in enumerate(
+            (
+                "eval-disabled",
+                "eval-queued",
+                "eval-in-flight",
+                "eval-retryable-failed",
+                "eval-retryable-above-default",
+                "eval-completed",
+                "eval-failed",
+                "eval-failed-custom-limit",
+            )
+        ):
+            await _seed_run(
+                db, ORG_A, run_id, minutes=idx, status="succeeded", events=1
+            )
+
+        # Foreign-tenant outbox row on eval-disabled must not leak into ORG_A.
+        db.add(
+            AgentRunEventOutbox(
+                event_id="eval-disabled-event-1",
+                run_id="eval-disabled",
+                organization_id=org_b_uuid,
+                destination="evaluation",
+                idempotency_key="foreign-eval-disabled",
+                payload={},
+                status="pending",
+            )
+        )
+        for run_id, outbox_status, attempts, last_error, delivered_at in (
+            ("eval-queued", "pending", 0, None, None),
+            ("eval-in-flight", "in_flight", 1, None, None),
+            (
+                "eval-retryable-failed",
+                "failed",
+                1,
+                "handler raised TimeoutError",
+                None,
+            ),
+            (
+                "eval-retryable-above-default",
+                "failed",
+                10,
+                "handler raised TimeoutError",
+                None,
+            ),
+            ("eval-completed", "delivered", 1, None, T0),
+            (
+                "eval-failed",
+                "failed",
+                10,
+                "dead-lettered after 10 attempts (max_attempts=10): handler raised TimeoutError",
+                None,
+            ),
+            (
+                "eval-failed-custom-limit",
+                "failed",
+                2,
+                "dead-lettered after 2 attempts (max_attempts=2): handler raised TimeoutError",
+                None,
+            ),
+        ):
+            db.add(
+                AgentRunEventOutbox(
+                    event_id=f"{run_id}-event-1",
+                    run_id=run_id,
+                    organization_id=org_a_uuid,
+                    destination="evaluation",
+                    idempotency_key=f"idem-{run_id}",
+                    payload={},
+                    status=outbox_status,
+                    attempts=attempts,
+                    last_error=last_error,
+                    delivered_at=delivered_at,
+                )
+            )
+        await db.commit()
+
+    expected = {
+        "eval-disabled": "disabled",
+        "eval-queued": "queued",
+        "eval-in-flight": "queued",
+        "eval-retryable-failed": "queued",
+        "eval-retryable-above-default": "queued",
+        "eval-completed": "completed",
+        "eval-failed": "failed",
+        "eval-failed-custom-limit": "failed",
+    }
+    for run_id, state in expected.items():
+        detail_resp = await client.get(f"/api/v1/runs/{run_id}", headers=_as(ORG_A))
+        evals_resp = await client.get(
+            f"/api/v1/runs/{run_id}/evaluations", headers=_as(ORG_A)
+        )
+        detail = detail_resp.json()
+        evals = evals_resp.json()
+        assert detail["evaluation_delivery_state"] == state, run_id
+        assert evals["evaluation_delivery_state"] == state, run_id
+        for body in (detail_resp.text, evals_resp.text):
+            assert "TimeoutError" not in body
+            assert "dead-lettered" not in body
+
+
+@pytest.mark.asyncio
+async def test_run_read_tracks_outbox_relay_retries_then_dead_letter_with_custom_limit(
+    seeded,
+) -> None:
+    """Real OutboxRelay retryable failures stay queued; exhausting a custom
+    max_attempts limit dead-letters the row and flips both endpoints to failed
+    without exposing private error text.
+    """
+    from sqlalchemy import select, update
+
+    from src.api.services.event_publisher import EventPublisher
+    from src.api.services.outbox_relay import OutboxRelay
+
+    client, factory = seeded
+    org_a_uuid = uuid.UUID(ORG_A)
+    run_id = "eval-relay-custom-limit"
+
+    async with factory() as db:
+        await _seed_run(db, ORG_A, run_id, minutes=0, status="succeeded", events=1)
+        db.add(
+            AgentRunEventOutbox(
+                event_id=f"{run_id}-event-1",
+                run_id=run_id,
+                organization_id=org_a_uuid,
+                destination="evaluation",
+                idempotency_key=f"idem-{run_id}",
+                payload={},
+                status="pending",
+                available_at=T0,
+            )
+        )
+        await db.commit()
+
+    async def _failing_evaluation_handler(_row: AgentRunEventOutbox) -> bool:
+        raise TimeoutError("private-relay-secret-detail")
+
+    relay = OutboxRelay(
+        session_factory=factory,
+        event_publisher=EventPublisher(),
+        max_attempts=2,
+        destinations=frozenset({"evaluation"}),
+        handlers={"evaluation": _failing_evaluation_handler},
+    )
+
+    # Attempt 1 fails -> status='failed' with backoff, still retryable -> queued.
+    await relay.run_once()
+    async with factory() as db:
+        row = (
+            await db.execute(
+                select(AgentRunEventOutbox).where(
+                    AgentRunEventOutbox.run_id == run_id,
+                    AgentRunEventOutbox.destination == "evaluation",
+                )
+            )
+        ).scalar_one()
+        assert row.status == "failed"
+        assert row.attempts == 1
+        assert row.last_error == "handler raised TimeoutError"
+
+    detail_retry = await client.get(f"/api/v1/runs/{run_id}", headers=_as(ORG_A))
+    evals_retry = await client.get(
+        f"/api/v1/runs/{run_id}/evaluations", headers=_as(ORG_A)
+    )
+    assert detail_retry.json()["evaluation_delivery_state"] == "queued"
+    assert evals_retry.json()["evaluation_delivery_state"] == "queued"
+    for body in (detail_retry.text, evals_retry.text):
+        assert "private-relay-secret-detail" not in body
+        assert "TimeoutError" not in body
+        assert "dead-lettered" not in body
+
+    # Expire backoff and run attempt 2 -> custom max_attempts=2 exhausted -> failed.
+    async with factory() as db:
+        await db.execute(
+            update(AgentRunEventOutbox)
+            .where(
+                AgentRunEventOutbox.run_id == run_id,
+                AgentRunEventOutbox.destination == "evaluation",
+            )
+            .values(available_at=T0)
+        )
+        await db.commit()
+
+    await relay.run_once()
+    async with factory() as db:
+        row = (
+            await db.execute(
+                select(AgentRunEventOutbox).where(
+                    AgentRunEventOutbox.run_id == run_id,
+                    AgentRunEventOutbox.destination == "evaluation",
+                )
+            )
+        ).scalar_one()
+        assert row.status == "failed"
+        assert row.attempts == 2
+        assert (row.last_error or "").startswith("dead-lettered after 2 attempts")
+
+    detail_dead = await client.get(f"/api/v1/runs/{run_id}", headers=_as(ORG_A))
+    evals_dead = await client.get(
+        f"/api/v1/runs/{run_id}/evaluations", headers=_as(ORG_A)
+    )
+    assert detail_dead.json()["evaluation_delivery_state"] == "failed"
+    assert evals_dead.json()["evaluation_delivery_state"] == "failed"
+    for body in (detail_dead.text, evals_dead.text):
+        assert "private-relay-secret-detail" not in body
+        assert "TimeoutError" not in body
+        assert "dead-lettered" not in body
+
+
+@pytest.mark.asyncio
+async def test_run_read_keeps_unmarked_failure_queued_for_high_custom_relay_limit(
+    seeded,
+) -> None:
+    """A custom relay with max_attempts=12 emits an unmarked retryable failure
+    at attempt 10; the reader must keep it queued until the relay persists the
+    dead-letter marker at attempt 12.
+    """
+    from sqlalchemy import select, update
+
+    from src.api.services.event_publisher import EventPublisher
+    from src.api.services.outbox_relay import OutboxRelay
+
+    client, factory = seeded
+    org_a_uuid = uuid.UUID(ORG_A)
+    run_id = "eval-relay-high-custom-limit"
+
+    async with factory() as db:
+        await _seed_run(db, ORG_A, run_id, minutes=0, status="succeeded", events=1)
+        db.add(
+            AgentRunEventOutbox(
+                event_id=f"{run_id}-event-1",
+                run_id=run_id,
+                organization_id=org_a_uuid,
+                destination="evaluation",
+                idempotency_key=f"idem-{run_id}",
+                payload={},
+                status="failed",
+                attempts=9,
+                available_at=T0,
+                last_error="handler raised TimeoutError",
+            )
+        )
+        await db.commit()
+
+    async def _failing_evaluation_handler(_row: AgentRunEventOutbox) -> bool:
+        raise TimeoutError("private-high-limit-secret")
+
+    relay = OutboxRelay(
+        session_factory=factory,
+        event_publisher=EventPublisher(),
+        max_attempts=12,
+        destinations=frozenset({"evaluation"}),
+        handlers={"evaluation": _failing_evaluation_handler},
+    )
+
+    # Attempt 10 fails under max_attempts=12 -> unmarked retryable failure -> queued.
+    await relay.run_once()
+    async with factory() as db:
+        row = (
+            await db.execute(
+                select(AgentRunEventOutbox).where(
+                    AgentRunEventOutbox.run_id == run_id,
+                    AgentRunEventOutbox.destination == "evaluation",
+                )
+            )
+        ).scalar_one()
+        assert row.status == "failed"
+        assert row.attempts == 10
+        assert row.last_error == "handler raised TimeoutError"
+
+    detail_10 = await client.get(f"/api/v1/runs/{run_id}", headers=_as(ORG_A))
+    evals_10 = await client.get(
+        f"/api/v1/runs/{run_id}/evaluations", headers=_as(ORG_A)
+    )
+    assert detail_10.json()["evaluation_delivery_state"] == "queued"
+    assert evals_10.json()["evaluation_delivery_state"] == "queued"
+    for body in (detail_10.text, evals_10.text):
+        assert "private-high-limit-secret" not in body
+        assert "TimeoutError" not in body
+        assert "dead-lettered" not in body
+
+    # Attempts 11 (still queued) and 12 (dead-lettered -> failed).
+    for expected_state in ("queued", "failed"):
+        async with factory() as db:
+            await db.execute(
+                update(AgentRunEventOutbox)
+                .where(
+                    AgentRunEventOutbox.run_id == run_id,
+                    AgentRunEventOutbox.destination == "evaluation",
+                )
+                .values(available_at=T0)
+            )
+            await db.commit()
+        await relay.run_once()
+        detail = await client.get(f"/api/v1/runs/{run_id}", headers=_as(ORG_A))
+        evals = await client.get(
+            f"/api/v1/runs/{run_id}/evaluations", headers=_as(ORG_A)
+        )
+        assert detail.json()["evaluation_delivery_state"] == expected_state
+        assert evals.json()["evaluation_delivery_state"] == expected_state
+        for body in (detail.text, evals.text):
+            assert "private-high-limit-secret" not in body
+            assert "TimeoutError" not in body
+            assert "dead-lettered" not in body
+
+    async with factory() as db:
+        row = (
+            await db.execute(
+                select(AgentRunEventOutbox).where(
+                    AgentRunEventOutbox.run_id == run_id,
+                    AgentRunEventOutbox.destination == "evaluation",
+                )
+            )
+        ).scalar_one()
+        assert row.attempts == 12
+        assert (row.last_error or "").startswith(
+            "dead-lettered after 12 attempts (max_attempts=12):"
+        )
+
+
+@pytest.mark.asyncio
+async def test_evaluations_read_delivery_before_results_prevents_stale_completion_race(
+    seeded,
+) -> None:
+    """Commit between canonical evaluation read and delivery read must never report
+    ``completed`` alongside stale empty evaluation/claim rows under READ COMMITTED.
+    """
+    from sqlalchemy import update
+
+    _client, factory = seeded
+    org_a_uuid = uuid.UUID(ORG_A)
+    run_id = "eval-race-commit-between-reads"
+
+    async with factory() as db:
+        await _seed_run(db, ORG_A, run_id, minutes=0, status="succeeded", events=1)
+        db.add(
+            AgentRunEventOutbox(
+                event_id=f"{run_id}-event-1",
+                run_id=run_id,
+                organization_id=org_a_uuid,
+                destination="evaluation",
+                idempotency_key=f"idem-{run_id}",
+                payload={},
+                status="in_flight",
+            )
+        )
+        # Also seed a run with canonical results but no outbox row (legacy/direct eval)
+        # to verify disabled/completed fallback semantics are preserved.
+        await _seed_run(
+            db,
+            ORG_A,
+            "eval-no-outbox-with-result",
+            minutes=1,
+            status="succeeded",
+            evaluate="passed",
+        )
+        await db.commit()
+
+    committed = False
+
+    async def _commit_worker_completion() -> None:
+        nonlocal committed
+        if committed:
+            return
+        committed = True
+        async with factory() as writer_db:
+            writer_db.add(
+                AgentEvaluationResult(
+                    evaluation_result_id=f"{run_id}-evaluation",
+                    run_id=run_id,
+                    organization_id=org_a_uuid,
+                    evaluator_id="claims.coverage",
+                    evaluator_version="1.0.0",
+                    dimension="claims.coverage",
+                    status="passed",
+                    deterministic=True,
+                    trigger="run.succeeded",
+                    completed_at=T0,
+                    recorded_at=T0,
+                )
+            )
+            writer_db.add(
+                AgentClaimSupport(
+                    claim_support_id=f"{run_id}-claim-1",
+                    run_id=run_id,
+                    organization_id=org_a_uuid,
+                    artifact_id=f"{run_id}-artifact",
+                    claim_id="char:0-16",
+                    claim_text="Supported claim.",
+                    status="supported",
+                    evidence_ids=[f"{run_id}-evidence"],
+                    evidence_count=1,
+                    absent_evidence_reason=None,
+                    evaluator_id="fixture.claim_support",
+                    evaluator_version="1",
+                    producer_kind="system",
+                    explanation="Verified by fixture containment.",
+                    evaluated_at=T0,
+                    recorded_at=T0,
+                )
+            )
+            await writer_db.execute(
+                update(AgentRunEventOutbox)
+                .where(
+                    AgentRunEventOutbox.organization_id == org_a_uuid,
+                    AgentRunEventOutbox.run_id == run_id,
+                    AgentRunEventOutbox.destination == "evaluation",
+                )
+                .values(status="delivered", delivered_at=T0)
+            )
+            await writer_db.commit()
+
+    async with factory() as reader_db:
+        service = RunReadService(reader_db, ORG_A)
+        real_list_evals = service._evaluations.list_evaluations_for_run
+
+        async def _list_evals_then_concurrent_commit(*args: Any, **kwargs: Any) -> Any:
+            rows = await real_list_evals(*args, **kwargs)
+            await _commit_worker_completion()
+            return rows
+
+        service._evaluations.list_evaluations_for_run = (  # type: ignore[method-assign]
+            _list_evals_then_concurrent_commit
+        )
+        first = await service.evaluations(run_id, limit=None)
+
+    assert committed is True
+    assert first.items == []
+    assert first.evaluation_delivery_state == "queued"
+
+    async with factory() as fresh_db:
+        fresh_service = RunReadService(fresh_db, ORG_A)
+        second = await fresh_service.evaluations(run_id, limit=None)
+        no_outbox_completed = await fresh_service.evaluations(
+            "eval-no-outbox-with-result", limit=None
+        )
+
+    assert second.evaluation_delivery_state == "completed"
+    assert len(second.items) == 1
+    assert len(second.claim_supports) == 1
+    assert no_outbox_completed.evaluation_delivery_state == "completed"
+    assert len(no_outbox_completed.items) == 1
+
+
+@pytest.mark.asyncio
+async def test_terminal_outcome_maps_real_literature_failure_shapes_without_leaking_text(
+    seeded,
+) -> None:
+    """Exercise the real classify_worker_result -> PlanExecutionResult.failures ->
+    run.failed -> RunReadService path for ungrounded answers, sibling insufficient
+    evidence, and private exception reasons.
+    """
+    from src.agents.base import AgentResult
+    from src.ai_brain.integration.execution_plan_topology import (
+        PlanExecutionResult,
+        classify_worker_result,
+    )
+    from src.core.contracts import WorkerAssignment
+
+    client, factory = seeded
+    worker = WorkerAssignment(
+        worker_id="literature_worker",
+        worker_type="literature_review",
+        objective="Review sources",
+        output_schema={},
+        permission_scopes=(),
+        tool_allowlist=(),
+    )
+    private_leak = "RuntimeError: sk-private-leak-777 postgres://secret@db/cerebro"
+
+    cases = [
+        (
+            "real-ungrounded",
+            {
+                "error": "ANALYSIS_FAILED: no_grounded_finding",
+                "error_code": "ANALYSIS_FAILED",
+                "reason": "no_grounded_finding",
+                "analysis_status": "analysis_failed",
+                "key_findings": [],
+            },
+            "UNGROUNDED_ANSWER",
+            "no_grounded_finding",
+        ),
+        (
+            "real-insufficient-evidence",
+            {
+                "error": "INSUFFICIENT_EVIDENCE: context_budget_exhausted",
+                "error_code": "INSUFFICIENT_EVIDENCE",
+                "reason": "context_budget_exhausted",
+                "analysis_status": "no_evidence",
+                "key_findings": [],
+            },
+            "INSUFFICIENT_EVIDENCE",
+            None,
+        ),
+        (
+            "real-analysis-private-error",
+            {
+                "error": f"ANALYSIS_FAILED: {private_leak}",
+                "error_code": "ANALYSIS_FAILED",
+                "reason": private_leak,
+                "analysis_status": "analysis_failed",
+                "key_findings": [],
+            },
+            "EXECUTION_FAILED",
+            None,
+        ),
+    ]
+
+    async with factory() as db:
+        for idx, (run_id, output, _expected_outcome, expected_reason) in enumerate(
+            cases
+        ):
+            agent_result = AgentResult(
+                task_id=f"{run_id}-task",
+                status="failed",
+                output=output,
+                confidence=0.0,
+                execution_time=0.0,
+            )
+            outcome = classify_worker_result(worker, agent_result)
+            plan_result = PlanExecutionResult(
+                worker_results={str(worker.worker_id): agent_result},
+                outcomes={str(worker.worker_id): outcome},
+            )
+            assert plan_result.failures[0]["reason"] == expected_reason
+
+            await _seed_run(db, ORG_A, run_id, minutes=idx, status="failed")
+            run = await db.get(AgentRun, await _run_pk(db, run_id))
+            assert run is not None
+            run.status_reason = "worker outcomes did not satisfy the plan"
+            db.add(
+                AgentRunEvent(
+                    event_id=f"{run_id}-terminal-evt",
+                    run_id=run_id,
+                    organization_id=uuid.UUID(ORG_A),
+                    aggregate_type="run",
+                    aggregate_id=run_id,
+                    sequence=1,
+                    event_type="run.failed",
+                    event_type_version="1",
+                    occurred_at=T0 + timedelta(minutes=idx),
+                    producer="direct_execution_service",
+                    deduplication_key=f"{run_id}-terminal",
+                    payload={
+                        "error": "worker outcomes did not satisfy the plan",
+                        "failure_code": "WORKER_FAILED",
+                        "failures": plan_result.failures,
+                    },
+                )
+            )
+        await db.commit()
+
+    list_resp = await client.get("/api/v1/runs", headers=_as(ORG_A))
+    assert list_resp.status_code == 200
+    assert "sk-private-leak-777" not in list_resp.text
+    list_by_id = {item["run_id"]: item for item in list_resp.json()["items"]}
+
+    for run_id, _output, expected_outcome, _expected_reason in cases:
+        detail_resp = await client.get(f"/api/v1/runs/{run_id}", headers=_as(ORG_A))
+        assert detail_resp.status_code == 200
+        assert "sk-private-leak-777" not in detail_resp.text
+        assert detail_resp.json()["terminal_outcome_code"] == expected_outcome
+        assert list_by_id[run_id]["terminal_outcome_code"] == expected_outcome
+
+        events_resp = await client.get(
+            f"/api/v1/runs/{run_id}/event-history", headers=_as(ORG_A)
+        )
+        assert events_resp.status_code == 200
+        assert "sk-private-leak-777" not in events_resp.text

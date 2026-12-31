@@ -510,3 +510,293 @@ async def test_every_row_carries_its_organization(
         }
     assert orgs == {ORG_A}
     assert ModelCallReservation.organization_id.nullable is False
+
+
+async def test_lifetime_run_cost_journal_summary_states_tenant_scope_and_utc_boundary(
+    engine: AsyncEngine, factory: Callable[[], AsyncSession]
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from src.repositories.model_call_reservation_repository import (
+        get_run_cost_journal_summary,
+    )
+
+    owner_known = await _owner(engine, org=ORG_A)
+    owner_zero = await _owner(engine, org=ORG_A)
+    owner_pending = await _owner(engine, org=ORG_A)
+    owner_unknown = await _owner(engine, org=ORG_A)
+    owner_absent = await _owner(engine, org=ORG_A)
+
+    # Seed same owner_id under ORG_B to prove strict tenant isolation.
+    async with engine.begin() as conn:
+        await conn.execute(
+            text(
+                "INSERT INTO journal_test_owners VALUES (:id, :org, 5000, 10, 7, true)"
+            ),
+            {"id": owner_known.owner_id, "org": ORG_B},
+        )
+
+    repo_known = _repo(factory, owner_known, ORG_A)
+    await _reserve(repo_known, "k-day1")
+    await repo_known.mark_may_have_sent("k-day1", fencing_token=7)
+    assert await repo_known.settle_known(
+        "k-day1", tokens=150, cost_usd=Decimal("0.00125000"), fencing_token=7
+    )
+    await _reserve(repo_known, "k-day2")
+    await repo_known.mark_may_have_sent("k-day2", fencing_token=7)
+    assert await repo_known.settle_known(
+        "k-day2", tokens=250, cost_usd=Decimal("0.00275000"), fencing_token=7
+    )
+    # Backdate k-day1 across a UTC day boundary (2 days ago).
+    two_days_ago = datetime.now(UTC) - timedelta(days=2)
+    async with engine.begin() as conn:
+        await conn.execute(
+            text(
+                "UPDATE model_call_reservations SET created_at = :ts "
+                "WHERE call_id = 'k-day1' AND organization_id = :org"
+            ),
+            {"ts": two_days_ago, "org": ORG_A},
+        )
+
+    # ORG_B's call on the same owner_id must never appear in ORG_A's summary.
+    repo_foreign = _repo(factory, owner_known, ORG_B)
+    await _reserve(repo_foreign, "foreign-call")
+    await repo_foreign.mark_may_have_sent("foreign-call", fencing_token=7)
+    assert await repo_foreign.settle_known(
+        "foreign-call", tokens=900, cost_usd=Decimal("0.99000000"), fencing_token=7
+    )
+
+    repo_zero = _repo(factory, owner_zero, ORG_A)
+    await _reserve(repo_zero, "z-1")
+    await repo_zero.mark_may_have_sent("z-1", fencing_token=7)
+    assert await repo_zero.settle_known(
+        "z-1", tokens=50, cost_usd=Decimal("0"), fencing_token=7
+    )
+
+    repo_pending = _repo(factory, owner_pending, ORG_A)
+    await _reserve(repo_pending, "p-1")
+    await repo_pending.mark_may_have_sent("p-1", fencing_token=7)
+
+    repo_unknown = _repo(factory, owner_unknown, ORG_A)
+    await _reserve(repo_unknown, "u-1")
+    await repo_unknown.mark_may_have_sent("u-1", fencing_token=7)
+    assert await repo_unknown.settle_unknown("u-1", fencing_token=7)
+
+    async with factory() as session:
+        known = await get_run_cost_journal_summary(session, ORG_A, owner_known.owner_id)
+        zero = await get_run_cost_journal_summary(session, ORG_A, owner_zero.owner_id)
+        pending = await get_run_cost_journal_summary(
+            session, ORG_A, owner_pending.owner_id
+        )
+        unknown = await get_run_cost_journal_summary(
+            session, ORG_A, owner_unknown.owner_id
+        )
+        absent = await get_run_cost_journal_summary(
+            session, ORG_A, owner_absent.owner_id
+        )
+
+    assert known.status == "known"
+    assert known.total_cost_usd == Decimal("0.00400000")
+    assert known.settled_known_tokens == 400
+    assert known.known_calls == 2
+
+    assert zero.status == "known"
+    assert zero.total_cost_usd == Decimal("0")
+
+    assert pending.status == "pending"
+    assert pending.total_cost_usd is None
+    assert pending.open_calls == 1
+
+    assert unknown.status == "unknown"
+    assert unknown.total_cost_usd is None
+    assert unknown.unknown_calls == 1
+
+    assert absent.status == "absent"
+    assert absent.total_cost_usd is None
+    assert absent.total_calls == 0
+
+
+async def test_provider_adapter_retries_capture_counter_evidence_in_journal_summary(
+    engine: AsyncEngine,
+    factory: Callable[[], AsyncSession],
+    migrated: str,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from src.api.services.run_read_service import RunReadService
+    from src.core.contracts import Run, RunStatus
+    from src.repositories.model_call_reservation_repository import (
+        get_run_cost_journal_summary,
+    )
+    from src.repositories.run_lifecycle_repository import RunLifecycleRepository
+    from src.services.model_invocation import UnbilledTransportError
+
+    owner = await _owner(engine, org=ORG_A, tokens=5000, cost="5")
+    now = datetime.now(UTC)
+    async with factory() as session, session.begin():
+        await RunLifecycleRepository(session).create_run(
+            Run(
+                run_id=owner.owner_id,
+                tenant_id=str(ORG_A),
+                workflow_definition_id="research",
+                workflow_definition_version="1",
+                routing_policy_id="default",
+                routing_policy_version="1",
+                idempotency_key=f"submit-{owner.owner_id}",
+                requested_by="user-1",
+                status=RunStatus.SUCCEEDED,
+                created_at=now - timedelta(days=2),
+                updated_at=now,
+                started_at=now - timedelta(days=2),
+                completed_at=now,
+            ),
+            organization_id=ORG_A,
+        )
+
+    try:
+        repo = _repo(factory, owner, ORG_A)
+        observer = GenerationObserver()
+        ctx = ModelInvocationContext(
+            journal=repo, observer=observer, fencing_token=7, max_attempts=3
+        )
+
+        adapter_calls = 0
+        adapter_receipts: list[tuple[int, Decimal]] = []
+
+        async def flaky_adapter(_remaining: float | None) -> ModelResponse:
+            nonlocal adapter_calls
+            adapter_calls += 1
+            if adapter_calls == 1:
+                adapter_receipts.append((0, Decimal("0")))
+                raise UnbilledTransportError("connection reset before send")
+            adapter_receipts.append((120, Decimal("0.00150000")))
+            return ModelResponse(
+                request_id=f"req-{adapter_calls}",
+                content="grounded answer",
+                total_tokens=120,
+                cost_estimate=0.0015,
+                metadata={"model_observed": []},
+            )
+
+        await invoke_model(
+            ctx,
+            flaky_adapter,
+            request=ModelRequest(prompt="q1"),
+            estimated_tokens=200,
+            price=CallPrice(Decimal("0.05"), DIGEST),
+        )
+        await invoke_model(
+            ctx,
+            flaky_adapter,
+            request=ModelRequest(prompt="q2"),
+            estimated_tokens=200,
+            price=CallPrice(Decimal("0.05"), DIGEST),
+        )
+
+        assert adapter_calls == 3
+        assert len(observer.payload()["records"]) == 2
+
+        async with engine.connect() as conn:
+            initial_rows = (
+                await conn.execute(
+                    text(
+                        "SELECT call_id FROM model_call_reservations "
+                        "WHERE organization_id = :org AND owner_id = :owner_id "
+                        "ORDER BY created_at ASC, call_id ASC"
+                    ),
+                    {"org": ORG_A, "owner_id": owner.owner_id},
+                )
+            ).all()
+        assert len(initial_rows) == 3
+
+        # Spread all three attempts (including the failed retry) across UTC day boundaries.
+        backdate_offsets = (timedelta(days=2), timedelta(days=1), timedelta(days=0))
+        async with engine.begin() as conn:
+            for (call_id,), offset in zip(initial_rows, backdate_offsets, strict=True):
+                if offset:
+                    await conn.execute(
+                        text(
+                            "UPDATE model_call_reservations SET created_at = :ts "
+                            "WHERE call_id = :call_id AND organization_id = :org"
+                        ),
+                        {"ts": now - offset, "call_id": call_id, "org": ORG_A},
+                    )
+
+        async with engine.connect() as conn:
+            settled_rows = (
+                await conn.execute(
+                    text(
+                        "SELECT call_id, settlement_state, actual_tokens, "
+                        "actual_cost_usd, created_at, settled_at "
+                        "FROM model_call_reservations "
+                        "WHERE organization_id = :org AND owner_id = :owner_id "
+                        "ORDER BY created_at ASC, call_id ASC"
+                    ),
+                    {"org": ORG_A, "owner_id": owner.owner_id},
+                )
+            ).all()
+
+        assert len(settled_rows) == len(adapter_receipts) == 3
+        assert len({row[4].astimezone(UTC).date() for row in settled_rows}) == 3
+        assert all(
+            row[1] == "settled_known" and row[5] is not None for row in settled_rows
+        )
+        stored_receipts = [(row[2], Decimal(row[3])) for row in settled_rows]
+        assert stored_receipts == adapter_receipts
+        expected_tokens = sum(tokens for tokens, _ in adapter_receipts)
+        expected_cost = sum((cost for _, cost in adapter_receipts), Decimal("0"))
+        assert expected_tokens == 240
+        assert expected_cost == Decimal("0.00300000")
+
+        async with factory() as session:
+            summary = await get_run_cost_journal_summary(session, ORG_A, owner.owner_id)
+
+        assert summary.status == "known"
+        assert summary.total_cost_usd == expected_cost
+        assert summary.settled_known_tokens == expected_tokens
+        # UnbilledTransportError after mark_may_have_sent settles as known-zero.
+        assert summary.known_calls == 3
+        assert summary.released_unsent_calls == 0
+        assert summary.open_calls == 0
+        assert summary.unknown_calls == 0
+        assert summary.total_calls == 3
+
+        async with factory() as before_session:
+            before_detail = await RunReadService(before_session, str(ORG_A)).get_run(
+                owner.owner_id
+            )
+
+        reopened_engine = create_async_engine(
+            migrated.replace("postgresql://", "postgresql+asyncpg://")
+        )
+        try:
+            reopened_factory = async_sessionmaker(
+                reopened_engine, expire_on_commit=False
+            )
+            async with reopened_factory() as after_session:
+                after_detail = await RunReadService(after_session, str(ORG_A)).get_run(
+                    owner.owner_id
+                )
+        finally:
+            await reopened_engine.dispose()
+
+        for detail in (before_detail, after_detail):
+            assert detail.cost_summary.status == "known"
+            assert detail.cost_summary.total_cost_usd is not None
+            assert Decimal(detail.cost_summary.total_cost_usd) == expected_cost
+            assert Decimal(detail.cost_summary.settled_known_cost_usd) == expected_cost
+            assert detail.cost_summary.settled_known_tokens == expected_tokens
+            assert detail.cost_summary.known_calls == len(adapter_receipts)
+            assert detail.cost_summary.total_calls == len(adapter_receipts)
+            assert detail.cost_summary.open_calls == 0
+            assert detail.cost_summary.unknown_calls == 0
+            assert detail.cost_summary.released_unsent_calls == 0
+        assert after_detail.cost_summary == before_detail.cost_summary
+        assert adapter_calls == 3
+        assert len(adapter_receipts) == 3
+    finally:
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("DELETE FROM agent_runs WHERE run_id = :run_id"),
+                {"run_id": owner.owner_id},
+            )

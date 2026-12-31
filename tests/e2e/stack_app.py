@@ -20,6 +20,10 @@ from urllib.parse import unquote
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 
+# Enable the offline fixture DeepSeek adapter by default without adding keys or
+# enabling live providers, while respecting explicit DEEPSEEK_ENABLED=false.
+os.environ.setdefault("DEEPSEEK_ENABLED", "true")
+
 from src.agents.critique.model import ModelReply
 from src.api.main import app as product_app
 from src.api.routes.critiques import get_review_model
@@ -29,6 +33,7 @@ from src.models.db.session import get_session_factory, tenant_session
 from tests.e2e import stack_fixtures
 from tests.e2e.fixture_workbench import (
     ExcerptDelayBarrier,
+    LateEvaluationGate,
     PurgeEvidenceRequest,
     get_fixture_external_request_count,
     get_fixture_model_call_count,
@@ -36,7 +41,7 @@ from tests.e2e.fixture_workbench import (
     is_fixture_workbench_installed,
     is_outbound_network_blocked,
     purge_fixture_evidence,
-    should_defer_fixture_evaluation,
+    run_deferred_fixture_evaluation,
     trigger_fixture_late_evaluation,
 )
 from tests.e2e.stack_fixtures.control import (
@@ -48,6 +53,7 @@ install_fixture_workbench_adapters()
 
 _ORIG_DISPATCHER_EVALUATE_RUN = EvaluationDispatcher.evaluate_run
 _LATE_EVAL_BYPASS_RUNS: set[str] = set()
+_LATE_EVAL_GATE = LateEvaluationGate()
 _EXCERPT_DELAY_BARRIER = ExcerptDelayBarrier()
 _EXCERPT_PATH_RE = re.compile(
     r"^/api/v1/runs/(?P<run_id>[^/]+)/evidence/(?P<evidence_id>[^/]+)/excerpt$"
@@ -59,13 +65,14 @@ async def _fixture_evaluate_run(
     *args: Any,
     **kwargs: Any,
 ) -> int:
-    run_id = str(kwargs.get("run_id") or (args[0] if args else ""))
-    organization_id = kwargs.get("organization_id")
-    if run_id and await should_defer_fixture_evaluation(
-        self, run_id, _LATE_EVAL_BYPASS_RUNS, organization_id=organization_id
-    ):
-        return 0
-    return await _ORIG_DISPATCHER_EVALUATE_RUN(self, *args, **kwargs)
+    return await run_deferred_fixture_evaluation(
+        self,
+        _ORIG_DISPATCHER_EVALUATE_RUN,
+        *args,
+        bypass_run_ids=_LATE_EVAL_BYPASS_RUNS,
+        late_eval_gate=_LATE_EVAL_GATE,
+        **kwargs,
+    )
 
 
 EvaluationDispatcher.evaluate_run = _fixture_evaluate_run  # type: ignore[method-assign]
@@ -111,6 +118,7 @@ async def _handle_trigger_late_evaluation(request: Request) -> Response:
         run_id=run_id,
         organization_id=organization_id,
         bypass_run_ids=_LATE_EVAL_BYPASS_RUNS,
+        late_eval_gate=_LATE_EVAL_GATE,
         session_context=tenant_session,
     )
     return JSONResponse(payload, status_code=status_code)

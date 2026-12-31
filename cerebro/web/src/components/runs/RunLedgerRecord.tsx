@@ -52,6 +52,7 @@ function ReopenLink({ run }: { run: Run }) {
   return (
     <Link
       to={`/app/runs/${encodeURIComponent(run.id)}`}
+      data-run-reopen-id={run.id}
       className="inline-flex min-h-9 items-center gap-2 font-semibold text-primary underline decoration-primary/35 underline-offset-4 hover:decoration-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring"
       aria-label={`Open run: ${run.objective}`}
     >
