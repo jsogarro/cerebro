@@ -55,6 +55,7 @@ from src.models.db.artifact import AgentArtifact
 from src.models.db.base import Base
 from src.models.db.claim_support import AgentClaimSupport
 from src.models.db.evidence import AgentEvidence
+from src.models.db.run_config_snapshot import AgentRunConfigSnapshot
 from src.models.db.run_lifecycle import AgentRun
 from src.repositories.artifact_repository import ArtifactRepository
 from src.repositories.claim_support_repository import ClaimSupportRepository
@@ -82,6 +83,7 @@ async def run_db() -> Any:
             Base.metadata.create_all,
             tables=[
                 AgentRun.__table__,
+                Base.metadata.tables[AgentRunConfigSnapshot.__tablename__],
                 AgentArtifact.__table__,
                 AgentEvidence.__table__,
                 AgentClaimSupport.__table__,
@@ -204,6 +206,7 @@ async def _add_report(
     run_id: str,
     org_id: UUID,
     text: str,
+    media_type: str = "application/json",
     tampered_digest: bool = False,
     seed_fill_in: bool = True,
 ) -> str:
@@ -220,7 +223,7 @@ async def _add_report(
             task_id="task-1",
             attempt_id="attempt-1",
             kind=REPORT_KIND,
-            media_type="application/json",
+            media_type=media_type,
             storage_uri=f"memory://artifacts/{artifact_id}",
             content_sha256=digest,
             status=ArtifactStatus.FINAL,
@@ -808,15 +811,17 @@ async def test_unchecked_structured_and_historical_legacy_reports_preserve_behav
             body=b'{"crossref_doi":"10.1000/sleep.1"}',
             source_type="api_response",
         )
+        legacy_text = CLAIM_1
         art_id = await _add_report(
             session,
             run_id="run-legacy",
             org_id=org_id,
-            text=CLAIM_1,
+            text=legacy_text,
+            media_type="text/plain",
             seed_fill_in=False,
         )
         legacy_inv = build_inventory(
-            artifact_id=art_id, artifact_kind=REPORT_KIND, source=CLAIM_1
+            artifact_id=art_id, artifact_kind=REPORT_KIND, source=legacy_text
         )
         (leg_claim,) = legacy_inv.claims
         await ClaimSupportRepository(session).record_claim_support(

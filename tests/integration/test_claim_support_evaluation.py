@@ -18,6 +18,7 @@ from src.core.acquisition.snapshots import FilesystemSnapshotStore
 from src.core.claims.citation_validation import FixtureCorpus
 from src.core.claims.materiality import build_inventory
 from src.core.claims.recording import ClaimSupportRecorder
+from src.core.claims.research_report import canonical_json
 from src.core.claims.resolution import ClaimSupportResolver
 from src.core.claims.run_citations import bind_run_citations
 from src.core.contracts import (
@@ -44,22 +45,30 @@ pytestmark = [pytest.mark.integration]
 NOW = datetime(2026, 11, 27, tzinfo=UTC)
 ORG = uuid.UUID("00000000-0000-0000-0000-0000000000aa")
 SNAPSHOT = b"Aspirin reduced the risk of stroke in the trial cohort by 18 percent."
-REPORT = (
-    "Aspirin reduced stroke risk by 18 percent. "
-    "Aspirin did not reduce stroke risk by 18 percent. "
-    "Zinc cures every cold in every patient."
+REPORT = canonical_json(
+    {
+        "summary": (
+            "Aspirin reduced stroke risk by 18 percent. "
+            "Aspirin did not reduce stroke risk by 18 percent. "
+            "Zinc cures every cold in every patient."
+        )
+    }
 )
 TAMPERED = "a span the snapshot never contained"
 QUOTE = "reduced the risk of stroke in the trial cohort by 18 percent"
 
 
-def _manifest(tampered_quote: str) -> FixtureManifest:
-    claims = [
+def _claim_texts() -> list[str]:
+    return [
         c.text
         for c in build_inventory(
             artifact_id="report-1", artifact_kind="research_report", source=REPORT
         ).claims
     ]
+
+
+def _manifest(tampered_quote: str) -> FixtureManifest:
+    claims = _claim_texts()
     digest = snapshot_digest(SNAPSHOT)
     entries = [
         {
@@ -178,7 +187,7 @@ async def _latest(env) -> dict[str, str]:
         rows = await ClaimSupportRepository(session).list_claim_supports_for_run(
             "run-1", organization_id=ORG, latest_per_claim=True
         )
-    return {r.claim_text[:12]: r.status for r in rows}
+    return {r.claim_text: r.status for r in rows}
 
 
 async def test_a_terminal_run_gets_an_appended_containment_pass(env) -> None:
@@ -196,15 +205,16 @@ async def test_a_terminal_run_gets_an_appended_containment_pass(env) -> None:
     judged = [r for r in appended if r.evaluator_id == "fixture.claim_support"]
     assert {r.producer_kind for r in judged} == {"system"}
     assert all("method=containment" in r.explanation for r in judged)
-    assert (await _latest(env))["Aspirin redu"] == ClaimSupportStatus.SUPPORTED.value
+    assert (await _latest(env))[_claim_texts()[0]] == ClaimSupportStatus.SUPPORTED.value
 
 
 async def test_a_negated_or_tampered_claim_is_never_supported(env) -> None:
     await _run(_dispatcher(env, "a span the snapshot never contained"))
 
+    claims = _claim_texts()
     latest = await _latest(env)
-    assert latest["Aspirin did "] != ClaimSupportStatus.SUPPORTED.value
-    assert latest["Zinc cures e"] == ClaimSupportStatus.UNSUPPORTED.value
+    assert latest[claims[1]] != ClaimSupportStatus.SUPPORTED.value
+    assert latest[claims[2]] == ClaimSupportStatus.UNSUPPORTED.value
 
 
 async def test_a_redelivered_trigger_adds_no_rows(env) -> None:
@@ -336,7 +346,7 @@ async def test_a_tampered_snapshot_gives_a_verdict_not_a_retry_loop(env) -> None
         )
     assert (row.status, row.error_code) == ("failed", "fixture_evidence_integrity")
     latest = await _latest(env)
-    assert latest["Aspirin redu"] == ClaimSupportStatus.UNSUPPORTED.value
+    assert latest[_claim_texts()[0]] == ClaimSupportStatus.UNSUPPORTED.value
 
 
 async def test_racing_deliveries_record_one_pass_and_neither_raises(env) -> None:
@@ -393,3 +403,164 @@ async def test_a_report_whose_text_does_not_match_its_digest_is_not_bound(env) -
         )
 
     assert bound is None
+
+
+async def test_v2_research_report_evaluation_and_citations_align_and_fail_closed(
+    env: tuple[async_sessionmaker[AsyncSession], FilesystemSnapshotStore],
+) -> None:
+    """N3: delayed evaluation and citation binding decode v2 prose spans
+    identically and fail closed when markers are stripped against a v2 pin."""
+    from src.core.claims.research_report import (
+        INVENTORY_VERSION_METADATA_KEY,
+        REPORT_INVENTORY_VERSION,
+        REPORT_VERSION_METADATA_KEY,
+        RESEARCH_REPORT_V2_VERSION,
+    )
+    from src.core.contracts import EvaluationStatus
+    from src.models.db.run_config_snapshot import AgentRunConfigSnapshot
+    from tests.helpers.v2_report_fixtures import (
+        canonical_json_and_sha256,
+        make_v2_literature_review_payload,
+        make_v2_report_pins,
+    )
+
+    finding = 'Aspirin "Trial" reduced stroke risk by 18 percent.'
+    payload = make_v2_literature_review_payload(
+        [finding],
+        locator=f"char:0-{len(SNAPSHOT)}",
+        excerpt_sha256=hashlib.sha256(SNAPSHOT).hexdigest(),
+    )
+    raw_json, digest = canonical_json_and_sha256(payload)
+    pins = make_v2_report_pins()
+
+    stripped_raw = canonical_json({"literature_review": {"findings": [finding]}})
+    stripped_digest = hashlib.sha256(stripped_raw.encode("utf-8")).hexdigest()
+
+    async with env[0]() as session:
+        session.add(
+            AgentRunConfigSnapshot(
+                config_snapshot_id="cfg-v2-eval",
+                run_id="run-1",
+                tenant_id=str(ORG),
+                organization_id=ORG,
+                authority_id="direct_execution",
+                authority_version="1.0",
+                workflow_definition_id="literature_review",
+                workflow_definition_version="1.0.0",
+                routing_policy_id="default",
+                routing_policy_version="1.0.0",
+                configuration={"research_report_version": "v2"},
+                pinned_versions=pins.model_dump(mode="json"),
+                content_sha256="d" * 64,
+                created_at=NOW,
+            )
+        )
+        await ArtifactRepository(session).create_artifact(
+            Artifact(
+                artifact_id="report-v2-ok",
+                run_id="run-1",
+                kind="research_report",
+                media_type="application/json",
+                storage_uri="inline://report-v2-ok",
+                content_sha256=digest,
+                status=ArtifactStatus.FINAL,
+                trust=TrustClassification.DERIVED_UNTRUSTED,
+                producer="direct_execution_service",
+                producer_kind=ProducerKind.SYSTEM,
+                created_at=NOW,
+                metadata={
+                    "content": raw_json,
+                    REPORT_VERSION_METADATA_KEY: RESEARCH_REPORT_V2_VERSION,
+                    INVENTORY_VERSION_METADATA_KEY: REPORT_INVENTORY_VERSION,
+                },
+            ),
+            organization_id=ORG,
+        )
+        await ArtifactRepository(session).create_artifact(
+            Artifact(
+                artifact_id="report-v2-stripped",
+                run_id="run-1",
+                kind="research_report",
+                media_type="application/json",
+                storage_uri="inline://report-v2-stripped",
+                content_sha256=stripped_digest,
+                status=ArtifactStatus.FINAL,
+                trust=TrustClassification.DERIVED_UNTRUSTED,
+                producer="direct_execution_service",
+                producer_kind=ProducerKind.SYSTEM,
+                created_at=NOW,
+                metadata={"content": stripped_raw},
+            ),
+            organization_id=ORG,
+        )
+        await session.commit()
+
+    manifest_raw = json.dumps(
+        {
+            "manifest_id": "v2-fx",
+            "entries": [
+                {
+                    "claim_text": finding,
+                    "status": "supported",
+                    "quote": QUOTE,
+                    "evidence_sha256": snapshot_digest(SNAPSHOT),
+                    "explanation": "Matched.",
+                }
+            ],
+        }
+    )
+    manifest = FixtureManifest.from_json(
+        manifest_raw, hashlib.sha256(manifest_raw.encode("utf-8")).hexdigest()
+    )
+    evaluator = ClaimSupportEvaluationService(manifest, env[1])
+
+    async with env[0]() as session:
+        ok_res = await evaluator.evaluate(
+            EvaluationContext(
+                session=session,
+                organization_id=ORG,
+                run_id="run-1",
+                task_id="task-1",
+                artifact_id="report-v2-ok",
+                claims=(),
+                trigger="terminal",
+                request_id="req-v2-ok",
+                completed_at=NOW,
+            )
+        )
+        stripped_res = await evaluator.evaluate(
+            EvaluationContext(
+                session=session,
+                organization_id=ORG,
+                run_id="run-1",
+                task_id="task-1",
+                artifact_id="report-v2-stripped",
+                claims=(),
+                trigger="terminal",
+                request_id="req-v2-stripped",
+                completed_at=NOW,
+            )
+        )
+        await session.commit()
+
+    assert ok_res[0].status is EvaluationStatus.PASSED
+    assert stripped_res[0].status is EvaluationStatus.FAILED
+    assert stripped_res[0].error_code == "final_report_unverifiable"
+
+    async with env[0]() as session:
+        bound_ok = await bind_run_citations(
+            session,
+            run_id="run-1",
+            organization_id=ORG,
+            artifact_id="report-v2-ok",
+        )
+        bound_stripped = await bind_run_citations(
+            session,
+            run_id="run-1",
+            organization_id=ORG,
+            artifact_id="report-v2-stripped",
+        )
+
+    assert bound_ok is not None
+    assert [r.claim_id for r in bound_ok.result.records] == [f"char:0-{len(finding)}"]
+    assert bound_stripped is None

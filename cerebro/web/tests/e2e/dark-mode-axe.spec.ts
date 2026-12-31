@@ -3,9 +3,22 @@ import { expect, type Page, test } from '@playwright/test';
 import { installWorkflowsContractApi } from './helpers/workbench-contract-api';
 import { installRunDetailContractApi } from './helpers/run-detail-contract-api';
 
+async function waitForFiniteTransitions(page: Page) {
+  await page.evaluate(async () => {
+    const transitions = document.getAnimations().filter(
+      (animation) =>
+        animation instanceof CSSTransition &&
+        animation.playState === 'running' &&
+        Number.isFinite(animation.effect?.getComputedTiming().endTime),
+    );
+    await Promise.allSettled(transitions.map((animation) => animation.finished));
+  });
+}
+
 async function enterDark(page: Page) {
   await page.evaluate(() => document.documentElement.classList.add('dark'));
   await expect(page.locator('html')).toHaveClass(/dark/);
+  await waitForFiniteTransitions(page);
 }
 
 async function expectAxeClean(page: Page) {

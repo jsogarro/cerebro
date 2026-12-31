@@ -5,9 +5,12 @@ database holding only the run tables, so a route that is not mounted, or reads
 without the caller's organization, fails here rather than in an e2e stack.
 """
 
+import hashlib
+import json
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -20,7 +23,16 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+from src.api.services.claim_support_evaluation_service import (
+    ClaimSupportEvaluationService,
+)
+from src.api.services.direct_execution_service import (
+    DirectExecutionService,
+    ExecutionStatus,
+)
+from src.api.services.run_read_service import RunReadService
 from src.auth.models import TokenPayload
+from src.core.acquisition.snapshots import FilesystemSnapshotStore
 from src.middleware.auth_middleware import get_jwt_service
 from src.models.db.artifact import AgentArtifact
 from src.models.db.claim_support import AgentClaimSupport
@@ -9540,3 +9552,952 @@ async def test_direct_postgres_provenance_loader_ends_own_repeatable_read_tx_wit
         finally:
             await bound_engine.dispose()
             await engine.dispose()
+
+
+_V2_REPORT_TABLES = (
+    AgentRun.__table__,
+    AgentRunTask.__table__,
+    AgentTaskAttempt.__table__,
+    AgentArtifact.__table__,
+    AgentToolInvocation.__table__,
+    AgentEvidence.__table__,
+    AgentClaimSupport.__table__,
+    AgentEvaluationResult.__table__,
+    AgentRunConfigSnapshot.__table__,
+    AgentRunEvent.__table__,
+)
+
+
+@pytest.mark.asyncio
+async def test_v2_research_report_claim_spans_align_across_write_read_eval_and_export(
+    tmp_path: Path,
+) -> None:
+    """N3 Red: nested v2 worker output must yield identical prose claim spans
+    across terminal write, read, delayed evaluation, and report export when
+    raw JSON spans and prose spans differ."""
+    from src.core.claims.recording import ClaimSupportRecorder
+    from src.core.claims.run_citations import bind_run_citations
+    from src.core.contracts import (
+        Artifact,
+        ArtifactStatus,
+        Attempt,
+        AttemptStatus,
+        Evidence,
+        ProducerKind,
+        Run,
+        RunStatus,
+        Task,
+        TaskStatus,
+        TrustClassification,
+    )
+    from src.core.contracts.redaction import snapshot_digest
+    from src.core.evaluation.fixture_support import FixtureManifest
+    from src.core.evaluation.registry import EvaluationContext
+    from src.repositories.artifact_repository import ArtifactRepository
+    from src.repositories.claim_support_repository import ClaimSupportRepository
+    from src.repositories.evidence_repository import EvidenceRepository
+    from tests.helpers.v2_report_fixtures import (
+        create_sqlite_test_db,
+        make_v2_literature_review_payload,
+        make_v2_report_pins,
+    )
+
+    engine, factory = await create_sqlite_test_db(_V2_REPORT_TABLES)
+
+    try:
+        org_uuid = uuid.UUID(ORG_A)
+        run_id = "run-n3-align"
+        task_id = "task-n3-align"
+        attempt_id = "attempt-n3-align"
+        finding_1 = 'Trial "Alpha" reduced stroke risk by eighteen percent in adults.'
+        finding_2 = 'Cohort "Beta" lowered hospitalization rates by twelve percent.'
+        snapshot_bytes = (
+            b"Header text. "
+            + finding_1.encode("utf-8")
+            + b" "
+            + finding_2.encode("utf-8")
+        )
+        store = FilesystemSnapshotStore(root=tmp_path)
+        snap_uri = store.put(snapshot_bytes)
+        snap_digest = snapshot_digest(snapshot_bytes)
+        excerpt_start = len("Header text. ")
+        excerpt_end = excerpt_start + len(finding_1)
+        excerpt_digest = hashlib.sha256(finding_1.encode("utf-8")).hexdigest()
+
+        final_output = make_v2_literature_review_payload(
+            [finding_1, finding_2],
+            stamped=False,
+            extra_fields={
+                "gaps": [
+                    "Unrelated metadata sentence that must never become a material claim."
+                ]
+            },
+            token="S1:P2",
+            passage_index=2,
+            evidence_id="ev-n3-1",
+            snapshot_id="snap-n3-1",
+            locator=f"char:{excerpt_start}-{excerpt_end}",
+            excerpt_sha256=excerpt_digest,
+        )
+
+        pins = make_v2_report_pins()
+        run_obj = Run(
+            run_id=run_id,
+            tenant_id=ORG_A,
+            workflow_definition_id="literature_review",
+            workflow_definition_version="1.0.0",
+            routing_policy_id="default",
+            routing_policy_version="1.0.0",
+            idempotency_key="idem-n3-align",
+            requested_by="user-n3",
+            status=RunStatus.SUCCEEDED,
+            created_at=T0,
+            updated_at=T0,
+            started_at=T0,
+            completed_at=T0,
+        )
+        task_obj = Task(
+            task_id=task_id,
+            run_id=run_id,
+            task_key="literature_review",
+            task_type="literature_review",
+            objective="Test v2 report spans",
+            idempotency_key="idem-task-n3",
+            status=TaskStatus.SUCCEEDED,
+            created_at=T0,
+            updated_at=T0,
+            started_at=T0,
+            completed_at=T0,
+        )
+        attempt_obj = Attempt(
+            attempt_id=attempt_id,
+            task_id=task_id,
+            ordinal=1,
+            idempotency_key="idem-attempt-n3",
+            status=AttemptStatus.SUCCEEDED,
+            created_at=T0,
+            updated_at=T0,
+            started_at=T0,
+            completed_at=T0,
+        )
+        exec_status = ExecutionStatus(
+            execution_id=run_id,
+            project_id="proj-n3",
+            status="completed",
+            final_output=final_output,
+            report_version="v2",
+            pinned_versions=pins,
+        )
+
+        service = DirectExecutionService(session_factory=factory)
+        final_report = service._build_final_report(
+            exec_status,
+            run=run_obj,
+            task=task_obj,
+            attempt=attempt_obj,
+            occurred_at=T0,
+        )
+
+        async with factory() as write_session:
+            write_session.add(
+                AgentRun(
+                    run_id=run_id,
+                    tenant_id=ORG_A,
+                    organization_id=org_uuid,
+                    workflow_definition_id="literature_review",
+                    workflow_definition_version="1.0.0",
+                    routing_policy_id="default",
+                    routing_policy_version="1.0.0",
+                    idempotency_key="idem-n3-align",
+                    requested_by="user-n3",
+                    status="succeeded",
+                    created_at=T0,
+                    updated_at=T0,
+                    started_at=T0,
+                    completed_at=T0,
+                )
+            )
+            write_session.add(
+                AgentRunTask(
+                    task_id=task_id,
+                    run_id=run_id,
+                    organization_id=org_uuid,
+                    task_key="literature_review",
+                    task_type="literature_review",
+                    objective="Test v2 report spans",
+                    idempotency_key="idem-task-n3",
+                    dependency_ids=[],
+                    status="succeeded",
+                    created_at=T0,
+                    updated_at=T0,
+                    started_at=T0,
+                    completed_at=T0,
+                )
+            )
+            write_session.add(
+                AgentTaskAttempt(
+                    attempt_id=attempt_id,
+                    task_id=task_id,
+                    run_id=run_id,
+                    organization_id=org_uuid,
+                    ordinal=1,
+                    idempotency_key="idem-attempt-n3",
+                    status="succeeded",
+                    created_at=T0,
+                    updated_at=T0,
+                    started_at=T0,
+                    completed_at=T0,
+                )
+            )
+            await write_session.flush()
+            write_session.add(
+                AgentRunConfigSnapshot(
+                    config_snapshot_id="cfg-n3-align",
+                    run_id=run_id,
+                    tenant_id=ORG_A,
+                    organization_id=org_uuid,
+                    authority_id="direct_execution",
+                    authority_version="1.0",
+                    workflow_definition_id="literature_review",
+                    workflow_definition_version="1.0.0",
+                    routing_policy_id="default",
+                    routing_policy_version="1.0.0",
+                    configuration={"research_report_version": "v2"},
+                    pinned_versions=pins.model_dump(mode="json"),
+                    content_sha256="c" * 64,
+                    created_at=T0,
+                )
+            )
+            await ArtifactRepository(write_session).create_artifact(
+                Artifact(
+                    artifact_id="snap-n3-1",
+                    run_id=run_id,
+                    kind="source_snapshot",
+                    media_type="text/plain",
+                    storage_uri=snap_uri,
+                    content_sha256=snap_digest,
+                    status=ArtifactStatus.FINAL,
+                    trust=TrustClassification.EXTERNAL_UNTRUSTED,
+                    producer="test",
+                    created_at=T0,
+                ),
+                organization_id=org_uuid,
+            )
+            await EvidenceRepository(write_session).record_evidence(
+                Evidence(
+                    evidence_id="ev-n3-1",
+                    run_id=run_id,
+                    task_id=task_id,
+                    source_type="web_page",
+                    source_uri="https://example.org/n3",
+                    snapshot_artifact_id="snap-n3-1",
+                    content_sha256=snap_digest,
+                    locator=f"char:0-{len(snapshot_bytes)}",
+                    trust=TrustClassification.EXTERNAL_UNTRUSTED,
+                    producer_kind=ProducerKind.SYSTEM,
+                    acquired_at=T0,
+                ),
+                organization_id=org_uuid,
+            )
+            persisted = await ArtifactRepository(write_session).create_artifact(
+                final_report.artifact, organization_id=org_uuid
+            )
+            resolution = service._resolve_final_report_claims(
+                persisted,
+                final_report=final_report,
+                run=run_obj,
+                resolved_at=T0,
+            )
+            await ClaimSupportRecorder(ClaimSupportRepository(write_session)).record(
+                resolution, organization_id=org_uuid
+            )
+            await write_session.commit()
+
+        write_claim_ids = [c.claim_id for c in resolution.inventory.claims]
+        expected_prose = f"{finding_1}\n\n{finding_2}"
+        assert write_claim_ids == [
+            f"char:0-{len(finding_1)}",
+            f"char:{len(finding_1) + 2}-{len(expected_prose)}",
+        ]
+
+        # New session: read, delayed evaluation, and report export must all see the exact same claim spans
+        async with factory() as read_session:
+            artifacts_page = await RunReadService(read_session, ORG_A).artifacts(
+                run_id, limit=20
+            )
+            report_views = [
+                a for a in artifacts_page.items if a.type == "research_report"
+            ]
+            assert len(report_views) == 1
+            art_view = report_views[0]
+            assert art_view.report_status == "v2"
+            assert art_view.report_view is not None
+            assert art_view.report_view.inventory_version == "material-claim:1.0"
+            assert art_view.report_view.display_text == expected_prose
+            assert [c.claim_id for c in art_view.claims] == write_claim_ids
+            assert all(
+                c.status == "unsupported"
+                and c.absent_evidence_reason == "not_attempted"
+                and c.evidence_ids == []
+                for c in art_view.claims
+            )
+            assert len(art_view.report_view.findings) == 2
+            assert all(len(f.citations) == 1 for f in art_view.report_view.findings)
+
+            # Delayed evaluation
+            manifest_raw = json.dumps(
+                {
+                    "manifest_id": "n3-fx",
+                    "entries": [
+                        {
+                            "claim_text": finding_1,
+                            "status": "supported",
+                            "quote": finding_1,
+                            "evidence_sha256": snap_digest,
+                            "explanation": "Matched.",
+                        }
+                    ],
+                }
+            )
+            manifest = FixtureManifest.from_json(
+                manifest_raw,
+                hashlib.sha256(manifest_raw.encode("utf-8")).hexdigest(),
+            )
+            eval_svc = ClaimSupportEvaluationService(manifest=manifest, store=store)
+            ctx = EvaluationContext(
+                session=read_session,
+                organization_id=org_uuid,
+                run_id=run_id,
+                task_id=task_id,
+                artifact_id=final_report.artifact.artifact_id,
+                claims=(),
+                trigger="terminal",
+                request_id="req-n3-1",
+                completed_at=T0 + timedelta(seconds=10),
+            )
+            eval_results = await eval_svc.evaluate(ctx)
+            await read_session.commit()
+            assert eval_results[0].status.value == "passed"
+
+            # Re-read after delayed evaluation: verdicts updated, citation links intact
+            artifacts_after = await RunReadService(read_session, ORG_A).artifacts(
+                run_id, limit=20
+            )
+            art_after = next(
+                a for a in artifacts_after.items if a.type == "research_report"
+            )
+            assert [c.claim_id for c in art_after.claims] == write_claim_ids
+            assert art_after.claims[0].status == "supported"
+            assert art_after.claims[1].status == "unsupported"
+            assert art_after.claims[1].absent_evidence_reason == "not_attempted"
+            assert art_after.report_view is not None
+            assert all(len(f.citations) == 1 for f in art_after.report_view.findings)
+
+            # Report export / citations
+            bound = await bind_run_citations(
+                read_session,
+                run_id=run_id,
+                organization_id=org_uuid,
+                artifact_id=final_report.artifact.artifact_id,
+            )
+            assert bound is not None
+            assert [r.claim_id for r in bound.result.records] == [write_claim_ids[0]]
+            assert write_claim_ids[1] in {g.claim_id for g in bound.result.gaps}
+            assert (
+                {r.claim_id for r in bound.result.records}
+                | {g.claim_id for g in bound.result.gaps}
+            ) == set(write_claim_ids)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_v2_research_report_fail_closed_and_historical_legacy_readable(
+    tmp_path: Path,
+) -> None:
+    """N3: stripped/malformed/inconsistent/unknown markers and bad digests fail
+    closed as unavailable across read, latest report, eval, and export, while
+    unmarked historical legacy records remain readable under legacy projection."""
+    from src.core.claims.research_report import (
+        INVENTORY_VERSION_METADATA_KEY,
+        REPORT_INVENTORY_VERSION,
+        REPORT_VERSION_METADATA_KEY,
+        canonical_json,
+    )
+    from src.core.claims.run_citations import bind_run_citations
+    from src.core.contracts import (
+        Artifact,
+        ArtifactStatus,
+        Attempt,
+        AttemptStatus,
+        EvaluationStatus,
+        ProducerKind,
+        Run,
+        RunStatus,
+        Task,
+        TaskStatus,
+        TrustClassification,
+    )
+    from src.core.evaluation.fixture_support import FixtureManifest
+    from src.core.evaluation.registry import EvaluationContext
+    from src.repositories.artifact_repository import ArtifactRepository
+    from tests.helpers.v2_report_fixtures import (
+        canonical_json_and_sha256,
+        create_sqlite_test_db,
+        make_v2_literature_review_payload,
+        make_v2_report_pins,
+    )
+
+    engine, factory = await create_sqlite_test_db(_V2_REPORT_TABLES)
+
+    try:
+        org_uuid = uuid.UUID(ORG_A)
+        pins_v2 = make_v2_report_pins()
+        finding = "Vitamin D supplementation reduced fractures in older adults."
+        valid_v2 = make_v2_literature_review_payload([finding])
+        valid_v2_raw, valid_v2_digest = canonical_json_and_sha256(valid_v2)
+
+        stripped_raw = canonical_json({"literature_review": {"findings": [finding]}})
+        stripped_digest = hashlib.sha256(stripped_raw.encode("utf-8")).hexdigest()
+
+        unknown_v_raw = canonical_json(
+            {
+                "literature_review": {
+                    "report_version": "v99",
+                    "inventory_version": REPORT_INVENTORY_VERSION,
+                    "report_findings": [],
+                }
+            }
+        )
+        unknown_v_digest = hashlib.sha256(unknown_v_raw.encode("utf-8")).hexdigest()
+
+        legacy_payload = {
+            "summary": "Historical legacy report summary remains readable.",
+            "verification": {
+                "literature_review": {
+                    "passed": True,
+                    "internal_note": "should be redacted",
+                }
+            },
+        }
+        legacy_raw = canonical_json(legacy_payload)
+        legacy_digest = hashlib.sha256(legacy_raw.encode("utf-8")).hexdigest()
+
+        bad_json_raw = "{malformed-bytes"
+        bad_json_digest = hashlib.sha256(bad_json_raw.encode("utf-8")).hexdigest()
+        array_raw = '["not", "an", "object"]'
+        array_digest = hashlib.sha256(array_raw.encode("utf-8")).hexdigest()
+        null_raw = "null"
+        null_digest = hashlib.sha256(null_raw.encode("utf-8")).hexdigest()
+
+        cases = [
+            (
+                "run-v2-ok",
+                pins_v2,
+                valid_v2_raw,
+                valid_v2_digest,
+                {
+                    REPORT_VERSION_METADATA_KEY: "v2",
+                    INVENTORY_VERSION_METADATA_KEY: REPORT_INVENTORY_VERSION,
+                },
+                "v2",
+                None,
+            ),
+            (
+                "run-v2-no-snapshot",
+                None,
+                valid_v2_raw,
+                valid_v2_digest,
+                {
+                    REPORT_VERSION_METADATA_KEY: "v2",
+                    INVENTORY_VERSION_METADATA_KEY: REPORT_INVENTORY_VERSION,
+                },
+                "unavailable",
+                "missing_pinned_version",
+            ),
+            (
+                "run-stripped-pin",
+                pins_v2,
+                stripped_raw,
+                stripped_digest,
+                {},
+                "unavailable",
+                "missing_expected_version_marker",
+            ),
+            (
+                "run-bad-digest",
+                pins_v2,
+                valid_v2_raw,
+                "0" * 64,
+                {
+                    REPORT_VERSION_METADATA_KEY: "v2",
+                    INVENTORY_VERSION_METADATA_KEY: REPORT_INVENTORY_VERSION,
+                },
+                "unavailable",
+                "digest_mismatch",
+            ),
+            (
+                "run-unknown-ver",
+                None,
+                unknown_v_raw,
+                unknown_v_digest,
+                {
+                    REPORT_VERSION_METADATA_KEY: "v99",
+                    INVENTORY_VERSION_METADATA_KEY: REPORT_INVENTORY_VERSION,
+                },
+                "unavailable",
+                "unknown_report_version",
+            ),
+            (
+                "run-mismatch-meta",
+                pins_v2,
+                valid_v2_raw,
+                valid_v2_digest,
+                {
+                    REPORT_VERSION_METADATA_KEY: "v2",
+                    INVENTORY_VERSION_METADATA_KEY: "material-claim:9.9",
+                },
+                "unavailable",
+                "inconsistent_version_markers",
+            ),
+            (
+                "run-legacy-bad-json",
+                None,
+                bad_json_raw,
+                bad_json_digest,
+                {},
+                "unavailable",
+                "invalid_json",
+            ),
+            (
+                "run-legacy-array",
+                None,
+                array_raw,
+                array_digest,
+                {},
+                "unavailable",
+                "malformed_report",
+            ),
+            (
+                "run-legacy-null",
+                None,
+                null_raw,
+                null_digest,
+                {},
+                "unavailable",
+                "malformed_report",
+            ),
+            (
+                "run-legacy-ok",
+                None,
+                legacy_raw,
+                legacy_digest,
+                {},
+                "legacy",
+                None,
+            ),
+        ]
+
+        async with factory() as sess:
+            for rid, pin_obj, raw, dig, extra_meta, _, _ in cases:
+                sess.add(
+                    AgentRun(
+                        run_id=rid,
+                        tenant_id=ORG_A,
+                        organization_id=org_uuid,
+                        workflow_definition_id="literature_review",
+                        workflow_definition_version="1.0.0",
+                        routing_policy_id="default",
+                        routing_policy_version="1.0.0",
+                        idempotency_key=f"idem-{rid}",
+                        requested_by="user-n3",
+                        status="succeeded",
+                        created_at=T0,
+                        updated_at=T0,
+                        started_at=T0,
+                        completed_at=T0,
+                    )
+                )
+                if pin_obj is not None:
+                    sess.add(
+                        AgentRunConfigSnapshot(
+                            config_snapshot_id=f"cfg-{rid}",
+                            run_id=rid,
+                            tenant_id=ORG_A,
+                            organization_id=org_uuid,
+                            authority_id="direct_execution",
+                            authority_version="1.0",
+                            workflow_definition_id="literature_review",
+                            workflow_definition_version="1.0.0",
+                            routing_policy_id="default",
+                            routing_policy_version="1.0.0",
+                            configuration={"research_report_version": "v2"},
+                            pinned_versions=pin_obj.model_dump(mode="json"),
+                            content_sha256="e" * 64,
+                            created_at=T0,
+                        )
+                    )
+                await sess.flush()
+                await ArtifactRepository(sess).create_artifact(
+                    Artifact(
+                        artifact_id=f"art-{rid}",
+                        run_id=rid,
+                        kind="research_report",
+                        media_type="application/json",
+                        storage_uri=f"inline://art-{rid}",
+                        content_sha256=dig,
+                        status=ArtifactStatus.FINAL,
+                        trust=TrustClassification.DERIVED_UNTRUSTED,
+                        producer="direct_execution_service",
+                        producer_kind=ProducerKind.SYSTEM,
+                        created_at=T0,
+                        metadata={"content": raw, **extra_meta},
+                    ),
+                    organization_id=org_uuid,
+                )
+            await sess.commit()
+
+        store = FilesystemSnapshotStore(root=tmp_path)
+        manifest_raw = json.dumps({"manifest_id": "empty", "entries": []})
+        manifest = FixtureManifest.from_json(
+            manifest_raw, hashlib.sha256(manifest_raw.encode("utf-8")).hexdigest()
+        )
+        eval_svc = ClaimSupportEvaluationService(manifest=manifest, store=store)
+
+        async with factory() as sess:
+            reader = RunReadService(sess, ORG_A)
+            for rid, _, _, _, _, exp_status, exp_reason in cases:
+                page = await reader.artifacts(rid, limit=10)
+                assert len(page.items) == 1
+                item = page.items[0]
+                assert item.report_status == exp_status
+                assert item.report_unavailable_reason == exp_reason
+                if exp_status == "unavailable":
+                    assert item.content is None
+                    assert item.claims == []
+                    assert item.evidence_ids == []
+                    assert item.report_view is None
+                    assert await reader.latest_research_report(rid) is None
+                    assert (
+                        await bind_run_citations(
+                            sess,
+                            run_id=rid,
+                            organization_id=org_uuid,
+                            artifact_id=f"art-{rid}",
+                        )
+                        is None
+                    )
+                    res = await eval_svc.evaluate(
+                        EvaluationContext(
+                            session=sess,
+                            organization_id=org_uuid,
+                            run_id=rid,
+                            task_id="task-1",
+                            artifact_id=f"art-{rid}",
+                            claims=(),
+                            trigger="terminal",
+                            request_id=f"req-{rid}",
+                            completed_at=T0,
+                        )
+                    )
+                    assert res[0].status is EvaluationStatus.FAILED
+                    assert res[0].error_code == "final_report_unverifiable"
+                elif exp_status == "v2":
+                    assert item.report_view is not None
+                    assert len(item.report_view.findings) == 1
+                else:
+                    assert item.content_projection == "public"
+                    assert item.report_view is None
+                    assert isinstance(item.content, dict)
+                    assert "internal_note" not in str(item.content)
+
+        # Also verify legacy write with report_version='v1' stays byte-for-byte unchanged
+        svc = DirectExecutionService(session_factory=factory)
+        run_leg = Run(
+            run_id="run-v1-bytes",
+            tenant_id=ORG_A,
+            workflow_definition_id="literature_review",
+            workflow_definition_version="1.0.0",
+            routing_policy_id="default",
+            routing_policy_version="1.0.0",
+            idempotency_key="idem-v1-bytes",
+            requested_by="user-n3",
+            status=RunStatus.SUCCEEDED,
+            created_at=T0,
+            updated_at=T0,
+            started_at=T0,
+            completed_at=T0,
+        )
+        task_leg = Task(
+            task_id="task-v1-bytes",
+            run_id="run-v1-bytes",
+            task_key="literature_review",
+            task_type="literature_review",
+            objective="v1 check",
+            idempotency_key="idem-task-v1-bytes",
+            status=TaskStatus.SUCCEEDED,
+            created_at=T0,
+            updated_at=T0,
+            started_at=T0,
+            completed_at=T0,
+        )
+        attempt_leg = Attempt(
+            attempt_id="att-v1-bytes",
+            task_id="task-v1-bytes",
+            ordinal=1,
+            idempotency_key="idem-att-v1-bytes",
+            status=AttemptStatus.SUCCEEDED,
+            created_at=T0,
+            updated_at=T0,
+            started_at=T0,
+            completed_at=T0,
+        )
+        v1_out = {"literature_review": {"findings": ["Legacy finding text."]}}
+        built_v1 = svc._build_final_report(
+            ExecutionStatus(
+                execution_id="run-v1-bytes",
+                project_id="proj-v1",
+                status="completed",
+                final_output=v1_out,
+                report_version="v1",
+            ),
+            run=run_leg,
+            task=task_leg,
+            attempt=attempt_leg,
+            occurred_at=T0,
+        )
+        assert built_v1.text == canonical_json(v1_out)
+        assert REPORT_VERSION_METADATA_KEY not in built_v1.artifact.metadata
+        assert INVENTORY_VERSION_METADATA_KEY not in built_v1.artifact.metadata
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_v2_research_report_retry_and_recovery_without_duplicates() -> None:
+    """N3: retrying terminal transition commit on a v2 report is idempotent and
+    leaves exactly one claim-support row per material claim."""
+    from sqlalchemy import select
+
+    from src.api.services.direct_execution_service import (
+        DirectExecutionService,
+        DurableWriteOutcome,
+        ExecutionStatus,
+        _DurableTransition,
+    )
+    from src.core.claims.research_report import (
+        RESEARCH_REPORT_V2_VERSION,
+        build_worker_report_findings,
+    )
+    from src.core.contracts import (
+        Attempt,
+        AttemptStatus,
+        Run,
+        RunStatus,
+        Task,
+        TaskStatus,
+    )
+    from src.models.db.run_event import AgentRunEventOutbox
+    from tests.helpers.v2_report_fixtures import (
+        create_sqlite_test_db,
+        make_v2_report_pins,
+    )
+
+    engine, factory = await create_sqlite_test_db(
+        [
+            AgentRun.__table__,
+            AgentRunTask.__table__,
+            AgentTaskAttempt.__table__,
+            AgentArtifact.__table__,
+            AgentClaimSupport.__table__,
+            AgentRunConfigSnapshot.__table__,
+            AgentRunEvent.__table__,
+            AgentRunEventOutbox.__table__,
+        ]
+    )
+
+    try:
+        org_uuid = uuid.UUID(ORG_A)
+        run_id = "run-n3-retry"
+        task_id = "task-n3-retry"
+        attempt_id = "att-n3-retry"
+        finding = 'Retry "Gamma" preserved all material claims without duplicates.'
+
+        pins = make_v2_report_pins()
+        async with factory() as sess:
+            sess.add(
+                AgentRun(
+                    run_id=run_id,
+                    tenant_id=ORG_A,
+                    organization_id=org_uuid,
+                    workflow_definition_id="literature_review",
+                    workflow_definition_version="1.0.0",
+                    routing_policy_id="default",
+                    routing_policy_version="1.0.0",
+                    idempotency_key="idem-n3-retry",
+                    requested_by="user-n3",
+                    status="running",
+                    created_at=T0,
+                    updated_at=T0,
+                    started_at=T0,
+                )
+            )
+            sess.add(
+                AgentRunTask(
+                    task_id=task_id,
+                    run_id=run_id,
+                    organization_id=org_uuid,
+                    task_key="literature_review",
+                    task_type="literature_review",
+                    objective="Retry test",
+                    idempotency_key="idem-task-n3-retry",
+                    dependency_ids=[],
+                    status="running",
+                    created_at=T0,
+                    updated_at=T0,
+                    started_at=T0,
+                )
+            )
+            sess.add(
+                AgentTaskAttempt(
+                    attempt_id=attempt_id,
+                    task_id=task_id,
+                    run_id=run_id,
+                    organization_id=org_uuid,
+                    ordinal=1,
+                    idempotency_key="idem-att-n3-retry",
+                    status="running",
+                    created_at=T0,
+                    updated_at=T0,
+                    started_at=T0,
+                )
+            )
+            sess.add(
+                AgentRunConfigSnapshot(
+                    config_snapshot_id="cfg-n3-retry",
+                    run_id=run_id,
+                    tenant_id=ORG_A,
+                    organization_id=org_uuid,
+                    authority_id="direct_execution",
+                    authority_version="1.0",
+                    workflow_definition_id="literature_review",
+                    workflow_definition_version="1.0.0",
+                    routing_policy_id="default",
+                    routing_policy_version="1.0.0",
+                    configuration={"research_report_version": "v2"},
+                    pinned_versions=pins.model_dump(mode="json"),
+                    content_sha256="f" * 64,
+                    created_at=T0,
+                )
+            )
+            await sess.commit()
+
+        final_output = {
+            "literature_review": {
+                "report_version": RESEARCH_REPORT_V2_VERSION,
+                "findings": [finding],
+                "report_findings": build_worker_report_findings(
+                    [
+                        {
+                            "finding": finding,
+                            "refs": [],
+                            "evidence_ids": [],
+                            "passage_tokens": [],
+                            "passage_bindings": [],
+                            "unresolved_refs": [],
+                        }
+                    ]
+                ),
+            }
+        }
+        run_obj = Run(
+            run_id=run_id,
+            tenant_id=ORG_A,
+            workflow_definition_id="literature_review",
+            workflow_definition_version="1.0.0",
+            routing_policy_id="default",
+            routing_policy_version="1.0.0",
+            idempotency_key="idem-n3-retry",
+            requested_by="user-n3",
+            status=RunStatus.SUCCEEDED,
+            created_at=T0,
+            updated_at=T0 + timedelta(seconds=1),
+            started_at=T0,
+            completed_at=T0 + timedelta(seconds=1),
+        )
+        task_obj = Task(
+            task_id=task_id,
+            run_id=run_id,
+            task_key="literature_review",
+            task_type="literature_review",
+            objective="Retry test",
+            idempotency_key="idem-task-n3-retry",
+            status=TaskStatus.SUCCEEDED,
+            created_at=T0,
+            updated_at=T0 + timedelta(seconds=1),
+            started_at=T0,
+            completed_at=T0 + timedelta(seconds=1),
+        )
+        attempt_obj = Attempt(
+            attempt_id=attempt_id,
+            task_id=task_id,
+            ordinal=1,
+            idempotency_key="idem-att-n3-retry",
+            status=AttemptStatus.SUCCEEDED,
+            created_at=T0,
+            updated_at=T0 + timedelta(seconds=1),
+            started_at=T0,
+            completed_at=T0 + timedelta(seconds=1),
+        )
+        svc = DirectExecutionService(session_factory=factory)
+        final_report = svc._build_final_report(
+            ExecutionStatus(
+                execution_id=run_id,
+                project_id="proj-retry",
+                status="completed",
+                final_output=final_output,
+                report_version="v2",
+                pinned_versions=pins,
+            ),
+            run=run_obj,
+            task=task_obj,
+            attempt=attempt_obj,
+            occurred_at=T0 + timedelta(seconds=1),
+        )
+        transition = _DurableTransition(
+            run=run_obj,
+            task=task_obj,
+            attempt=attempt_obj,
+            event_type="run.completed",
+            payload={"status": "succeeded"},
+            occurred_at=T0 + timedelta(seconds=1),
+            event_id=svc._transition_event_id(
+                run=run_obj,
+                task=task_obj,
+                attempt=attempt_obj,
+                event_type="run.completed",
+            ),
+            final_report=final_report,
+        )
+
+        # First commit succeeds; simulated retry/recovery commit is a clean no-op
+        assert await svc._commit_transition(transition) is DurableWriteOutcome.RECORDED
+        assert await svc._commit_transition(transition) is DurableWriteOutcome.RECORDED
+
+        async with factory() as sess:
+            rows = (
+                (
+                    await sess.execute(
+                        select(AgentClaimSupport).where(
+                            AgentClaimSupport.run_id == run_id
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(rows) == 1
+            assert rows[0].claim_id == f"char:0-{len(finding)}"
+            assert rows[0].claim_text == finding
+    finally:
+        await engine.dispose()

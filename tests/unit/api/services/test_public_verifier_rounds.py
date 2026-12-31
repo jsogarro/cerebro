@@ -48,6 +48,7 @@ def _make_artifact_row(
     status: str = ArtifactStatus.FINAL.value,
     metadata: Any = None,
     content_sha256: str | None = None,
+    media_type: str = "application/json",
 ) -> SimpleNamespace:
     if content_sha256 is None:
         if isinstance(metadata, dict) and isinstance(metadata.get("content"), str):
@@ -62,7 +63,7 @@ def _make_artifact_row(
         task_id="task-1",
         kind=kind,
         contract_schema_version="1",
-        media_type="application/json",
+        media_type=media_type,
         content_sha256=content_sha256,
         status=status,
         trust="derived_untrusted",
@@ -102,7 +103,13 @@ def _service_with_artifacts(
         assert organization_id == ORG_ID
         return []
 
+    async def _get_snapshot(rid: str, *, organization_id: uuid.UUID) -> Any:
+        assert rid == run_id
+        assert organization_id == ORG_ID
+        return None
+
     service._runs = SimpleNamespace(get_run=_get_run)  # type: ignore[assignment]
+    service._snapshots = SimpleNamespace(get_by_run=_get_snapshot)  # type: ignore[assignment]
     service._artifacts = SimpleNamespace(list_artifacts_for_run=_list_artifacts)  # type: ignore[assignment]
     service._claim_supports = SimpleNamespace(list_claim_supports_for_run=_list_claims)  # type: ignore[assignment]
     return service
@@ -183,7 +190,7 @@ def test_malformed_entries_are_skipped() -> None:
 
 @pytest.mark.asyncio
 async def test_artifact_without_rounds_exposes_an_empty_list() -> None:
-    row = _make_artifact_row(metadata={"content": json.dumps({"narrative": "ok"})})
+    row = _make_artifact_row(media_type="text/plain", metadata={"content": "ok"})
     service = _service_with_artifacts([row])
 
     collection = await service.artifacts("run-1", limit=10)
@@ -217,8 +224,9 @@ async def test_invalidated_artifact_still_exposes_its_rounds() -> None:
     ]
     row = _make_artifact_row(
         status=ArtifactStatus.INVALIDATED.value,
+        media_type="text/plain",
         metadata={
-            "content": json.dumps({"narrative": "purged"}),
+            "content": "purged",
             "verification_rounds": stored_rounds,
         },
     )
@@ -721,7 +729,7 @@ def test_claim_inventory_on_verified_report_does_not_leak_issue_text() -> None:
     from src.api.services.run_read_service import public_report_text
     from src.core.claims.materiality import build_inventory
 
-    plain_text = json.dumps({"narrative": "A plain finding."}, sort_keys=True)
+    plain_text = "A plain finding."
     assert public_report_text(plain_text) == plain_text
 
     verified_text = json.dumps(
@@ -748,12 +756,14 @@ async def _sqlite_claim_session_factory() -> tuple[Any, Any]:
     from src.models.db.claim_support import AgentClaimSupport
     from src.models.db.evaluation_result import AgentEvaluationResult
     from src.models.db.evidence import AgentEvidence
+    from src.models.db.run_config_snapshot import AgentRunConfigSnapshot
     from src.models.db.run_lifecycle import AgentRun, AgentRunTask
 
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     async with engine.begin() as conn:
         for model in (
             AgentRun,
+            AgentRunConfigSnapshot,
             AgentRunTask,
             AgentArtifact,
             AgentEvidence,
@@ -2336,5 +2346,240 @@ async def test_allowlisted_failure_code_survives_execution_rehydration() -> None
                 after_mcp_results,
             ):
                 assert planted_error not in json.dumps(payload)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_build_research_results_payload_preserves_v2_verdicts_via_tenant_snapshot() -> (
+    None
+):
+    from src.api.services.direct_execution_service import (
+        DirectExecutionService,
+        ExecutionStatus,
+    )
+    from src.api.services.research_kernel import (
+        build_research_results_payload,
+        compose_application_research_kernel,
+    )
+    from src.core.claims.research_report import (
+        INVENTORY_VERSION_METADATA_KEY,
+        REPORT_INVENTORY_VERSION,
+        REPORT_VERSION_METADATA_KEY,
+        RESEARCH_REPORT_V2_VERSION,
+        build_worker_report_findings,
+        canonical_json,
+        parse_research_report,
+    )
+    from src.models.db.artifact import AgentArtifact
+    from src.models.db.claim_support import AgentClaimSupport
+    from src.models.db.run_config_snapshot import AgentRunConfigSnapshot
+    from src.models.db.run_lifecycle import AgentRun, AgentRunTask
+    from src.services.prompts.agent_prompts import get_report_version_pin
+
+    claim_text = (
+        "Sleep consolidation stabilizes declarative memory traces across trials."
+    )
+    finding_sources = [
+        {
+            "finding": claim_text,
+            "refs": ["E1"],
+            "evidence_ids": ["ev-v2-1"],
+            "passage_tokens": ["P1"],
+            "passage_bindings": [
+                {
+                    "token": "P1",
+                    "source_index": 1,
+                    "passage_index": 1,
+                    "source_ref": "E1",
+                    "evidence_id": "ev-v2-1",
+                    "locator": "bytes:0-12",
+                    "excerpt_sha256": hashlib.sha256(b"passage-body").hexdigest(),
+                }
+            ],
+            "unresolved_refs": [],
+        }
+    ]
+    raw_payload = {
+        "literature_review": {
+            REPORT_VERSION_METADATA_KEY: RESEARCH_REPORT_V2_VERSION,
+            INVENTORY_VERSION_METADATA_KEY: REPORT_INVENTORY_VERSION,
+            "key_findings": [claim_text],
+            "finding_sources": finding_sources,
+            "report_findings": build_worker_report_findings(finding_sources),
+        }
+    }
+    raw_text = canonical_json(raw_payload)
+    digest = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
+    pinned_v2 = {"components": [get_report_version_pin("v2").model_dump(mode="json")]}
+
+    engine, factory = await _sqlite_claim_session_factory()
+    other_org = uuid.uuid4()
+    try:
+        parsed_ok = parse_research_report(
+            raw_text,
+            artifact_id="art-v2-ok",
+            expected_raw_artifact_sha256=digest,
+        )
+        (v2_claim_ok,) = parsed_ok.inventory.claims
+
+        parsed_cross = parse_research_report(
+            raw_text,
+            artifact_id="art-v2-cross",
+            expected_raw_artifact_sha256=digest,
+        )
+        (v2_claim_cross,) = parsed_cross.inventory.claims
+
+        async with factory() as session:
+            for run_id, task_id, art_id, claim, snap_org in (
+                ("run-v2-ok", "task-v2-ok", "art-v2-ok", v2_claim_ok, ORG_ID),
+                (
+                    "run-v2-cross",
+                    "task-v2-cross",
+                    "art-v2-cross",
+                    v2_claim_cross,
+                    other_org,
+                ),
+            ):
+                session.add(
+                    AgentRun(
+                        run_id=run_id,
+                        tenant_id=str(ORG_ID),
+                        organization_id=ORG_ID,
+                        workflow_definition_id="wf",
+                        workflow_definition_version="1",
+                        routing_policy_id="rp",
+                        routing_policy_version="1",
+                        idempotency_key=f"idem-{run_id}",
+                        requested_by="tester",
+                        status="succeeded",
+                    )
+                )
+                session.add(
+                    AgentRunConfigSnapshot(
+                        config_snapshot_id=f"cfg-{run_id}",
+                        run_id=run_id,
+                        tenant_id=str(snap_org),
+                        organization_id=snap_org,
+                        authority_id="auth-1",
+                        authority_version="1.0.0",
+                        workflow_definition_id="wf",
+                        workflow_definition_version="1",
+                        routing_policy_id="rp",
+                        routing_policy_version="1",
+                        pinned_versions=pinned_v2,
+                        configuration={},
+                        content_sha256=digest,
+                    )
+                )
+                session.add(
+                    AgentRunTask(
+                        task_id=task_id,
+                        run_id=run_id,
+                        organization_id=ORG_ID,
+                        task_key="t1",
+                        task_type="research",
+                        objective="v2 verdicts",
+                        idempotency_key=f"task-idem-{run_id}",
+                        status="succeeded",
+                    )
+                )
+                session.add(
+                    AgentArtifact(
+                        artifact_id=art_id,
+                        run_id=run_id,
+                        task_id=task_id,
+                        organization_id=ORG_ID,
+                        kind=RESEARCH_REPORT_ARTIFACT_KIND,
+                        media_type="application/json",
+                        storage_uri=f"inline://{art_id}",
+                        content_sha256=digest,
+                        status=ArtifactStatus.FINAL.value,
+                        trust="derived_untrusted",
+                        producer="direct_execution_service",
+                        producer_kind="system",
+                        metadata_={
+                            "content": raw_text,
+                            REPORT_VERSION_METADATA_KEY: RESEARCH_REPORT_V2_VERSION,
+                            INVENTORY_VERSION_METADATA_KEY: REPORT_INVENTORY_VERSION,
+                        },
+                        created_at=NOW,
+                        updated_at=NOW,
+                    )
+                )
+                session.add(
+                    AgentClaimSupport(
+                        claim_support_id=f"cs-{run_id}",
+                        run_id=run_id,
+                        artifact_id=art_id,
+                        organization_id=ORG_ID,
+                        claim_id=claim.claim_id,
+                        claim_text=claim.text,
+                        status="supported",
+                        evidence_ids=["ev-v2-1"],
+                        evidence_count=1,
+                        evaluator_id="judge.v2",
+                        evaluator_version="1.0",
+                        producer_kind="system",
+                        explanation="Verified against passage.",
+                        evaluated_at=NOW,
+                    )
+                )
+            await session.commit()
+
+        service = DirectExecutionService.__new__(DirectExecutionService)
+        service.active_executions = {
+            "exec-v2-ok": ExecutionStatus(
+                execution_id="exec-v2-ok",
+                project_id=str(uuid.uuid4()),
+                status="completed",
+                organization_id=str(ORG_ID),
+                run_id="run-v2-ok",
+                final_output=raw_payload,
+            ),
+            "exec-v2-cross": ExecutionStatus(
+                execution_id="exec-v2-cross",
+                project_id=str(uuid.uuid4()),
+                status="completed",
+                organization_id=str(ORG_ID),
+                run_id="run-v2-cross",
+                final_output=raw_payload,
+            ),
+        }
+        kernel = compose_application_research_kernel(service)
+
+        async with factory() as session:
+            read_svc = RunReadService(session, str(ORG_ID))
+            rest_eval_ok = await read_svc.evaluations("run-v2-ok", limit=10)
+            rest_eval_cross = await read_svc.evaluations("run-v2-cross", limit=10)
+
+        mcp_ok = await build_research_results_payload(
+            kernel,
+            "exec-v2-ok",
+            organization_id=str(ORG_ID),
+            session_factory=factory,
+        )
+        mcp_cross = await build_research_results_payload(
+            kernel,
+            "exec-v2-cross",
+            organization_id=str(ORG_ID),
+            session_factory=factory,
+        )
+
+        assert mcp_ok is not None
+        assert len(rest_eval_ok.claim_supports) == 1
+        assert mcp_ok["claim_verdicts"]["verified"] is True
+        assert mcp_ok["claim_verdicts"]["status"] == "verified"
+        assert mcp_ok["claim_verdicts"]["counts"]["supported"] == 1
+        assert [c["claim_id"] for c in mcp_ok["claim_verdicts"]["claims"]] == [
+            c.claim_id for c in rest_eval_ok.claim_supports
+        ]
+        assert mcp_ok["claim_verdicts"]["claims"][0]["claim_text"] == claim_text
+
+        assert mcp_cross is not None
+        assert rest_eval_cross.claim_supports == []
+        assert mcp_cross["claim_verdicts"]["verified"] is False
+        assert mcp_cross["claim_verdicts"]["status"] == "unverified"
+        assert mcp_cross["claim_verdicts"]["claims"] == []
     finally:
         await engine.dispose()

@@ -272,7 +272,7 @@ class LibraryEvidenceRecorder:
                 if upload_pair is None:
                     dropped_unverifiable += 1
                     continue
-                record, ev_id, excerpt, created = upload_pair
+                record, ev_id, snapshot_artifact_id, excerpt, created = upload_pair
                 idx = len(sources)
                 sources.append(record)
                 upload_texts[ev_id] = excerpt
@@ -291,6 +291,7 @@ class LibraryEvidenceRecorder:
                         disposition=disposition,
                         source_uri=None,
                         evidence_id=ev_id,
+                        snapshot_artifact_id=snapshot_artifact_id,
                     )
                 )
 
@@ -459,7 +460,7 @@ class LibraryEvidenceRecorder:
         invocation: ToolInvocation,
         organization_id: str | None,
         cipher: MemoryEncryption,
-    ) -> tuple[dict[str, Any], str, str, bool] | None:
+    ) -> tuple[dict[str, Any], str, str, str, bool] | None:
         org_id = normalize_organization_id(organization_id)
         try:
             loaded = await self._attach_and_read_upload(
@@ -474,17 +475,32 @@ class LibraryEvidenceRecorder:
         if loaded is None or not loaded[1]:
             return None
         attached, excerpt, passage_sha256 = loaded
+        snapshot_artifact_id = (
+            attached.snapshot_artifact_id.strip()
+            if isinstance(attached.snapshot_artifact_id, str)
+            else ""
+        )
+        locator = attached.locator.strip() if isinstance(attached.locator, str) else ""
+        digest = passage_sha256.strip() if isinstance(passage_sha256, str) else ""
+        if not snapshot_artifact_id or not locator or not digest:
+            return None
         record: dict[str, Any] = {
             "title": "Uploaded document",
             "retrieved_from": "library_upload",
             "evidence_id": attached.evidence_id,
             "document_id": str(hit.document_id),
-            "locator": attached.locator,
-            "passage_sha256": passage_sha256,
+            "locator": locator,
+            "passage_sha256": digest,
             "library_score": hit.score,
             "library_invocation_id": invocation.tool_invocation_id,
         }
-        return record, attached.evidence_id, excerpt, attached.created
+        return (
+            record,
+            attached.evidence_id,
+            snapshot_artifact_id,
+            excerpt,
+            attached.created,
+        )
 
 
 __all__ = ["LibraryEvidenceRecorder"]

@@ -749,6 +749,9 @@ async def build_research_results_payload(
         from src.models.db.session import tenant_session
         from src.repositories.artifact_repository import ArtifactRepository
         from src.repositories.claim_support_repository import ClaimSupportRepository
+        from src.repositories.run_config_snapshot_repository import (
+            RunConfigSnapshotRepository,
+        )
         from src.repositories.tenant_scope import normalize_organization_id
 
         normalized_org = normalize_organization_id(organization_id)
@@ -768,7 +771,19 @@ async def build_research_results_payload(
                 if claim_rows
                 else {}
             )
-            public_claims = public_claim_support_rows(claim_rows, artifacts_by_id)
+            snapshot = (
+                await RunConfigSnapshotRepository(session).get_by_run(
+                    run_id, organization_id=normalized_org
+                )
+                if claim_rows
+                else None
+            )
+            pinned_versions = snapshot.pinned_versions if snapshot is not None else None
+            public_claims = public_claim_support_rows(
+                claim_rows,
+                artifacts_by_id,
+                pinned_versions_by_run={run_id: pinned_versions},
+            )
 
     return {
         "execution_id": execution_id,

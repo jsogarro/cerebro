@@ -29,21 +29,21 @@ if [[ -z "${PYTHON_BIN:-}" ]]; then
 fi
 
 RUN_SUFFIX="$$-$(date +%s)"
-PG_CONTAINER="cerebro-fx-pg-${RUN_SUFFIX}"
-REDIS_CONTAINER="cerebro-fx-redis-${RUN_SUFFIX}"
+FIXTURE_PROFILE="${FIXTURE_PROFILE:-all}"
+FIXTURE_NO_MANIFEST_V2_ENABLED="${FIXTURE_NO_MANIFEST_V2_ENABLED:-true}"
+FIXTURE_NO_MANIFEST_TAG="${FIXTURE_NO_MANIFEST_TAG:-@n6-reopen}"
+FIXTURE_LEGACY_LATE_TAG="${FIXTURE_LEGACY_LATE_TAG:-@n6-legacy-late}"
 PG_PORT="${FIXTURE_PG_PORT:-15432}"
 REDIS_PORT="${FIXTURE_REDIS_PORT:-16379}"
 API_PORT="${FIXTURE_API_PORT:-18000}"
 WEB_PORT="${FIXTURE_WEB_PORT:-15173}"
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cerebro-fixture-workbench-${RUN_SUFFIX}.XXXXXX")"
-ARTIFACT_DIR="${FIXTURE_ARTIFACT_DIR:-${REPO_ROOT}/cerebro/web/test-results/fixture-workbench}"
-SNAPSHOT_DIR="${TMP_DIR}/source_snapshots"
-API_PID_FILE="${TMP_DIR}/api.pid"
-API_LOG_FILE="${ARTIFACT_DIR}/api.log"
-RESTART_HELPER="${TMP_DIR}/restart_api.sh"
+ARTIFACT_DIR="${FIXTURE_ARTIFACT_DIR:-${REPO_ROOT}/.e2e-run/fixture-workbench-${RUN_SUFFIX}}"
+mkdir -p "${ARTIFACT_DIR}"
 
-mkdir -p "${SNAPSHOT_DIR}" "${ARTIFACT_DIR}"
+ACTIVE_CONTAINERS=()
+ACTIVE_PID_FILES=()
+ACTIVE_TMP_DIRS=()
 
 stop_pid() {
     local pid="$1"
@@ -68,13 +68,26 @@ stop_pid() {
 
 cleanup() {
     local exit_code=$?
-    if [[ -f "${API_PID_FILE}" ]]; then
-        local api_pid
-        api_pid="$(cat "${API_PID_FILE}" 2>/dev/null || true)"
-        stop_pid "${api_pid}"
-    fi
-    docker rm -f "${PG_CONTAINER}" "${REDIS_CONTAINER}" >/dev/null 2>&1 || true
-    rm -rf "${TMP_DIR}"
+    local pid_file
+    for pid_file in "${ACTIVE_PID_FILES[@]:-}"; do
+        if [[ -n "${pid_file}" && -f "${pid_file}" ]]; then
+            local api_pid
+            api_pid="$(cat "${pid_file}" 2>/dev/null || true)"
+            stop_pid "${api_pid}"
+        fi
+    done
+    local container
+    for container in "${ACTIVE_CONTAINERS[@]:-}"; do
+        if [[ -n "${container}" ]]; then
+            docker rm -f "${container}" >/dev/null 2>&1 || true
+        fi
+    done
+    local tmp_dir
+    for tmp_dir in "${ACTIVE_TMP_DIRS[@]:-}"; do
+        if [[ -n "${tmp_dir}" && -d "${tmp_dir}" ]]; then
+            rm -rf "${tmp_dir}"
+        fi
+    done
     return "${exit_code}"
 }
 trap cleanup EXIT
@@ -98,100 +111,165 @@ if [[ ! -f "${MANIFEST_PATH}" ]]; then
 fi
 MANIFEST_SHA256="$("${PYTHON_BIN}" -c "import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())" "${MANIFEST_PATH}")"
 
-# Deterministic test-only signing and encryption credentials.
-export SECRET_KEY="fixture-workbench-secret-key-32-bytes-minimum-test-only"
-export JWT_SECRET_KEY="fixture-workbench-jwt-secret-key-32-bytes-test-only-01"
-export DOCUMENT_ENCRYPTION_KEY="ZTJlLW9ubHkta2V5LW5vdC1mb3ItcmVhbC11c2UtMDE="
+# Ephemeral test-only signing and encryption values generated per run.
+SECRET_KEY="$("${PYTHON_BIN}" -c "import secrets; print(secrets.token_hex(32))")"
+JWT_SECRET_KEY="$("${PYTHON_BIN}" -c "import secrets; print(secrets.token_hex(32))")"
+DOCUMENT_ENCRYPTION_KEY="$("${PYTHON_BIN}" -c "import base64, secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())")"
+export SECRET_KEY JWT_SECRET_KEY DOCUMENT_ENCRYPTION_KEY
 export PROVIDER_TERMS_VERIFIED_ON="2026-01-01"
-export SOURCE_SNAPSHOT_DIR="${SNAPSHOT_DIR}"
-export CLAIM_SUPPORT_FIXTURE_MANIFEST="${MANIFEST_PATH}"
-export CLAIM_SUPPORT_FIXTURE_MANIFEST_SHA256="${MANIFEST_SHA256}"
 export EVALUATION_DISPATCH_ENABLED="true"
 export MCP_TOOL_PATH_ENABLED="true"
+export CHECK_PASSWORD_BREACHES="false"
+export FIXTURE_BLOCK_OUTBOUND="1"
 export MAX_REQUESTS_PER_MINUTE="1000"
-export CORS_ORIGINS="[\"http://127.0.0.1:${WEB_PORT}\",\"http://localhost:${WEB_PORT}\"]"
 
-export ROLES_ADMIN_DATABASE_URL="postgresql+asyncpg://research:research123@127.0.0.1:${PG_PORT}/research_db"
 export CEREBRO_MIGRATOR_PASSWORD="migrator-fixture-only"
 export CEREBRO_APP_PASSWORD="app-fixture-only"
 export CEREBRO_MAINT_PASSWORD="maint-fixture-only"
-export MIGRATION_DATABASE_URL="postgresql+asyncpg://cerebro_migrator:${CEREBRO_MIGRATOR_PASSWORD}@127.0.0.1:${PG_PORT}/research_db"
-export DATABASE_URL="postgresql+asyncpg://cerebro_app:${CEREBRO_APP_PASSWORD}@127.0.0.1:${PG_PORT}/research_db"
-export MAINTENANCE_DATABASE_URL="postgresql+asyncpg://cerebro_maint:${CEREBRO_MAINT_PASSWORD}@127.0.0.1:${PG_PORT}/research_db"
-export REDIS_URL="redis://127.0.0.1:${REDIS_PORT}/0"
 export PYTHONPATH="${REPO_ROOT}"
 
-echo "Starting disposable Postgres (${PG_CONTAINER}) and Redis (${REDIS_CONTAINER})..."
-docker run -d --name "${PG_CONTAINER}" \
-    -e POSTGRES_USER=research \
-    -e POSTGRES_PASSWORD=research123 \
-    -e POSTGRES_DB=research_db \
-    -p "127.0.0.1:${PG_PORT}:5432" \
-    pgvector/pgvector:pg16 >/dev/null
+verify_playwright_report() {
+    local report_path="$1"
+    "${PYTHON_BIN}" - "$report_path" <<'PY'
+import json, pathlib, sys
 
-docker run -d --name "${REDIS_CONTAINER}" \
-    -p "127.0.0.1:${REDIS_PORT}:6379" \
-    redis:7-alpine >/dev/null
+report = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+stats = report.get("stats") or {}
+expected = int(stats.get("expected", 0))
+unexpected = int(stats.get("unexpected", 0))
+flaky = int(stats.get("flaky", 0))
+skipped = int(stats.get("skipped", 0))
+total = expected + unexpected + flaky
+if total <= 0:
+    print(f"ERROR: Playwright selected zero tests (stats={stats})", file=sys.stderr)
+    sys.exit(1)
+if skipped > 0:
+    print(f"ERROR: Playwright reported {skipped} skipped test(s) (stats={stats})", file=sys.stderr)
+    sys.exit(1)
+print(f"Verified Playwright selection: total={total}, passed={expected}, failed={unexpected}, skipped={skipped}")
+PY
+}
 
-echo "Waiting for Postgres and Redis..."
-for _ in $(seq 1 30); do
-    if docker exec "${PG_CONTAINER}" pg_isready -U research -d research_db >/dev/null 2>&1 \
-        && docker exec "${REDIS_CONTAINER}" redis-cli ping >/dev/null 2>&1; then
-        break
+run_profile() {
+    local profile_name="$1"
+    local pg_port="$2"
+    local redis_port="$3"
+    local api_port="$4"
+    local web_port="$5"
+    local v2_enabled="$6"
+    local use_manifest="$7"
+    local spec_target="$8"
+    local grep_tag="${9:-}"
+    local extra_spec="${10:-}"
+    local extra_tag="${11:-}"
+
+    local pg_container="cerebro-fx-pg-${profile_name}-${RUN_SUFFIX}"
+    local redis_container="cerebro-fx-redis-${profile_name}-${RUN_SUFFIX}"
+    local tmp_dir
+    tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/cerebro-fixture-${profile_name}-${RUN_SUFFIX}.XXXXXX")"
+    local snapshot_dir="${tmp_dir}/source_snapshots"
+    local jwt_private_key="${tmp_dir}/jwt_private.pem"
+    local jwt_public_key="${tmp_dir}/jwt_public.pem"
+    local api_env_file="${tmp_dir}/api.env"
+    local api_pid_file="${tmp_dir}/api.pid"
+    local api_log_file="${ARTIFACT_DIR}/api-${profile_name}.log"
+    local restart_helper="${tmp_dir}/restart_api.sh"
+    local report_json="${ARTIFACT_DIR}/playwright-${profile_name}.json"
+
+    ACTIVE_CONTAINERS+=("${pg_container}" "${redis_container}")
+    ACTIVE_PID_FILES+=("${api_pid_file}")
+    ACTIVE_TMP_DIRS+=("${tmp_dir}")
+    mkdir -p "${snapshot_dir}"
+
+    export SOURCE_SNAPSHOT_DIR="${snapshot_dir}"
+    export JWT_PRIVATE_KEY_PATH="${jwt_private_key}"
+    export JWT_PUBLIC_KEY_PATH="${jwt_public_key}"
+    export RESEARCH_REPORT_V2_ENABLED="${v2_enabled}"
+    export CORS_ORIGINS="[\"http://127.0.0.1:${web_port}\",\"http://localhost:${web_port}\"]"
+    export ROLES_ADMIN_DATABASE_URL="postgresql+asyncpg://research:research123@127.0.0.1:${pg_port}/research_db"
+    export MIGRATION_DATABASE_URL="postgresql+asyncpg://cerebro_migrator:${CEREBRO_MIGRATOR_PASSWORD}@127.0.0.1:${pg_port}/research_db"
+    export DATABASE_URL="postgresql+asyncpg://cerebro_app:${CEREBRO_APP_PASSWORD}@127.0.0.1:${pg_port}/research_db"
+    export MAINTENANCE_DATABASE_URL="postgresql+asyncpg://cerebro_maint:${CEREBRO_MAINT_PASSWORD}@127.0.0.1:${pg_port}/research_db"
+    export REDIS_URL="redis://127.0.0.1:${redis_port}/0"
+
+    if [[ "${use_manifest}" == "true" ]]; then
+        export CLAIM_SUPPORT_FIXTURE_MANIFEST="${MANIFEST_PATH}"
+        export CLAIM_SUPPORT_FIXTURE_MANIFEST_SHA256="${MANIFEST_SHA256}"
+    else
+        unset CLAIM_SUPPORT_FIXTURE_MANIFEST CLAIM_SUPPORT_FIXTURE_MANIFEST_SHA256
     fi
-    sleep 1
-done
 
-if ! docker exec "${PG_CONTAINER}" pg_isready -U research -d research_db >/dev/null 2>&1; then
-    echo "ERROR: disposable Postgres did not become ready in time" >&2
-    exit 1
-fi
+    # Persist the exact profile environment so Playwright-invoked restarts keep
+    # identical signing keys, DB/Redis targets, and manifest/v2 flags.
+    : >"${api_env_file}"
+    chmod 600 "${api_env_file}"
+    local env_var
+    for env_var in \
+        CEREBRO_DISABLE_DOTENV ENABLE_LIVE_EVAL LANGFUSE_ENABLED ENVIRONMENT LOG_LEVEL \
+        SECRET_KEY JWT_SECRET_KEY DOCUMENT_ENCRYPTION_KEY \
+        JWT_PRIVATE_KEY_PATH JWT_PUBLIC_KEY_PATH \
+        PROVIDER_TERMS_VERIFIED_ON EVALUATION_DISPATCH_ENABLED MCP_TOOL_PATH_ENABLED \
+        CHECK_PASSWORD_BREACHES FIXTURE_BLOCK_OUTBOUND MAX_REQUESTS_PER_MINUTE \
+        PYTHONPATH SOURCE_SNAPSHOT_DIR RESEARCH_REPORT_V2_ENABLED CORS_ORIGINS \
+        DATABASE_URL MAINTENANCE_DATABASE_URL REDIS_URL; do
+        printf 'export %s=%q\n' "${env_var}" "${!env_var}" >>"${api_env_file}"
+    done
+    if [[ "${use_manifest}" == "true" ]]; then
+        printf 'export CLAIM_SUPPORT_FIXTURE_MANIFEST=%q\n' "${CLAIM_SUPPORT_FIXTURE_MANIFEST}" >>"${api_env_file}"
+        printf 'export CLAIM_SUPPORT_FIXTURE_MANIFEST_SHA256=%q\n' "${CLAIM_SUPPORT_FIXTURE_MANIFEST_SHA256}" >>"${api_env_file}"
+    else
+        printf 'unset CLAIM_SUPPORT_FIXTURE_MANIFEST CLAIM_SUPPORT_FIXTURE_MANIFEST_SHA256\n' >>"${api_env_file}"
+    fi
+    if [[ -n "${FIXTURE_MUTATION:-}" ]]; then
+        printf 'export FIXTURE_MUTATION=%q\n' "${FIXTURE_MUTATION}" >>"${api_env_file}"
+    else
+        printf 'unset FIXTURE_MUTATION\n' >>"${api_env_file}"
+    fi
 
-echo "Applying database roles and running Alembic migrations..."
-(
-    cd "${REPO_ROOT}"
-    "${PYTHON_BIN}" docker/apply_roles.py
-    "${PYTHON_BIN}" -m alembic upgrade head
-    "${PYTHON_BIN}" docker/apply_roles.py
-)
+    echo "[${profile_name}] Starting disposable Postgres (${pg_container}) and Redis (${redis_container})..."
+    docker run -d --name "${pg_container}" \
+        -e POSTGRES_USER=research \
+        -e POSTGRES_PASSWORD=research123 \
+        -e POSTGRES_DB=research_db \
+        -p "127.0.0.1:${pg_port}:5432" \
+        pgvector/pgvector:pg16 >/dev/null
 
-wait_for_api() {
-    local url="http://127.0.0.1:${API_PORT}/ready"
-    local api_pid
-    api_pid="$(cat "${API_PID_FILE}" 2>/dev/null || true)"
-    for _ in $(seq 1 45); do
-        if [[ -n "${api_pid}" ]] && ! kill -0 "${api_pid}" 2>/dev/null; then
-            echo "ERROR: fixture API (pid ${api_pid}) exited before becoming ready" >&2
-            tail -n 60 "${API_LOG_FILE}" >&2 || true
-            return 1
-        fi
-        if curl -fsS "${url}" >/dev/null 2>&1; then
-            return 0
+    docker run -d --name "${redis_container}" \
+        -p "127.0.0.1:${redis_port}:6379" \
+        redis:7-alpine >/dev/null
+
+    echo "[${profile_name}] Waiting for Postgres and Redis..."
+    for _ in $(seq 1 30); do
+        if docker exec "${pg_container}" pg_isready -h 127.0.0.1 -U research -d research_db >/dev/null 2>&1 \
+            && docker exec "${redis_container}" redis-cli ping >/dev/null 2>&1; then
+            break
         fi
         sleep 1
     done
-    echo "ERROR: fixture API did not become ready at ${url}" >&2
-    tail -n 60 "${API_LOG_FILE}" >&2 || true
-    return 1
-}
 
-start_api() {
+    if ! docker exec "${pg_container}" pg_isready -h 127.0.0.1 -U research -d research_db >/dev/null 2>&1; then
+        echo "ERROR: disposable Postgres (${pg_container}) did not become ready in time" >&2
+        return 1
+    fi
+
+    if ! docker exec "${redis_container}" redis-cli ping >/dev/null 2>&1; then
+        echo "ERROR: disposable Redis (${redis_container}) did not become ready in time" >&2
+        return 1
+    fi
+
+    echo "[${profile_name}] Applying database roles and running Alembic migrations..."
     (
         cd "${REPO_ROOT}"
-        "${PYTHON_BIN}" -m uvicorn tests.e2e.stack_app:app \
-            --host 127.0.0.1 \
-            --port "${API_PORT}" \
-            >>"${API_LOG_FILE}" 2>&1 &
-        echo $! >"${API_PID_FILE}"
+        "${PYTHON_BIN}" docker/apply_roles.py
+        "${PYTHON_BIN}" -m alembic upgrade head
+        "${PYTHON_BIN}" docker/apply_roles.py
     )
-    wait_for_api
-}
 
-cat >"${RESTART_HELPER}" <<EOF
+    cat >"${restart_helper}" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-if [[ -f "${API_PID_FILE}" ]]; then
-    pid="\$(cat "${API_PID_FILE}" 2>/dev/null || true)"
+if [[ -f "${api_pid_file}" ]]; then
+    pid="\$(cat "${api_pid_file}" 2>/dev/null || true)"
     if [[ -n "\${pid}" ]] && kill -0 "\${pid}" 2>/dev/null; then
         kill "\${pid}" 2>/dev/null || true
         for _ in \$(seq 1 75); do
@@ -216,43 +294,119 @@ if [[ -f "${API_PID_FILE}" ]]; then
     fi
 fi
 cd "${REPO_ROOT}"
+# shellcheck disable=SC1090
+source "${api_env_file}"
 "${PYTHON_BIN}" -m uvicorn tests.e2e.stack_app:app \
     --host 127.0.0.1 \
-    --port "${API_PORT}" \
-    >>"${API_LOG_FILE}" 2>&1 &
+    --port "${api_port}" \
+    >>"${api_log_file}" 2>&1 &
 new_pid=\$!
-echo "\${new_pid}" >"${API_PID_FILE}"
+echo "\${new_pid}" >"${api_pid_file}"
 for _ in \$(seq 1 45); do
     if ! kill -0 "\${new_pid}" 2>/dev/null; then
         echo "ERROR: restarted fixture API (pid \${new_pid}) exited before becoming ready" >&2
-        tail -n 60 "${API_LOG_FILE}" >&2 || true
+        tail -n 60 "${api_log_file}" >&2 || true
         exit 1
     fi
-    if curl -fsS "http://127.0.0.1:${API_PORT}/ready" >/dev/null 2>&1; then
+    if curl -fsS "http://127.0.0.1:${api_port}/ready" >/dev/null 2>&1; then
         exit 0
     fi
     sleep 1
 done
 echo "ERROR: restarted fixture API did not become ready" >&2
-tail -n 60 "${API_LOG_FILE}" >&2 || true
+tail -n 60 "${api_log_file}" >&2 || true
 exit 1
 EOF
-chmod +x "${RESTART_HELPER}"
+    chmod +x "${restart_helper}"
 
-echo "Starting real FastAPI backend in deterministic fixture profile on port ${API_PORT}..."
-: >"${API_LOG_FILE}"
-start_api
+    echo "[${profile_name}] Starting real FastAPI backend (v2=${v2_enabled}, manifest=${use_manifest}) on port ${api_port}..."
+    : >"${api_log_file}"
+    "${restart_helper}"
 
-echo "Running Playwright real-backend Golden Run (zero workbench API stubs)..."
-(
-    cd "${REPO_ROOT}/cerebro/web"
-    PLAYWRIGHT_REAL_BACKEND=1 \
-    PLAYWRIGHT_ISOLATED=1 \
-    PLAYWRIGHT_PORT="${WEB_PORT}" \
-    PLAYWRIGHT_BACKEND_URL="http://127.0.0.1:${API_PORT}" \
-    VITE_API_URL="http://127.0.0.1:${API_PORT}" \
-    PLAYWRIGHT_RESTART_CMD="${RESTART_HELPER}" \
-    npx playwright test golden-run.spec.ts --retries=0 --trace=retain-on-failure
-)
+    local pw_args=("${spec_target}" "--workers=1" "--retries=0" "--trace=retain-on-failure" "--reporter=list,json")
+    if [[ -n "${grep_tag}" ]]; then
+        pw_args+=("--grep" "${grep_tag}")
+    fi
 
-echo "Fixture workbench journey passed. Server log: ${API_LOG_FILE}"
+    echo "[${profile_name}] Running Playwright (${pw_args[*]})..."
+    local pw_exit=0
+    (
+        cd "${REPO_ROOT}/cerebro/web"
+        PLAYWRIGHT_REAL_BACKEND=1 \
+        PLAYWRIGHT_ISOLATED=1 \
+        PLAYWRIGHT_PORT="${web_port}" \
+        PLAYWRIGHT_BACKEND_URL="http://127.0.0.1:${api_port}" \
+        VITE_API_URL="http://127.0.0.1:${api_port}" \
+        PLAYWRIGHT_RESTART_CMD="${restart_helper}" \
+        PLAYWRIGHT_JSON_OUTPUT_NAME="${report_json}" \
+        npx playwright test "${pw_args[@]}"
+    ) || pw_exit=$?
+
+    if [[ -f "${report_json}" ]]; then
+        verify_playwright_report "${report_json}" || return 1
+    elif [[ ${pw_exit} -eq 0 ]]; then
+        echo "ERROR: Playwright did not write JSON report at ${report_json}" >&2
+        return 1
+    fi
+
+    if [[ ${pw_exit} -eq 0 && -n "${extra_spec}" ]]; then
+        local extra_report_json="${ARTIFACT_DIR}/playwright-${profile_name}-extra.json"
+        local extra_args=("${extra_spec}" "--workers=1" "--retries=0" "--trace=retain-on-failure" "--reporter=list,json")
+        if [[ -n "${extra_tag}" ]]; then
+            extra_args+=("--grep" "${extra_tag}")
+        fi
+        echo "[${profile_name}] Running additional Playwright suite (${extra_args[*]})..."
+        (
+            cd "${REPO_ROOT}/cerebro/web"
+            PLAYWRIGHT_REAL_BACKEND=1 \
+            PLAYWRIGHT_ISOLATED=1 \
+            PLAYWRIGHT_PORT="${web_port}" \
+            PLAYWRIGHT_BACKEND_URL="http://127.0.0.1:${api_port}" \
+            VITE_API_URL="http://127.0.0.1:${api_port}" \
+            PLAYWRIGHT_RESTART_CMD="${restart_helper}" \
+            PLAYWRIGHT_JSON_OUTPUT_NAME="${extra_report_json}" \
+            npx playwright test "${extra_args[@]}"
+        ) || pw_exit=$?
+
+        if [[ -f "${extra_report_json}" ]]; then
+            verify_playwright_report "${extra_report_json}" || return 1
+        elif [[ ${pw_exit} -eq 0 ]]; then
+            echo "ERROR: Playwright did not write JSON report at ${extra_report_json}" >&2
+            return 1
+        fi
+    fi
+
+    local api_pid
+    api_pid="$(cat "${api_pid_file}" 2>/dev/null || true)"
+    stop_pid "${api_pid}"
+    docker rm -f "${pg_container}" "${redis_container}" >/dev/null 2>&1 || true
+
+    if [[ ${pw_exit} -ne 0 ]]; then
+        echo "[${profile_name}] FAILED (exit ${pw_exit}). Server log: ${api_log_file}" >&2
+        return "${pw_exit}"
+    fi
+    echo "[${profile_name}] PASSED. Server log: ${api_log_file}"
+}
+
+case "${FIXTURE_PROFILE}" in
+    legacy)
+        run_profile "legacy" "${PG_PORT}" "${REDIS_PORT}" "${API_PORT}" "${WEB_PORT}" \
+            "false" "true" "golden-run.spec.ts" "" \
+            "real/workflows-runs.real.spec.ts" "${FIXTURE_LEGACY_LATE_TAG}"
+        ;;
+    no-manifest)
+        run_profile "no-manifest" "$((PG_PORT + 1))" "$((REDIS_PORT + 1))" "$((API_PORT + 1))" "$((WEB_PORT + 1))" \
+            "${FIXTURE_NO_MANIFEST_V2_ENABLED}" "false" "real/workflows-runs.real.spec.ts" "${FIXTURE_NO_MANIFEST_TAG}"
+        ;;
+    all)
+        run_profile "legacy" "${PG_PORT}" "${REDIS_PORT}" "${API_PORT}" "${WEB_PORT}" \
+            "false" "true" "golden-run.spec.ts" "" \
+            "real/workflows-runs.real.spec.ts" "${FIXTURE_LEGACY_LATE_TAG}"
+        run_profile "no-manifest" "$((PG_PORT + 1))" "$((REDIS_PORT + 1))" "$((API_PORT + 1))" "$((WEB_PORT + 1))" \
+            "${FIXTURE_NO_MANIFEST_V2_ENABLED}" "false" "real/workflows-runs.real.spec.ts" "${FIXTURE_NO_MANIFEST_TAG}"
+        ;;
+    *)
+        echo "ERROR: unsupported FIXTURE_PROFILE '${FIXTURE_PROFILE}' (expected legacy, no-manifest, or all)" >&2
+        exit 1
+        ;;
+esac

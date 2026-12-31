@@ -46,13 +46,19 @@ from src.core.contracts import (
     FallbackMode,
     WorkerAssignment,
 )
-from src.core.contracts.pinning import PinnedVersions
+from src.core.contracts.pinning import PinnedComponentKind, PinnedVersions
 from src.core.otel import trace_run_span, trace_worker_span
 from src.core.tools.trajectory import dependencies_from_edges
 from src.services.model_invocation import (
     MODEL_INVOCATION_CONTEXT_KEY,
     DeadlineExceededError,
     ModelInvocationContext,
+)
+from src.services.prompts.agent_prompts import (
+    REPORT_VERSION_CONTEXT_KEY,
+    REPORT_VERSION_PIN_COMPONENT_ID,
+    REPORT_VERSION_V1,
+    REPORT_VERSION_V2,
 )
 
 from .execution_plan_observability import (
@@ -351,9 +357,34 @@ class ExecutionPlanTopologyExecutor:
                 raise error
         try:
             check_plan_fits(decision.budget, len(decision.workers))
-        except BudgetExceededError as error:
-            record_topology_rejected(plan, error.code, str(error))
+        except BudgetExceededError as budget_error:
+            record_topology_rejected(plan, budget_error.code, str(budget_error))
             raise
+        if isinstance(pins, PinnedVersions):
+            pin_rv = pins.version_of(
+                PinnedComponentKind.POLICY, REPORT_VERSION_PIN_COMPONENT_ID
+            )
+            if pin_rv is not None and pin_rv not in (
+                REPORT_VERSION_V1,
+                REPORT_VERSION_V2,
+            ):
+                reason = f"unsupported pinned research report version {pin_rv!r}"
+                error = ExecutionTopologyUnsupportedError(reason)
+                record_topology_rejected(plan, error.code, reason)
+                raise error
+            if pin_rv == REPORT_VERSION_V2 and not (
+                len(decision.workers) == 1
+                and str(decision.workers[0].worker_type) == "literature_review"
+                and not decision.edges
+                and decision.supervisor_id is None
+            ):
+                reason = (
+                    "research_report_version='v2' is only supported for "
+                    "single-worker literature_review plans"
+                )
+                error = ExecutionTopologyUnsupportedError(reason)
+                record_topology_rejected(plan, error.code, reason)
+                raise error
         record_topology_admitted(plan)
 
     async def execute(
@@ -363,7 +394,46 @@ class ExecutionPlanTopologyExecutor:
     ) -> PlanExecutionResult:
         """Execute plan-local worker instances without consulting MASR or supervisors."""
 
-        self.admit(plan, pins=task.context.get(PINNED_VERSIONS_CONTEXT_KEY))
+        pins = task.context.get(PINNED_VERSIONS_CONTEXT_KEY)
+        ctx_rv = task.context.get(REPORT_VERSION_CONTEXT_KEY)
+        pin_rv = (
+            pins.version_of(PinnedComponentKind.POLICY, REPORT_VERSION_PIN_COMPONENT_ID)
+            if isinstance(pins, PinnedVersions)
+            else None
+        )
+        if ctx_rv is not None and ctx_rv not in (REPORT_VERSION_V1, REPORT_VERSION_V2):
+            reason = f"unsupported task research report version {ctx_rv!r}"
+            error = ExecutionTopologyUnsupportedError(reason)
+            record_topology_rejected(plan, error.code, reason)
+            raise error
+        if ctx_rv is not None and pin_rv is not None and ctx_rv != pin_rv:
+            reason = (
+                f"task research_report_version {ctx_rv!r} contradicts "
+                f"admitted pin {pin_rv!r}"
+            )
+            error = ExecutionTopologyUnsupportedError(reason)
+            record_topology_rejected(plan, error.code, reason)
+            raise error
+        effective_rv = pin_rv or ctx_rv
+        if effective_rv == REPORT_VERSION_V2 and not (
+            len(plan.routing_decision.workers) == 1
+            and str(plan.routing_decision.workers[0].worker_type) == "literature_review"
+            and not plan.routing_decision.edges
+            and plan.routing_decision.supervisor_id is None
+        ):
+            reason = (
+                "research_report_version='v2' is only supported for "
+                "single-worker literature_review plans"
+            )
+            error = ExecutionTopologyUnsupportedError(reason)
+            record_topology_rejected(plan, error.code, reason)
+            raise error
+        if pin_rv == REPORT_VERSION_V2 and ctx_rv is None:
+            task = replace(
+                task,
+                context={**task.context, REPORT_VERSION_CONTEXT_KEY: REPORT_VERSION_V2},
+            )
+        self.admit(plan, pins=pins)
         run_id = str(
             task.context.get("run_id") or plan.run_id or plan.execution_plan_id
         )

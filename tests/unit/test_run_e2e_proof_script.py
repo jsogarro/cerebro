@@ -9,6 +9,9 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
+
+import yaml
 
 from scripts import proof_bundle as pb
 
@@ -261,7 +264,7 @@ sys.exit(proc.returncode)
     return stub_dir, log_file, proof_root, env
 
 
-def _read_calls(log_file: Path) -> list[dict]:
+def _read_calls(log_file: Path) -> list[dict[str, Any]]:
     if not log_file.is_file():
         return []
     return [
@@ -947,3 +950,92 @@ def test_deadline_kills_descendants_that_outlive_the_command(tmp_path: Path) -> 
 
     assert result.returncode == 124
     assert not late.exists()
+
+
+def test_playwright_phase_excludes_only_n6_reopen_and_propagates_failure(
+    tmp_path: Path,
+) -> None:
+    stub_dir, log_file, _, env = _setup_stubs(tmp_path)
+    staging = tmp_path / "staging"
+    (staging / "playwright" / "screenshots").mkdir(parents=True)
+    (staging / "junit").mkdir(parents=True)
+    cmd = [
+        "bash",
+        str(RUNNER_SCRIPT),
+        "--internal-phase",
+        "playwright",
+        str(REPO_ROOT / "cerebro" / "web"),
+        str(staging),
+    ]
+
+    ok = subprocess.run(
+        cmd, cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, check=False
+    )
+    assert ok.returncode == 0, ok.stderr
+    npx_calls = [c for c in _read_calls(log_file) if c["tool"] == "npx"]
+    assert len(npx_calls) == 1
+    args = npx_calls[0]["args"]
+    assert "golden-run.spec.ts" in args
+    assert "tests/e2e/real" in args
+    assert "--retries=0" in args
+    assert "--grep-invert" in args, args
+    assert args[args.index("--grep-invert") + 1] == "@n6-reopen", args
+    assert "@n6-legacy-late" not in args
+
+    _make_executable(stub_dir / "npx", "#!/usr/bin/env bash\nexit 3\n")
+    failed = subprocess.run(
+        cmd, cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, check=False
+    )
+    assert failed.returncode == 3
+
+
+def test_e2e_workflow_routes_n6_reopen_to_mandatory_step_after_compose_teardown() -> (
+    None
+):
+    workflow = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "e2e-tests.yml").read_text(
+            encoding="utf-8"
+        )
+    )
+    steps = workflow["jobs"]["e2e-python"]["steps"]
+
+    stop_idx = next(
+        i
+        for i, step in enumerate(steps)
+        if "docker compose" in (step.get("run") or "")
+        and "down -v" in (step.get("run") or "")
+    )
+    reopen_matches = [
+        (i, step)
+        for i, step in enumerate(steps)
+        if "FIXTURE_PROFILE=no-manifest bash scripts/run_fixture_workbench.sh"
+        in (step.get("run") or "")
+    ]
+    assert len(reopen_matches) == 1, reopen_matches
+    reopen_idx, reopen_step = reopen_matches[0]
+    assert reopen_idx > stop_idx
+    assert not reopen_step.get("continue-on-error", False)
+    assert "if" not in reopen_step
+    reopen_env = reopen_step.get("env") or {}
+    artifact_dir = reopen_env.get("FIXTURE_ARTIFACT_DIR", "")
+    assert artifact_dir.startswith("${{ runner.temp }}/"), reopen_env
+    run_cmd = reopen_step["run"]
+    assert "set +e" not in run_cmd
+    assert "|| true" not in run_cmd
+    assert "exit 0" not in run_cmd
+    for leaked_var in (
+        "BASE_URL",
+        "PROOF_STAGING",
+        "PROOF_PUBLISH",
+        "PROOF_UPLOAD",
+        "E2E_DATABASE_URL",
+        "E2E_APP_DATABASE_URL",
+        "E2E_REDIS_URL",
+        "E2E_QDRANT_URL",
+        "E2E_OTLP_SINK_URL",
+        "E2E_STACK_ID",
+        "E2E_NEEDLES_DIR",
+        "E2E_CONTROL_TOKEN",
+    ):
+        assert leaked_var in run_cmd, f"expected step to unset inherited {leaked_var}"
+    assert "unset " in run_cmd

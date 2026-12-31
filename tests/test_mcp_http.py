@@ -130,6 +130,7 @@ async def seeded_db():
         Base.metadata.tables[name]
         for name in (
             "agent_runs",
+            "agent_run_config_snapshots",
             "agent_run_tasks",
             "agent_artifacts",
             "agent_evidence",

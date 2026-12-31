@@ -1,5 +1,8 @@
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
-import { expect, test, type Page } from '@playwright/test';
+import process from 'node:process';
+import { promisify } from 'node:util';
+import { expect, test, type Page, type TestInfo } from '@playwright/test';
 import { finishRuntime, observeRuntime } from '../helpers/runtime-observer';
 import {
   assertFixtureBackend,
@@ -7,12 +10,173 @@ import {
   registerAccount,
   sessionOutsideTrace,
   shot,
+  signInThroughUi,
   SIGNED_OUT,
   skipUnlessRealBackend,
 } from './helpers';
 
 const FIXTURE_ARTIFACT_QUOTE = 'reduced quarterly revenue forecast error by 14 percent';
+const FIXTURE_V2_PASSAGE_1_QUOTE =
+  'spatiotemporal graph cohorts reduced quarterly revenue forecast error by 14 percent';
+const FIXTURE_V2_PASSAGE_2_QUOTE =
+  'rolling calibration held median absolute deviation below 2.1 percent across volatile quarters';
+const FIXTURE_V2_SHARED_QUOTE =
+  'hierarchical cross-company pooling stabilized forecast variance during supply shocks';
+const FIXTURE_V2_CONTRADICTION_QUOTE =
+  'spatiotemporal graph cohorts increased quarterly revenue forecast error by 9 percent under regime breaks';
+const FIXTURE_V2_METADATA_SENTINEL =
+  'Metadata sentinel sentence must never appear as a material claim.';
 const OWNER_ISOLATION_OBJECTIVE = 'Tenant isolation check for Playwright';
+const RESTART_COMMAND = process.env.PLAYWRIGHT_RESTART_CMD ?? '';
+const execFileAsync = promisify(execFile);
+
+interface DetailedFixtureStatus {
+  fixture_providers: boolean;
+  provider_mode: string;
+  research_report_v2_enabled: boolean;
+  claim_support_fixture_manifest_set: boolean;
+  claim_support_fixture_manifest_sha256_set: boolean;
+  check_password_breaches: boolean;
+  outbound_blocked: boolean;
+  model_call_count: number;
+  external_request_count: number;
+  fixture_mutation: string;
+}
+
+interface ReportCitationSummary {
+  evidence_id: string;
+}
+
+interface ReportFindingSummary {
+  finding_id: string;
+  text: string;
+  prose_span: [number, number];
+  citations: ReportCitationSummary[];
+}
+
+interface ResearchArtifactItem {
+  type: string;
+  content_sha256?: string;
+  report_view?: {
+    display_text: string;
+    findings: ReportFindingSummary[];
+  };
+}
+
+function extractVerifiedFindingSpans(report: ResearchArtifactItem): {
+  id: string;
+  text: string;
+  prose_span: [number, number];
+}[] {
+  const view = report.report_view;
+  expect(view, 'report_view must be present').toBeDefined();
+  if (!view) throw new Error('report_view missing');
+  expect(typeof view.display_text).toBe('string');
+  expect(view.findings.length).toBeGreaterThan(0);
+
+  const displayCodePoints = Array.from(view.display_text);
+  let cursor = 0;
+  const spans = view.findings.map((f, index) => {
+    if (index > 0) {
+      expect(
+        displayCodePoints.slice(cursor, cursor + 2).join(''),
+        `separator before ${f.finding_id}`,
+      ).toBe('\n\n');
+      cursor += 2;
+    }
+    expect(Array.isArray(f.prose_span), `prose_span array for ${f.finding_id}`).toBe(
+      true,
+    );
+    expect(f.prose_span, `prose_span tuple length for ${f.finding_id}`).toHaveLength(2);
+    const [start, end] = f.prose_span;
+    expect(Number.isInteger(start) && Number.isInteger(end)).toBe(true);
+    expect(start).toBe(cursor);
+    expect(end).toBeGreaterThan(start);
+    expect(end).toBeLessThanOrEqual(displayCodePoints.length);
+    expect(displayCodePoints.slice(start, end).join('')).toBe(f.text);
+    cursor = end;
+    return {
+      id: f.finding_id,
+      text: f.text,
+      prose_span: f.prose_span,
+    };
+  });
+  expect(cursor).toBe(displayCodePoints.length);
+  return spans;
+}
+
+async function fetchRunResearchReport(
+  accessToken: string,
+  runId: string,
+): Promise<ResearchArtifactItem> {
+  const resp = await fetch(
+    `${backendUrl}/api/v1/runs/${encodeURIComponent(runId)}/artifacts`,
+    { headers: { Authorization: `Bearer ${accessToken}` } },
+  );
+  expect(resp.status, `GET /api/v1/runs/${runId}/artifacts`).toBe(200);
+  const body = (await resp.json()) as { items: ResearchArtifactItem[] };
+  const report = body.items.find((item) => item.type === 'research_report');
+  expect(report, `research_report artifact for ${runId}`).toBeDefined();
+  return report as ResearchArtifactItem;
+}
+
+async function fetchDetailedFixtureStatus(): Promise<DetailedFixtureStatus> {
+  const resp = await fetch(`${backendUrl}/_e2e/fixture-status?detail=1`, {
+    headers: { Connection: 'close' },
+  });
+  expect(resp.status, 'detailed fixture status HTTP status').toBe(200);
+  return (await resp.json()) as DetailedFixtureStatus;
+}
+
+async function launchApiRun(
+  accessToken: string,
+  objective: string,
+  idemPrefix: string,
+): Promise<string> {
+  const resp = await fetch(`${backendUrl}/api/v1/runs`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${accessToken}`,
+      'Idempotency-Key': `${idemPrefix}-${crypto.randomBytes(6).toString('hex')}`,
+    },
+    body: JSON.stringify({
+      workflow_id: 'research.single-worker',
+      objective,
+      dry_run: false,
+    }),
+  });
+  expect(resp.status, `POST /api/v1/runs (${idemPrefix})`).toBe(201);
+  const body = (await resp.json()) as { run_id?: string; id?: string };
+  const runId = body.run_id ?? body.id ?? '';
+  expect(runId).toBeTruthy();
+  return runId;
+}
+
+async function waitForRunTerminalStatus(
+  accessToken: string,
+  runId: string,
+): Promise<string> {
+  let finalStatus = '';
+  await expect
+    .poll(
+      async () => {
+        const resp = await fetch(
+          `${backendUrl}/api/v1/runs/${encodeURIComponent(runId)}`,
+          { headers: { Authorization: `Bearer ${accessToken}` } },
+        );
+        if (resp.status !== 200) return '';
+        const body = (await resp.json()) as { status?: string };
+        finalStatus = body.status ?? '';
+        return ['succeeded', 'failed', 'cancelled'].includes(finalStatus)
+          ? finalStatus
+          : '';
+      },
+      { timeout: 90_000, intervals: [500, 1_000] },
+    )
+    .not.toBe('');
+  return finalStatus;
+}
 
 async function expectRunDetailLedgers(page: Page, runId: string): Promise<void> {
   const artifactSection = page.locator('section[aria-labelledby="run-artifact-heading"]');
@@ -56,6 +220,27 @@ async function expectRunDetailLedgers(page: Page, runId: string): Promise<void> 
     }),
   ).toHaveCount(0);
 }
+
+async function attachN6Screenshot(
+  target: Page,
+  testInfo: TestInfo,
+  name: string,
+): Promise<void> {
+  const body = await target.screenshot({
+    fullPage: true,
+    mask: [
+      target.locator('#login-password'),
+      target.locator('#login-totp'),
+      target.locator('input[type="password"]'),
+    ],
+  });
+  await testInfo.attach(`screenshot-${name}`, {
+    body,
+    contentType: 'image/png',
+  });
+}
+
+test.use({ video: 'on' });
 
 test.describe('real-backend workflows and runs', () => {
   test.use({ storageState: SIGNED_OUT });
@@ -207,5 +392,573 @@ test.describe('real-backend workflows and runs', () => {
       `GET ${p} — 404`,
     ]);
     await finishRuntime(runtime, testInfo, expectedObserved);
+  });
+
+  test('@n6-reopen cold browser reopen, keyboard walkthrough, multi-passage and unresolved citations', async ({
+    browser,
+    context,
+    page,
+  }, testInfo) => {
+    test.setTimeout(240_000);
+    await assertFixtureBackend();
+    expect(
+      RESTART_COMMAND,
+      'PLAYWRIGHT_RESTART_CMD must be set for N6 cold reopen verification',
+    ).toBeTruthy();
+
+    const initialStatus = await fetchDetailedFixtureStatus();
+    expect(initialStatus.fixture_providers).toBe(true);
+    expect(initialStatus.provider_mode).toBe('fixture');
+    expect(initialStatus.research_report_v2_enabled).toBe(true);
+    expect(initialStatus.claim_support_fixture_manifest_set).toBe(false);
+    expect(initialStatus.claim_support_fixture_manifest_sha256_set).toBe(false);
+    expect(initialStatus.check_password_breaches).toBe(false);
+    expect(initialStatus.outbound_blocked).toBe(true);
+    expect(initialStatus.external_request_count).toBe(0);
+
+    const account = await registerAccount('pw_n6_reopen');
+    const runtime = observeRuntime(page);
+
+    await page.goto('/app/workflows');
+    await expect(page).toHaveURL(/\/login$/);
+    const loginResp = await signInThroughUi(page, account.email, account.password);
+    expect(loginResp.status()).toBe(200);
+    await expect(page).toHaveURL(/\/app\/workflows$/, { timeout: 15_000 });
+    await expect(
+      page.getByRole('heading', { name: 'Workflow catalog', exact: true }),
+    ).toBeVisible({ timeout: 15_000 });
+    const startButton = page.getByRole('button', { name: 'Start live run' });
+    await expect(startButton).toBeEnabled({ timeout: 15_000 });
+
+    const excerptRequests: string[] = [];
+    page.on('request', (req) => {
+      if (req.url().includes('/excerpt')) {
+        excerptRequests.push(req.url());
+      }
+    });
+
+    const launchStartedAt = Date.now();
+    await startButton.click();
+    await expect(page).toHaveURL(/\/app\/runs\/[^/]+$/, { timeout: 15_000 });
+    const runId = decodeURIComponent(new URL(page.url()).pathname.split('/').pop() ?? '');
+    expect(runId).toBeTruthy();
+
+    await expect(page.getByText('Completed', { exact: true }).first()).toBeVisible({
+      timeout: 90_000,
+    });
+    const launchToTerminalMs = Date.now() - launchStartedAt;
+
+    const artifactSheet = page.locator('article.run-artifact-sheet');
+    await expect(artifactSheet).toBeVisible({ timeout: 30_000 });
+    await expect(
+      artifactSheet.getByText('Verified report findings', { exact: true }),
+    ).toBeVisible({ timeout: 15_000 });
+
+    const findingItems = artifactSheet.locator('li[data-finding-id]');
+    await expect(findingItems).toHaveCount(3, { timeout: 15_000 });
+    await expect(findingItems.nth(0)).toContainText(FIXTURE_V2_PASSAGE_1_QUOTE);
+    await expect(findingItems.nth(0)).toContainText(FIXTURE_V2_SHARED_QUOTE);
+    await expect(findingItems.nth(1)).toContainText(FIXTURE_V2_PASSAGE_2_QUOTE);
+    await expect(findingItems.nth(1)).toContainText(FIXTURE_V2_SHARED_QUOTE);
+
+    // Bare source Ref for two shown passages remains visible as unresolved with 0 excerpt requests & no support badge.
+    await expect(findingItems.nth(2)).toContainText('Unresolved reference:');
+    await expect(findingItems.nth(2)).toContainText('ambiguous_source_ref');
+    await expect(
+      findingItems.nth(2).getByRole('button', { name: /Inspect citation:/ }),
+    ).toHaveCount(1);
+    await expect(page.getByText(FIXTURE_V2_METADATA_SENTINEL)).toHaveCount(0);
+    await expect(
+      page.getByRole('heading', { name: 'Uncited retrievals', exact: true }),
+    ).toBeVisible({ timeout: 15_000 });
+    const evidenceResp = await fetch(
+      `${backendUrl}/api/v1/runs/${encodeURIComponent(runId)}/evidence`,
+      { headers: { Authorization: `Bearer ${account.accessToken}` } },
+    );
+    expect(evidenceResp.status).toBe(200);
+    const evidenceBody = (await evidenceResp.json()) as {
+      items: { evidence_id: string; locator: string; content_sha256: string }[];
+    };
+    const uncitedSection = page.locator('section[aria-labelledby="uncited-retrievals-heading"]');
+    const citedSection = page.locator('section[aria-labelledby="cited-sources-heading"]');
+    const uncitedItem = evidenceBody.items.find((item) => item.locator === 'bytes:0-167');
+    expect(uncitedItem, 'uncited retrieval evidence record (bytes:0-167)').toBeDefined();
+    if (!uncitedItem) throw new Error('uncited retrieval evidence record missing');
+    await expect(uncitedSection).toContainText(uncitedItem.content_sha256);
+    await expect(citedSection).not.toContainText(uncitedItem.content_sha256);
+    await expect(artifactSheet.getByText('Supported', { exact: true })).toHaveCount(0);
+
+    // Zero excerpt requests of any kind before activation.
+    expect(excerptRequests).toHaveLength(0);
+
+    // Keyboard-only walkthrough: open Finding 1 Passage 1, verify locator & text, return focus.
+    const f1Cite1 = findingItems
+      .nth(0)
+      .getByRole('button', { name: /Inspect citation:/ })
+      .nth(0);
+    const f1CiteShared = findingItems
+      .nth(0)
+      .getByRole('button', { name: /Inspect citation:/ })
+      .nth(1);
+    const f2Cite1 = findingItems
+      .nth(1)
+      .getByRole('button', { name: /Inspect citation:/ })
+      .nth(0);
+    await expect(f1Cite1).toBeVisible();
+    await expect(f1CiteShared).toBeVisible();
+    await expect(f2Cite1).toBeVisible();
+
+    await f1Cite1.focus();
+    await page.keyboard.press('Enter');
+    const drawer = artifactSheet.locator('section[aria-label*="Cited passage"]');
+    await expect(drawer).toBeVisible({ timeout: 15_000 });
+    await expect(drawer).toContainText(FIXTURE_V2_PASSAGE_1_QUOTE);
+    const p1Locator = (
+      await drawer.locator('dl.run-evidence-meta dd').nth(0).textContent()
+    )?.trim();
+    expect(p1Locator).toBeTruthy();
+
+    const returnBtn = drawer.getByRole('button', { name: /Return to citation/ });
+    await returnBtn.focus();
+    await page.keyboard.press('Enter');
+    await expect(drawer).toHaveCount(0);
+    await expect(f1Cite1).toBeFocused();
+
+    // Keyboard-only open Finding 2 Passage 2 (distinct locator under the same source).
+    await f2Cite1.focus();
+    await page.keyboard.press('Enter');
+    await expect(drawer).toBeVisible({ timeout: 15_000 });
+    await expect(drawer).toContainText(FIXTURE_V2_PASSAGE_2_QUOTE);
+    const p2Locator = (
+      await drawer.locator('dl.run-evidence-meta dd').nth(0).textContent()
+    )?.trim();
+    expect(p2Locator).toBeTruthy();
+    expect(p2Locator).not.toBe(p1Locator);
+
+    await f1CiteShared.focus();
+    await page.keyboard.press('Enter');
+    await expect(drawer).toContainText(FIXTURE_V2_SHARED_QUOTE);
+    await attachN6Screenshot(page, testInfo, 'n6-before-restart');
+
+    // Record report hash, spans, and model call count before restart.
+    const beforeReport = await fetchRunResearchReport(account.accessToken, runId);
+    expect(beforeReport.content_sha256).toBeTruthy();
+    const beforeSpans = extractVerifiedFindingSpans(beforeReport);
+    const beforeStatus = await fetchDetailedFixtureStatus();
+    expect(beforeStatus.model_call_count).toBeGreaterThan(0);
+    expect(beforeStatus.external_request_count).toBe(0);
+
+    await finishRuntime(runtime, testInfo);
+    await context.clearCookies();
+
+    // Restart API retaining storage without blocking the Node event loop so
+    // pooled keep-alive sockets closed by the old server are drained cleanly.
+    await execFileAsync('bash', [RESTART_COMMAND]);
+    const afterRestartStatus = await fetchDetailedFixtureStatus();
+    expect(afterRestartStatus.model_call_count).toBe(0);
+    expect(afterRestartStatus.external_request_count).toBe(0);
+
+    // Cold browser context: clear client state, sign in again, reopen via history.
+    const coldContext = await browser.newContext({
+      storageState: SIGNED_OUT,
+      recordVideo: { dir: testInfo.outputDir },
+    });
+    const coldPage = await coldContext.newPage();
+    const coldRuntime = observeRuntime(coldPage);
+    const coldExcerptRequests: string[] = [];
+    coldPage.on('request', (req) => {
+      if (req.url().includes('/excerpt')) {
+        coldExcerptRequests.push(req.url());
+      }
+    });
+
+    try {
+      await coldPage.goto('/app/runs');
+      await expect(coldPage).toHaveURL(/\/login$/);
+      const coldLoginResp = await signInThroughUi(
+        coldPage,
+        account.email,
+        account.password,
+      );
+      expect(coldLoginResp.status()).toBe(200);
+      await expect(coldPage).toHaveURL(/\/app\/runs$/, { timeout: 15_000 });
+      const runRow = coldPage.locator('tbody tr', { hasText: runId });
+      await expect(runRow).toBeVisible({ timeout: 15_000 });
+      await runRow.getByRole('link', { name: /Open run/ }).click();
+      await expect(coldPage).toHaveURL(
+        new RegExp(`/app/runs/${encodeURIComponent(runId)}$`),
+        { timeout: 15_000 },
+      );
+
+      const coldSheet = coldPage.locator('article.run-artifact-sheet');
+      await expect(
+        coldSheet.getByText('Verified report findings', { exact: true }),
+      ).toBeVisible({ timeout: 30_000 });
+      const coldFindings = coldSheet.locator('li[data-finding-id]');
+      await expect(coldFindings).toHaveCount(3);
+      await expect(coldFindings.nth(0)).toContainText(FIXTURE_V2_PASSAGE_1_QUOTE);
+      await expect(coldFindings.nth(1)).toContainText(FIXTURE_V2_PASSAGE_2_QUOTE);
+      await expect(coldFindings.nth(2)).toContainText('Unresolved reference:');
+      expect(coldExcerptRequests).toHaveLength(0);
+
+      await coldFindings
+        .nth(0)
+        .getByRole('button', { name: /Inspect citation:/ })
+        .nth(0)
+        .click();
+      const coldDrawer = coldSheet.locator('section[aria-label*="Cited passage"]');
+      await expect(coldDrawer).toContainText(FIXTURE_V2_PASSAGE_1_QUOTE);
+      expect(coldExcerptRequests).toHaveLength(1);
+
+      await coldFindings
+        .nth(1)
+        .getByRole('button', { name: /Inspect citation:/ })
+        .nth(0)
+        .click();
+      await expect(coldDrawer).toContainText(FIXTURE_V2_PASSAGE_2_QUOTE);
+      expect(coldExcerptRequests).toHaveLength(2);
+      await attachN6Screenshot(coldPage, testInfo, 'n6-after-cold-reopen');
+
+      const afterReport = await fetchRunResearchReport(account.accessToken, runId);
+      expect(afterReport.content_sha256).toBe(beforeReport.content_sha256);
+      expect(afterReport.report_view?.display_text).toBe(
+        beforeReport.report_view?.display_text,
+      );
+      const afterSpans = extractVerifiedFindingSpans(afterReport);
+      expect(afterSpans).toEqual(beforeSpans);
+
+      const finalStatus = await fetchDetailedFixtureStatus();
+      expect(finalStatus.model_call_count).toBe(0);
+      expect(finalStatus.external_request_count).toBe(0);
+
+      await testInfo.attach('n6-timing-receipt', {
+        body: JSON.stringify({
+          runId,
+          reportSha256: beforeReport.content_sha256,
+          launchToTerminalMs,
+          modelCallsBeforeRestart: beforeStatus.model_call_count,
+          modelCallsAfterRestart: finalStatus.model_call_count,
+          externalRequestCount: finalStatus.external_request_count,
+        }),
+        contentType: 'application/json',
+      });
+
+      await finishRuntime(coldRuntime, testInfo);
+    } finally {
+      await coldContext.close();
+    }
+  });
+
+  test('@n6-reopen open source purge, expiry, and delayed response after invalidation', async ({
+    context,
+    page,
+  }, testInfo) => {
+    test.setTimeout(240_000);
+    await assertFixtureBackend();
+    const account = await sessionOutsideTrace(context, backendUrl, 'pw_n6_purge');
+    const runId = await launchApiRun(
+      account.accessToken,
+      'Summarize recent literature on sleep and memory for purge and expiry.',
+      'n6-purge',
+    );
+    expect(await waitForRunTerminalStatus(account.accessToken, runId)).toBe('succeeded');
+
+    const report = await fetchRunResearchReport(account.accessToken, runId);
+    const firstEvidenceId = report.report_view?.findings[0]?.citations[0]?.evidence_id ?? '';
+    const sharedEvidenceId =
+      report.report_view?.findings[0]?.citations[1]?.evidence_id ?? '';
+    expect(firstEvidenceId).toBeTruthy();
+    expect(sharedEvidenceId).toBeTruthy();
+
+    const loadRuntime = observeRuntime(page);
+    await page.goto(`/app/runs/${encodeURIComponent(runId)}`);
+    const sheet = page.locator('article.run-artifact-sheet');
+    await expect(
+      sheet.getByText('Verified report findings', { exact: true }),
+    ).toBeVisible({ timeout: 30_000 });
+    await finishRuntime(loadRuntime, testInfo);
+    const findings = sheet.locator('li[data-finding-id]');
+    const cite1 = findings.nth(0).getByRole('button', { name: /Inspect citation:/ }).nth(0);
+    const citeShared = findings
+      .nth(0)
+      .getByRole('button', { name: /Inspect citation:/ })
+      .nth(1);
+    const drawer = sheet.locator('section[aria-label*="Cited passage"]');
+
+    // 1. Delay a real citation-handle response on the server past invalidation (close) and assert it cannot restore text.
+    const delayedRuntime = observeRuntime(page);
+    const armResp = await fetch(`${backendUrl}/_e2e/excerpt-delay/arm`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ run_id: runId, evidence_id: firstEvidenceId }),
+    });
+    expect(armResp.status).toBe(200);
+
+    try {
+      await cite1.click();
+      await expect(drawer).toBeVisible({ timeout: 15_000 });
+
+      const waitResp = await fetch(`${backendUrl}/_e2e/excerpt-delay/wait`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          run_id: runId,
+          evidence_id: firstEvidenceId,
+          timeout_s: 10,
+        }),
+      });
+      expect(waitResp.status).toBe(200);
+      expect(((await waitResp.json()) as { held: boolean }).held).toBe(true);
+
+      await drawer.getByRole('button', { name: /Close/ }).click();
+      await expect(drawer).toHaveCount(0);
+    } finally {
+      const releaseResp = await fetch(`${backendUrl}/_e2e/excerpt-delay/release`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ run_id: runId, evidence_id: firstEvidenceId }),
+      });
+      expect(releaseResp.status).toBe(200);
+    }
+
+    await expect(drawer).toHaveCount(0);
+    delayedRuntime.stop();
+    expect(delayedRuntime.nonExpectedHttpConsoleErrors()).toEqual([]);
+    expect(delayedRuntime.evidence.pageErrors).toEqual([]);
+    expect(delayedRuntime.evidence.unexpectedHttpFailures).toEqual([]);
+    expect(delayedRuntime.evidence.requestFailures.length).toBeLessThanOrEqual(1);
+    for (const failure of delayedRuntime.evidence.requestFailures) {
+      expect(failure).toContain(
+        `/api/v1/runs/${encodeURIComponent(runId)}/evidence/${encodeURIComponent(firstEvidenceId)}/excerpt`,
+      );
+      expect(failure).toContain('net::ERR_ABORTED');
+    }
+
+    const runtime = observeRuntime(page);
+
+    // 2. Observed purge: open citation, invalidate the actual snapshot on backend,
+    // and verify the open drawer clears via metadata polling without navigation or reload.
+    await cite1.click();
+    await expect(drawer).toContainText(FIXTURE_V2_PASSAGE_1_QUOTE);
+    const purge1 = await fetch(`${backendUrl}/_e2e/purge-evidence`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        run_id: runId,
+        evidence_id: firstEvidenceId,
+        organization_id: account.organizationId,
+        mark_upload_purged: true,
+      }),
+    });
+    expect(purge1.status).toBe(200);
+    expect(((await purge1.json()) as { removed_file: boolean }).removed_file).toBe(true);
+    await expect(drawer).not.toContainText(FIXTURE_V2_PASSAGE_1_QUOTE, {
+      timeout: 15_000,
+    });
+    await expect(drawer.locator('blockquote.run-evidence-excerpt')).toHaveCount(0);
+    await expect(drawer).toContainText('Source was purged or is no longer available.');
+
+    // 2b. Unavailable after reopen: reload and re-activate the purged citation.
+    await page.reload();
+    await expect(
+      sheet.getByText('Verified report findings', { exact: true }),
+    ).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByText('(reported as "source_purged")')).toBeVisible({
+      timeout: 15_000,
+    });
+    await findings.nth(0).getByRole('button', { name: /Inspect citation:/ }).nth(0).click();
+    await expect(drawer).toBeVisible({ timeout: 15_000 });
+    await expect(drawer).not.toContainText(FIXTURE_V2_PASSAGE_1_QUOTE);
+    await expect(drawer.locator('blockquote.run-evidence-excerpt')).toHaveCount(0);
+    await expect(drawer).toContainText('Source was purged or is no longer available.');
+
+    // 3. Real 30s expiry after deletion elsewhere, then fresh activation fails unavailable.
+    await citeShared.click();
+    await expect(drawer).toContainText(FIXTURE_V2_SHARED_QUOTE);
+    const purgeShared = await fetch(`${backendUrl}/_e2e/purge-evidence`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        run_id: runId,
+        evidence_id: sharedEvidenceId,
+        organization_id: account.organizationId,
+        mark_upload_purged: false,
+      }),
+    });
+    expect(purgeShared.status).toBe(200);
+    expect(((await purgeShared.json()) as { removed_file: boolean }).removed_file).toBe(
+      true,
+    );
+    await expect(drawer).not.toContainText(FIXTURE_V2_SHARED_QUOTE, {
+      timeout: 35_000,
+    });
+    await expect(drawer).toContainText(/expired|re-open|reopen/i);
+
+    await citeShared.click();
+    await expect(drawer).not.toContainText(FIXTURE_V2_SHARED_QUOTE);
+    await expect(drawer.locator('blockquote.run-evidence-excerpt')).toHaveCount(0);
+    await expect(drawer).toContainText(
+      'The cited passage could not be verified or is no longer available.',
+    );
+
+    const statusAfter = await fetchDetailedFixtureStatus();
+    expect(statusAfter.external_request_count).toBe(0);
+    await finishRuntime(runtime, testInfo);
+  });
+
+  test('@n6-reopen contradictory, insufficient evidence, and provider failure cases', async ({
+    context,
+    page,
+  }, testInfo) => {
+    test.setTimeout(240_000);
+    await assertFixtureBackend();
+    const account = await sessionOutsideTrace(context, backendUrl, 'pw_n6_cases');
+
+    const contraRunId = await launchApiRun(
+      account.accessToken,
+      'Summarize recent literature on sleep and memory [fixture:contradictory]',
+      'n6-contra',
+    );
+    const insuffRunId = await launchApiRun(
+      account.accessToken,
+      'Summarize recent literature on sleep and memory [fixture:insufficient]',
+      'n6-insuff',
+    );
+    const failRunId = await launchApiRun(
+      account.accessToken,
+      'Summarize recent literature on sleep and memory [fixture:provider-failure]',
+      'n6-fail',
+    );
+
+    expect(await waitForRunTerminalStatus(account.accessToken, contraRunId)).toBe('succeeded');
+    expect(await waitForRunTerminalStatus(account.accessToken, insuffRunId)).toBe('failed');
+    expect(await waitForRunTerminalStatus(account.accessToken, failRunId)).toBe('failed');
+
+    const runtime = observeRuntime(page);
+
+    const waitForRunGet = (path: string) =>
+      page.waitForResponse(
+        (response) =>
+          response.request().method() === 'GET' &&
+          new URL(response.url()).pathname === path,
+      );
+
+    const visitSettledRun = async (runId: string): Promise<void> => {
+      const encodedId = encodeURIComponent(runId);
+      const artifactsPath = `/api/v1/runs/${encodedId}/artifacts`;
+      const evidencePath = `/api/v1/runs/${encodedId}/evidence`;
+      const [artifactsResponse, evidenceResponse] = await Promise.all([
+        waitForRunGet(artifactsPath),
+        waitForRunGet(evidencePath),
+        page.goto(`/app/runs/${encodedId}`),
+      ]);
+      expect(artifactsResponse.status(), `GET ${artifactsPath}`).toBe(200);
+      expect(evidenceResponse.status(), `GET ${evidencePath}`).toBe(200);
+      await expect(page.getByText('Loading artifacts', { exact: true })).toHaveCount(0);
+      await expect(page.getByText('Loading evidence', { exact: true })).toHaveCount(0);
+    };
+
+    const assertFailedRunClosed = async (runId: string): Promise<void> => {
+      await visitSettledRun(runId);
+      await expect(page.getByText('Failed', { exact: true }).first()).toBeVisible({
+        timeout: 30_000,
+      });
+      await expect(page.locator('li[data-finding-id]')).toHaveCount(0);
+      await expect(page.getByText('Supported', { exact: true })).toHaveCount(0);
+    };
+
+    // 1. Contradictory passage: inspectable excerpt shows contradiction, zero false Supported badges.
+    await visitSettledRun(contraRunId);
+    const sheet = page.locator('article.run-artifact-sheet');
+    await expect(
+      sheet.getByText('Verified report findings', { exact: true }),
+    ).toBeVisible({ timeout: 30_000 });
+    await expect(sheet.getByText('Supported', { exact: true })).toHaveCount(0);
+    await sheet.getByRole('button', { name: /Inspect citation:/ }).first().click();
+    await expect(sheet.locator('section[aria-label*="Cited passage"]')).toContainText(
+      FIXTURE_V2_CONTRADICTION_QUOTE,
+    );
+
+    // 2. Insufficient evidence: fails closed with zero fabricated findings and zero Supported badges.
+    await assertFailedRunClosed(insuffRunId);
+
+    // 3. Provider failure: failed status, zero fabricated findings or Supported badges.
+    await assertFailedRunClosed(failRunId);
+
+    const statusAfter = await fetchDetailedFixtureStatus();
+    expect(statusAfter.external_request_count).toBe(0);
+    await finishRuntime(runtime, testInfo);
+  });
+
+  test('@n6-legacy-late manifest-backed late assessment updates after deferred evaluation', async ({
+    context,
+    page,
+  }, testInfo) => {
+    test.setTimeout(180_000);
+    await assertFixtureBackend();
+    const status = await fetchDetailedFixtureStatus();
+    expect(status.research_report_v2_enabled).toBe(false);
+    expect(status.claim_support_fixture_manifest_set).toBe(true);
+    expect(status.claim_support_fixture_manifest_sha256_set).toBe(true);
+
+    const account = await sessionOutsideTrace(context, backendUrl, 'pw_n6_late');
+    const runId = await launchApiRun(
+      account.accessToken,
+      'Summarize recent literature on sleep and memory [fixture:late-assessment]',
+      'n6-late',
+    );
+    expect(await waitForRunTerminalStatus(account.accessToken, runId)).toBe('succeeded');
+
+    const runtime = observeRuntime(page);
+    await page.goto(`/app/runs/${encodeURIComponent(runId)}`);
+    const artifactSheet = page.locator('article.run-artifact-sheet');
+    await expect(artifactSheet).toBeVisible({ timeout: 30_000 });
+    await expect(artifactSheet).toContainText(FIXTURE_ARTIFACT_QUOTE);
+
+    const beforeEvalsResp = await fetch(
+      `${backendUrl}/api/v1/runs/${encodeURIComponent(runId)}/evaluations`,
+      { headers: { Authorization: `Bearer ${account.accessToken}` } },
+    );
+    expect(beforeEvalsResp.status).toBe(200);
+    const beforeEvals = (await beforeEvalsResp.json()) as {
+      items: { evaluator_id: string; status: string }[];
+    };
+    expect(
+      beforeEvals.items.filter((item) => item.evaluator_id === 'fixture.claim_support'),
+    ).toHaveLength(0);
+
+    const evalSection = page.locator('section[aria-labelledby="run-evaluation-heading"]');
+    await expect(evalSection).toContainText(
+      'No evaluation verdict has been recorded for this dimension yet.',
+    );
+    await expect(evalSection).toContainText(/not attempted/i);
+    await expect(evalSection).not.toContainText(/passed/i);
+    await expect(artifactSheet.getByText('Supported', { exact: true })).toHaveCount(0);
+
+    // Trigger delayed assessment on backend and verify it appears cleanly on reload.
+    const triggerResp = await fetch(`${backendUrl}/_e2e/evaluate-run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        run_id: runId,
+        organization_id: account.organizationId,
+      }),
+    });
+    expect(triggerResp.status).toBe(200);
+    const triggerBody = (await triggerResp.json()) as { written: number };
+    expect(triggerBody.written).toBeGreaterThanOrEqual(1);
+
+    await page.reload();
+    await expect(
+      evalSection.getByRole('heading', { name: /fixture\.claim_support/ }),
+    ).toBeVisible({ timeout: 30_000 });
+    await expect(evalSection).toContainText(/passed/i);
+    await expect(
+      artifactSheet.getByText('Supported', { exact: true }).first(),
+    ).toBeVisible({ timeout: 30_000 });
+
+    const statusAfter = await fetchDetailedFixtureStatus();
+    expect(statusAfter.external_request_count).toBe(0);
+    await finishRuntime(runtime, testInfo);
   });
 });

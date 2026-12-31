@@ -127,6 +127,7 @@ from src.models.db.research_project import (  # noqa: E402
     ResearchProject,
 )
 from src.models.db.research_result import ResearchResult  # noqa: E402
+from src.models.db.run_config_snapshot import AgentRunConfigSnapshot  # noqa: E402
 from src.models.db.run_lifecycle import AgentRun, AgentTaskAttempt  # noqa: E402
 from src.models.db.session import tenant_session  # noqa: E402
 from src.models.db.tool_invocation import AgentToolInvocation  # noqa: E402
@@ -413,6 +414,7 @@ async def _run_offline_dry_check(max_citations: int) -> dict[str, Any]:
             Base.metadata.create_all,
             tables=[
                 AgentRun.__table__,
+                Base.metadata.tables[AgentRunConfigSnapshot.__tablename__],
                 AgentArtifact.__table__,
                 AgentToolInvocation.__table__,
                 AgentEvidence.__table__,

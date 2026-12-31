@@ -1475,7 +1475,7 @@ async def test_absent_and_corrupt_source_fail_closed(
             artifact_id="qual-corrupt-report",
             run_id="qual-corrupt-run",
             kind="research_report",
-            media_type="application/json",
+            media_type="text/plain",
             storage_uri="inline://qual-corrupt-report",
             content_sha256=hashlib.sha256(report_text.encode("utf-8")).hexdigest(),
             status=ArtifactStatus.FINAL,

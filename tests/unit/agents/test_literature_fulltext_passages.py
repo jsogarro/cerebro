@@ -8,7 +8,7 @@ import re
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 from unittest.mock import AsyncMock
 
 import pytest
@@ -26,6 +26,7 @@ from src.agents.models import AgentTask
 from src.agents.tools.durable_audit import SessionToolAuditStore
 from src.agents.tools.mediation import ToolCallIdentity, build_tool_boundary
 from src.core.acquisition.fetch_tool import FetchedSource, SourceFetchInput
+from src.core.acquisition.passages import ReadPassage
 from src.core.acquisition.resolution import resolve
 from src.core.acquisition.search_evidence import SearchEvidenceRecorder
 from src.core.acquisition.snapshots import FilesystemSnapshotStore
@@ -1117,3 +1118,785 @@ async def test_rerender_adaptive_window_uses_reduced_budget_and_tightens_on_dens
     assert _dense_reference_token_count(
         rerendered.rendered_block
     ) <= _dense_reference_token_count(entry.rendered_block)
+
+
+class _StaticPassageReader(Protocol):
+    async def __call__(
+        self,
+        _evidence_id: str,
+        *,
+        identity: ToolCallIdentity,
+        max_chars: int,
+        overlap_chars: int,
+    ) -> list[ReadPassage]: ...
+
+
+def _make_static_passage_reader(body_text: str) -> _StaticPassageReader:
+    from src.core.acquisition.passages import passage_windows
+    from src.core.acquisition.resolution import locate
+    from src.core.contracts.redaction import snapshot_digest
+
+    raw_bytes = body_text.encode("utf-8")
+
+    async def _reader(
+        _evidence_id: str,
+        *,
+        identity: ToolCallIdentity,
+        max_chars: int,
+        overlap_chars: int,
+    ) -> list[ReadPassage]:
+        del identity
+        wins = passage_windows(
+            body_text, max_chars=max_chars, overlap_chars=overlap_chars
+        )
+        out: list[ReadPassage] = []
+        for win in wins:
+            sb = len(body_text[: win.start].encode("utf-8"))
+            eb = len(body_text[: win.end].encode("utf-8"))
+            out.append(
+                ReadPassage(
+                    locator=locate("bytes", sb, eb),
+                    passage_sha256=snapshot_digest(raw_bytes[sb:eb]),
+                    text=win.text,
+                    page=win.page,
+                )
+            )
+        return out
+
+    return _reader
+
+
+@pytest.mark.asyncio
+async def test_apply_full_text_passages_v2_counts_uploads_and_abstract_labels_without_persisting_upload_text() -> (
+    None
+):
+    from types import SimpleNamespace
+
+    from src.core.acquisition.search_result import (
+        render_selection_sources_v2,
+        select_bounded_sources,
+    )
+    from src.services.prompts.agent_prompts import (
+        REPORT_VERSION_CONTEXT_KEY,
+        REPORT_VERSION_V2,
+    )
+
+    upload_sentinel = "CONFIDENTIAL_UPLOAD_PASSAGE_BODY_9911"
+    upload_text = (
+        f"{upload_sentinel} "
+        + "Private laboratory protocol measurements for cryogenic catalyst yield. " * 12
+    )
+    upload_ev = "evidence-" + "11112222" * 5
+    ft_search_ev = "evidence-" + "33334444" * 5
+    abs_search_ev = "evidence-" + "55556666" * 5
+    ft_ev = "evidence-" + "77778888" * 5
+
+    sources = [
+        {
+            "id": "2406.00801",
+            "source": "arxiv",
+            "title": "Cryogenic Catalyst Fulltext Study",
+            "abstract": (
+                "We evaluate cryogenic catalyst efficiency across thermal cycles and "
+                "report reproducible yield benchmarks under controlled pressure."
+            ),
+            "url": "https://arxiv.org/abs/2406.00801",
+            "year": 2024,
+            "authors": ["A. Researcher"],
+        },
+        {
+            "title": "Internal Cryogenic Catalyst Protocol",
+            "retrieved_from": "library_upload",
+            "evidence_id": upload_ev,
+            "document_id": "doc-upload-1",
+            "locator": "chars:0-900",
+            "passage_sha256": hashlib.sha256(upload_text.encode("utf-8")).hexdigest(),
+            "library_score": 0.95,
+        },
+        {
+            "id": "2406.00802",
+            "source": "arxiv",
+            "title": "Secondary Cryogenic Catalyst Abstract",
+            "abstract": (
+                "An abstract-only study of cryogenic catalyst degradation rates over "
+                "extended laboratory operation without full text retrieval."
+            ),
+            "url": "https://arxiv.org/abs/2406.00802",
+            "year": 2024,
+            "authors": ["B. Scientist"],
+        },
+    ]
+    upload_texts = {upload_ev: upload_text}
+    selection = select_bounded_sources(
+        sources,
+        query="cryogenic catalyst yield",
+        evidence_budget_tokens=10_000,
+        instruction_tokens=250,
+        source_evidence={
+            "recorded": [ft_search_ev, upload_ev, abs_search_ev],
+            "sources": [
+                {"index": 0, "disposition": "recorded", "evidence_id": ft_search_ev},
+                {"index": 1, "disposition": "recorded", "evidence_id": upload_ev},
+                {"index": 2, "disposition": "recorded", "evidence_id": abs_search_ev},
+            ],
+        },
+        upload_texts=upload_texts,
+        include_passage_tokens=True,
+    )
+    assert any(e.is_upload for e in selection.prompt_entries)
+
+    ft_idx = next(
+        idx
+        for idx, entry in enumerate(selection.prompt_entries)
+        if not entry.is_upload and entry.evidence_id == ft_search_ev
+    )
+    full_text = [
+        (
+            {"status": "acquired", "evidence_id": ft_ev}
+            if idx == ft_idx
+            else {"status": "skipped"}
+        )
+        for idx in range(len(selection.prompt_entries))
+    ]
+
+    agent = LiteratureReviewAgent()
+    agent.mcp_integration = SimpleNamespace(
+        read_evidence_passages=_make_static_passage_reader(
+            "Cryogenic catalyst yield reached 94.2 percent at 77K in reactor runs."
+        )
+    )
+    task = AgentTask(
+        id="t-v2-upload",
+        agent_type="literature_review",
+        input_data={"query": "cryogenic catalyst yield"},
+        context={REPORT_VERSION_CONTEXT_KEY: REPORT_VERSION_V2},
+    )
+
+    updated = await agent._apply_full_text_passages(
+        selection,
+        full_text,
+        "cryogenic catalyst yield",
+        task,
+        upload_texts=upload_texts,
+    )
+
+    assert updated.diagnostics.fulltext_sources == 1
+    assert updated.rendered_sources == ""
+    assert upload_sentinel not in updated.rendered_sources
+    for entry in updated.prompt_entries:
+        if entry.is_upload:
+            assert entry.rendered_block == ""
+            assert upload_sentinel not in entry.rendered_block
+
+    expected_rendered, _ = render_selection_sources_v2(
+        updated, upload_texts=upload_texts
+    )
+    assert upload_sentinel in expected_rendered
+    expected_tokens = estimate_prompt_tokens(expected_rendered)
+    assert updated.diagnostics.evidence_tokens_used == expected_tokens
+    assert updated.diagnostics.prompt_tokens_estimated == 250 + expected_tokens
+
+    naive_stored_tokens = estimate_prompt_tokens(
+        "\n\n".join(e.rendered_block for e in updated.prompt_entries)
+    )
+    assert updated.diagnostics.evidence_tokens_used > naive_stored_tokens
+
+
+@pytest.mark.asyncio
+async def test_apply_full_text_passages_v2_counts_passage_ref_labels_for_remaining_abstracts() -> (
+    None
+):
+    from types import SimpleNamespace
+
+    from src.core.acquisition.search_result import (
+        render_selection_sources_v2,
+        select_bounded_sources,
+    )
+    from src.services.prompts.agent_prompts import (
+        REPORT_VERSION_CONTEXT_KEY,
+        REPORT_VERSION_V2,
+    )
+
+    ft_search_ev = "evidence-" + "aaaa1111" * 5
+    abs_search_ev_1 = "evidence-" + "bbbb2222" * 5
+    abs_search_ev_2 = "evidence-" + "cccc3333" * 5
+    ft_ev = "evidence-" + "dddd4444" * 5
+
+    sources = [
+        {
+            "id": "2406.00811",
+            "source": "arxiv",
+            "title": "Primary Fulltext Paper",
+            "abstract": (
+                "Primary paper studying retrieval precision across academic corpora "
+                "with detailed experimental ablation results."
+            ),
+            "url": "https://arxiv.org/abs/2406.00811",
+            "year": 2024,
+            "authors": ["A. One"],
+        },
+        {
+            "id": "2406.00812",
+            "source": "arxiv",
+            "title": "Remaining Abstract Paper One",
+            "abstract": (
+                "Abstract-only evaluation of retrieval precision in biomedical literature."
+            ),
+            "url": "https://arxiv.org/abs/2406.00812",
+            "year": 2024,
+            "authors": ["B. Two"],
+        },
+        {
+            "id": "2406.00813",
+            "source": "arxiv",
+            "title": "Remaining Abstract Paper Two",
+            "abstract": (
+                "Abstract-only comparison of citation grounding and retrieval recall."
+            ),
+            "url": "https://arxiv.org/abs/2406.00813",
+            "year": 2024,
+            "authors": ["C. Three"],
+        },
+    ]
+    selection = select_bounded_sources(
+        sources,
+        query="retrieval precision",
+        evidence_budget_tokens=10_000,
+        instruction_tokens=300,
+        source_evidence={
+            "recorded": [ft_search_ev, abs_search_ev_1, abs_search_ev_2],
+            "sources": [
+                {"index": 0, "disposition": "recorded", "evidence_id": ft_search_ev},
+                {"index": 1, "disposition": "recorded", "evidence_id": abs_search_ev_1},
+                {"index": 2, "disposition": "recorded", "evidence_id": abs_search_ev_2},
+            ],
+        },
+        include_passage_tokens=True,
+    )
+
+    ft_idx = next(
+        idx
+        for idx, entry in enumerate(selection.prompt_entries)
+        if entry.evidence_id == ft_search_ev
+    )
+    full_text = [
+        (
+            {"status": "acquired", "evidence_id": ft_ev}
+            if idx == ft_idx
+            else {"status": "failed"}
+        )
+        for idx in range(len(selection.prompt_entries))
+    ]
+
+    agent = LiteratureReviewAgent()
+    agent.mcp_integration = SimpleNamespace(
+        read_evidence_passages=_make_static_passage_reader(
+            "Retrieval precision improved from 0.72 to 0.89 on the benchmark suite."
+        )
+    )
+    task = AgentTask(
+        id="t-v2-abs",
+        agent_type="literature_review",
+        input_data={"query": "retrieval precision"},
+        context={REPORT_VERSION_CONTEXT_KEY: REPORT_VERSION_V2},
+    )
+
+    updated = await agent._apply_full_text_passages(
+        selection,
+        full_text,
+        "retrieval precision",
+        task,
+    )
+
+    expected_rendered, _ = render_selection_sources_v2(updated)
+    expected_tokens = estimate_prompt_tokens(expected_rendered)
+    stored_tokens = estimate_prompt_tokens(
+        "\n\n".join(e.rendered_block for e in updated.prompt_entries)
+    )
+    assert expected_tokens > stored_tokens
+    assert updated.diagnostics.evidence_tokens_used == expected_tokens
+    assert updated.diagnostics.prompt_tokens_estimated == 300 + expected_tokens
+
+
+@pytest.mark.asyncio
+async def test_apply_full_text_passages_v1_preserves_behavior_and_counts_uploads_without_persisting() -> (
+    None
+):
+    from types import SimpleNamespace
+
+    from src.core.acquisition.search_result import (
+        render_selection_sources,
+        select_bounded_sources,
+    )
+
+    ft_search_ev = "evidence-" + "eeee5555" * 5
+    abs_search_ev = "evidence-" + "ffff6666" * 5
+    ft_ev = "evidence-" + "12345678" * 5
+    upload_ev = "evidence-" + "87654321" * 5
+    upload_sentinel = "V1_UPLOAD_SECRET_BODY_4455"
+    upload_text = (
+        f"{upload_sentinel} "
+        + "Supplemental v1 uploaded measurement data for catalytic stability. " * 10
+    )
+
+    base_sources = [
+        {
+            "id": "2406.00821",
+            "source": "arxiv",
+            "title": "V1 Fulltext Paper",
+            "abstract": (
+                "Catalytic stability tested across ten thermal cycles with detailed "
+                "performance measurements in the full manuscript."
+            ),
+            "url": "https://arxiv.org/abs/2406.00821",
+            "year": 2024,
+            "authors": ["A. Vone"],
+        },
+        {
+            "id": "2406.00822",
+            "source": "arxiv",
+            "title": "V1 Abstract Paper",
+            "abstract": "Abstract-only note on catalytic stability trends.",
+            "url": "https://arxiv.org/abs/2406.00822",
+            "year": 2024,
+            "authors": ["B. Vone"],
+        },
+    ]
+
+    agent = LiteratureReviewAgent()
+    agent.mcp_integration = SimpleNamespace(
+        read_evidence_passages=_make_static_passage_reader(
+            "Catalytic stability remained above 91 percent across ten cycles."
+        )
+    )
+    task = AgentTask(
+        id="t-v1",
+        agent_type="literature_review",
+        input_data={"query": "catalytic stability"},
+    )
+
+    # Case 1: v1 without uploads keeps exact rendered_sources and token count.
+    sel_no_upload = select_bounded_sources(
+        base_sources,
+        query="catalytic stability",
+        evidence_budget_tokens=10_000,
+        instruction_tokens=200,
+        source_evidence={
+            "recorded": [ft_search_ev, abs_search_ev],
+            "sources": [
+                {"index": 0, "disposition": "recorded", "evidence_id": ft_search_ev},
+                {"index": 1, "disposition": "recorded", "evidence_id": abs_search_ev},
+            ],
+        },
+    )
+    ft_idx_1 = next(
+        idx
+        for idx, e in enumerate(sel_no_upload.prompt_entries)
+        if e.evidence_id == ft_search_ev
+    )
+    updated_no_upload = await agent._apply_full_text_passages(
+        sel_no_upload,
+        [
+            (
+                {"status": "acquired", "evidence_id": ft_ev}
+                if idx == ft_idx_1
+                else {"status": "failed"}
+            )
+            for idx in range(len(sel_no_upload.prompt_entries))
+        ],
+        "catalytic stability",
+        task,
+    )
+    expected_v1_rendered = "\n\n".join(
+        e.rendered_block for e in updated_no_upload.prompt_entries
+    )
+    assert "PassageRef:" not in expected_v1_rendered
+    assert updated_no_upload.rendered_sources == expected_v1_rendered
+    assert updated_no_upload.diagnostics.evidence_tokens_used == estimate_prompt_tokens(
+        expected_v1_rendered
+    )
+
+    # Case 2: v1 with upload counts upload text without persisting it.
+    upload_texts = {upload_ev: upload_text}
+    sel_with_upload = select_bounded_sources(
+        [
+            *base_sources,
+            {
+                "title": "V1 Uploaded Protocol",
+                "retrieved_from": "library_upload",
+                "evidence_id": upload_ev,
+                "document_id": "doc-v1-up",
+                "locator": "chars:0-800",
+                "passage_sha256": hashlib.sha256(
+                    upload_text.encode("utf-8")
+                ).hexdigest(),
+                "library_score": 0.9,
+            },
+        ],
+        query="catalytic stability",
+        evidence_budget_tokens=10_000,
+        instruction_tokens=200,
+        source_evidence={
+            "recorded": [ft_search_ev, abs_search_ev, upload_ev],
+            "sources": [
+                {"index": 0, "disposition": "recorded", "evidence_id": ft_search_ev},
+                {"index": 1, "disposition": "recorded", "evidence_id": abs_search_ev},
+                {"index": 2, "disposition": "recorded", "evidence_id": upload_ev},
+            ],
+        },
+        upload_texts=upload_texts,
+    )
+    assert any(e.is_upload for e in sel_with_upload.prompt_entries)
+    ft_idx_2 = next(
+        idx
+        for idx, e in enumerate(sel_with_upload.prompt_entries)
+        if not e.is_upload and e.evidence_id == ft_search_ev
+    )
+    updated_with_upload = await agent._apply_full_text_passages(
+        sel_with_upload,
+        [
+            (
+                {"status": "acquired", "evidence_id": ft_ev}
+                if idx == ft_idx_2
+                else {"status": "failed"}
+            )
+            for idx in range(len(sel_with_upload.prompt_entries))
+        ],
+        "catalytic stability",
+        task,
+        upload_texts=upload_texts,
+    )
+    assert updated_with_upload.rendered_sources == ""
+    assert upload_sentinel not in updated_with_upload.rendered_sources
+    expected_v1_upload_rendered = render_selection_sources(
+        updated_with_upload, upload_texts=upload_texts
+    )
+    assert upload_sentinel in expected_v1_upload_rendered
+    assert (
+        updated_with_upload.diagnostics.evidence_tokens_used
+        == estimate_prompt_tokens(expected_v1_upload_rendered)
+    )
+    assert (
+        updated_with_upload.diagnostics.prompt_tokens_estimated
+        == 200 + updated_with_upload.diagnostics.evidence_tokens_used
+    )
+
+
+def _build_recheck_upload_source(
+    doc_id: str,
+    evidence_id: str,
+    title: str,
+    excerpt: str,
+) -> dict[str, Any]:
+    return {
+        "title": title,
+        "retrieved_from": "library_upload",
+        "evidence_id": evidence_id,
+        "document_id": doc_id,
+        "locator": "chars:0-800",
+        "passage_sha256": hashlib.sha256(excerpt.encode("utf-8")).hexdigest(),
+        "library_score": 0.9,
+    }
+
+
+def _build_recheck_abstract_source(arxiv_id: str, title: str) -> dict[str, Any]:
+    return {
+        "id": arxiv_id,
+        "source": "arxiv",
+        "title": title,
+        "abstract": (
+            "Abstract-only evaluation of retrieval precision and citation grounding "
+            "across benchmark scientific corpora."
+        ),
+        "url": f"https://arxiv.org/abs/{arxiv_id}",
+        "year": 2024,
+        "authors": ["A. Researcher"],
+    }
+
+
+@pytest.mark.asyncio
+async def test_recheck_live_uploads_v2_disappearing_last_upload_counts_v2_abstract_labels_and_instruction_overhead() -> (
+    None
+):
+    import uuid
+    from types import SimpleNamespace
+
+    from src.agents.tools.mediation import ToolCallIdentity
+    from src.core.acquisition.search_result import (
+        render_selection_sources_v2,
+        select_bounded_sources,
+    )
+    from src.services.prompts.agent_prompts import (
+        REPORT_VERSION_CONTEXT_KEY,
+        REPORT_VERSION_V2,
+    )
+
+    doc_id = str(uuid.uuid4())
+    upload_ev = "evidence-" + "1111aaaa" * 5
+    abs_ev_1 = "evidence-" + "2222bbbb" * 5
+    abs_ev_2 = "evidence-" + "3333cccc" * 5
+    upload_sentinel = "CONFIDENTIAL_UPLOAD_DISAPPEARING_V2_9911"
+    upload_texts = {upload_ev: upload_sentinel}
+
+    agent = LiteratureReviewAgent()
+
+    async def _live_none(_doc_ids: list[uuid.UUID], *, identity: Any) -> set[uuid.UUID]:
+        del _doc_ids, identity
+        return set()
+
+    agent.mcp_integration = SimpleNamespace(live_document_ids=_live_none)
+    task = AgentTask(
+        id="t-recheck-v2-last",
+        agent_type="literature_review",
+        input_data={"query": "retrieval precision"},
+        context={REPORT_VERSION_CONTEXT_KEY: REPORT_VERSION_V2},
+    )
+    _, _, initial_instruction_tokens, _, _ = agent._resolve_evidence_budget(
+        task.input_data,
+        task,
+        has_upload_candidates=True,
+        report_version=REPORT_VERSION_V2,
+    )
+    _, _, no_upload_instruction_tokens, _, _ = agent._resolve_evidence_budget(
+        task.input_data,
+        task,
+        has_upload_candidates=False,
+        report_version=REPORT_VERSION_V2,
+    )
+    assert initial_instruction_tokens != no_upload_instruction_tokens
+
+    selection = select_bounded_sources(
+        [
+            _build_recheck_upload_source(
+                doc_id, upload_ev, "Vanishing Upload", upload_sentinel
+            ),
+            _build_recheck_abstract_source("2406.10001", "Surviving Abstract One"),
+            _build_recheck_abstract_source("2406.10002", "Surviving Abstract Two"),
+        ],
+        query="retrieval precision",
+        evidence_budget_tokens=10_000,
+        instruction_tokens=initial_instruction_tokens,
+        source_evidence={
+            "recorded": [upload_ev, abs_ev_1, abs_ev_2],
+            "sources": [
+                {"index": 0, "disposition": "recorded", "evidence_id": upload_ev},
+                {"index": 1, "disposition": "recorded", "evidence_id": abs_ev_1},
+                {"index": 2, "disposition": "recorded", "evidence_id": abs_ev_2},
+            ],
+        },
+        upload_texts=upload_texts,
+        include_passage_tokens=True,
+    )
+
+    updated = await agent._recheck_live_uploads(
+        selection,
+        upload_texts,
+        call_identity=ToolCallIdentity.from_agent_task(task),
+        task=task,
+    )
+
+    assert len(updated.prompt_entries) == 2
+    assert not any(entry.is_upload for entry in updated.prompt_entries)
+    assert upload_ev not in upload_texts
+    assert upload_sentinel not in updated.rendered_sources
+
+    expected_rendered, _ = render_selection_sources_v2(
+        updated, upload_texts=upload_texts
+    )
+    expected_tokens = estimate_prompt_tokens(expected_rendered)
+    stored_tokens = estimate_prompt_tokens(
+        "\n\n".join(e.rendered_block for e in updated.prompt_entries)
+    )
+    assert expected_tokens > stored_tokens
+    assert updated.diagnostics.evidence_tokens_used == expected_tokens
+    assert updated.diagnostics.instruction_tokens == no_upload_instruction_tokens
+    assert (
+        updated.diagnostics.prompt_tokens_estimated
+        == no_upload_instruction_tokens + expected_tokens
+    )
+
+
+@pytest.mark.asyncio
+async def test_recheck_live_uploads_v2_partial_deletion_keeps_v2_tokens_without_persisting_plaintext() -> (
+    None
+):
+    import uuid
+    from types import SimpleNamespace
+
+    from src.agents.tools.mediation import ToolCallIdentity
+    from src.core.acquisition.search_result import (
+        render_selection_sources,
+        render_selection_sources_v2,
+        select_bounded_sources,
+    )
+    from src.services.prompts.agent_prompts import (
+        REPORT_VERSION_CONTEXT_KEY,
+        REPORT_VERSION_V2,
+    )
+
+    dropped_doc = uuid.uuid4()
+    surviving_doc = uuid.uuid4()
+    dropped_ev = "evidence-" + "4444dddd" * 5
+    surviving_ev = "evidence-" + "5555eeee" * 5
+    abs_ev = "evidence-" + "6666ffff" * 5
+    dropped_sentinel = "CONFIDENTIAL_DROPPED_UPLOAD_V2_1111"
+    surviving_sentinel = "CONFIDENTIAL_SURVIVING_UPLOAD_V2_2222"
+    upload_texts = {
+        dropped_ev: dropped_sentinel,
+        surviving_ev: surviving_sentinel,
+    }
+
+    agent = LiteratureReviewAgent()
+
+    async def _live_one(_doc_ids: list[uuid.UUID], *, identity: Any) -> set[uuid.UUID]:
+        del _doc_ids, identity
+        return {surviving_doc}
+
+    agent.mcp_integration = SimpleNamespace(live_document_ids=_live_one)
+    task = AgentTask(
+        id="t-recheck-v2-partial",
+        agent_type="literature_review",
+        input_data={"query": "retrieval precision"},
+        context={REPORT_VERSION_CONTEXT_KEY: REPORT_VERSION_V2},
+    )
+    _, _, initial_instruction_tokens, _, _ = agent._resolve_evidence_budget(
+        task.input_data,
+        task,
+        has_upload_candidates=True,
+        report_version=REPORT_VERSION_V2,
+    )
+
+    selection = select_bounded_sources(
+        [
+            _build_recheck_upload_source(
+                str(dropped_doc), dropped_ev, "Dropped Upload", dropped_sentinel
+            ),
+            _build_recheck_upload_source(
+                str(surviving_doc), surviving_ev, "Surviving Upload", surviving_sentinel
+            ),
+            _build_recheck_abstract_source("2406.10003", "Surviving Abstract Three"),
+        ],
+        query="retrieval precision",
+        evidence_budget_tokens=10_000,
+        instruction_tokens=initial_instruction_tokens,
+        source_evidence={
+            "recorded": [dropped_ev, surviving_ev, abs_ev],
+            "sources": [
+                {"index": 0, "disposition": "recorded", "evidence_id": dropped_ev},
+                {"index": 1, "disposition": "recorded", "evidence_id": surviving_ev},
+                {"index": 2, "disposition": "recorded", "evidence_id": abs_ev},
+            ],
+        },
+        upload_texts=upload_texts,
+        include_passage_tokens=True,
+    )
+
+    updated = await agent._recheck_live_uploads(
+        selection,
+        upload_texts,
+        call_identity=ToolCallIdentity.from_agent_task(task),
+        task=task,
+    )
+
+    assert len(updated.prompt_entries) == 2
+    assert dropped_ev not in upload_texts
+    assert updated.rendered_sources == ""
+    assert surviving_sentinel not in updated.rendered_sources
+    for entry in updated.prompt_entries:
+        if entry.is_upload:
+            assert entry.rendered_block == ""
+            assert surviving_sentinel not in entry.rendered_block
+
+    expected_v2, _ = render_selection_sources_v2(updated, upload_texts=upload_texts)
+    legacy_v1 = render_selection_sources(updated, upload_texts=upload_texts)
+    assert surviving_sentinel in expected_v2
+    expected_tokens = estimate_prompt_tokens(expected_v2)
+    assert expected_tokens > estimate_prompt_tokens(legacy_v1)
+    assert updated.diagnostics.evidence_tokens_used == expected_tokens
+    assert updated.diagnostics.instruction_tokens == initial_instruction_tokens
+    assert (
+        updated.diagnostics.prompt_tokens_estimated
+        == initial_instruction_tokens + expected_tokens
+    )
+
+
+@pytest.mark.asyncio
+async def test_recheck_live_uploads_v1_preserves_legacy_rendering_and_updates_instruction_overhead() -> (
+    None
+):
+    import uuid
+    from types import SimpleNamespace
+
+    from src.agents.tools.mediation import ToolCallIdentity
+    from src.core.acquisition.search_result import (
+        render_selection_sources,
+        select_bounded_sources,
+    )
+
+    doc_id = str(uuid.uuid4())
+    upload_ev = "evidence-" + "7777aaaa" * 5
+    abs_ev = "evidence-" + "8888bbbb" * 5
+    upload_sentinel = "CONFIDENTIAL_UPLOAD_DISAPPEARING_V1_3333"
+    upload_texts = {upload_ev: upload_sentinel}
+
+    agent = LiteratureReviewAgent()
+
+    async def _live_none(_doc_ids: list[uuid.UUID], *, identity: Any) -> set[uuid.UUID]:
+        del _doc_ids, identity
+        return set()
+
+    agent.mcp_integration = SimpleNamespace(live_document_ids=_live_none)
+    task = AgentTask(
+        id="t-recheck-v1-last",
+        agent_type="literature_review",
+        input_data={"query": "retrieval precision"},
+    )
+    _, _, initial_instruction_tokens, _, _ = agent._resolve_evidence_budget(
+        task.input_data,
+        task,
+        has_upload_candidates=True,
+    )
+    _, _, no_upload_instruction_tokens, _, _ = agent._resolve_evidence_budget(
+        task.input_data,
+        task,
+        has_upload_candidates=False,
+    )
+
+    selection = select_bounded_sources(
+        [
+            _build_recheck_upload_source(
+                doc_id, upload_ev, "Vanishing V1 Upload", upload_sentinel
+            ),
+            _build_recheck_abstract_source("2406.10004", "Surviving V1 Abstract"),
+        ],
+        query="retrieval precision",
+        evidence_budget_tokens=10_000,
+        instruction_tokens=initial_instruction_tokens,
+        source_evidence={
+            "recorded": [upload_ev, abs_ev],
+            "sources": [
+                {"index": 0, "disposition": "recorded", "evidence_id": upload_ev},
+                {"index": 1, "disposition": "recorded", "evidence_id": abs_ev},
+            ],
+        },
+        upload_texts=upload_texts,
+    )
+
+    updated = await agent._recheck_live_uploads(
+        selection,
+        upload_texts,
+        call_identity=ToolCallIdentity.from_agent_task(task),
+        task=task,
+    )
+
+    assert len(updated.prompt_entries) == 1
+    assert upload_ev not in upload_texts
+    assert upload_sentinel not in updated.rendered_sources
+    expected_v1 = render_selection_sources(updated, upload_texts=upload_texts)
+    expected_tokens = estimate_prompt_tokens(expected_v1)
+    assert updated.diagnostics.evidence_tokens_used == expected_tokens
+    assert updated.diagnostics.instruction_tokens == no_upload_instruction_tokens
+    assert (
+        updated.diagnostics.prompt_tokens_estimated
+        == no_upload_instruction_tokens + expected_tokens
+    )

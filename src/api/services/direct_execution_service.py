@@ -49,8 +49,17 @@ from src.core.budget import (
     check_daily_spend_cap,
     get_daily_budget_alert_tracker,
 )
+from src.core.claims.research_report import (
+    INVENTORY_VERSION_METADATA_KEY,
+    REPORT_INVENTORY_VERSION,
+    REPORT_VERSION_METADATA_KEY,
+    decode_research_report_artifact,
+    extract_pinned_report_version,
+    stamp_v2_report_payload,
+)
 from src.core.config import settings
 from src.core.contracts.generation import GENERATION_OVERRIDE_CONTEXT_KEY
+from src.core.contracts.pinning import PinnedComponentKind
 from src.core.evaluation.events import EXPERIMENT_OUTCOME_DESTINATION
 from src.core.evaluation.registry import EvaluatorRegistry
 from src.core.generation_record import GenerationObserver, ObserverFailureBoundary
@@ -98,7 +107,14 @@ from src.services.model_invocation import (
     MODEL_INVOCATION_CONTEXT_KEY,
     ModelInvocationContext,
 )
-from src.services.prompts.agent_prompts import collect_worker_prompt_pins
+from src.services.prompts.agent_prompts import (
+    REPORT_VERSION_CONTEXT_KEY,
+    REPORT_VERSION_PIN_COMPONENT_ID,
+    REPORT_VERSION_V1,
+    REPORT_VERSION_V2,
+    collect_worker_prompt_pins,
+    get_report_version_pin,
+)
 
 from ...agents.models import AgentTask
 from ...agents.supervisors.base_supervisor import BaseSupervisor
@@ -365,6 +381,7 @@ class _FinalReport:
 
     artifact: Artifact
     text: str
+    pinned_versions: Any = None
 
 
 @dataclass(frozen=True)
@@ -530,6 +547,7 @@ class ExecutionStatus:
         default_factory=tuple, repr=False
     )
     pinned_versions: PinnedVersions | None = field(default=None, repr=False)
+    report_version: str = field(default=REPORT_VERSION_V1, repr=False)
 
     # The terminal status this execution really reached, set only while the
     # durable layer has not accepted it yet. ``status`` deliberately stays
@@ -962,6 +980,8 @@ class DirectExecutionService:
         context[CAPABILITY_GRANTS_CONTEXT_KEY] = execution_status.capability_grants
         if execution_status.pinned_versions is not None:
             context[PINNED_VERSIONS_CONTEXT_KEY] = execution_status.pinned_versions
+        if execution_status.report_version != REPORT_VERSION_V1:
+            context[REPORT_VERSION_CONTEXT_KEY] = execution_status.report_version
         return context
 
     async def _admit_run_in_session(
@@ -1143,6 +1163,12 @@ class DirectExecutionService:
             execution_status._attempt = attempt
             execution_status.capability_grants = capability_grants
             execution_status.pinned_versions = pinned_versions
+            execution_status.report_version = (
+                pinned_versions.version_of(
+                    PinnedComponentKind.POLICY, REPORT_VERSION_PIN_COMPONENT_ID
+                )
+                or REPORT_VERSION_V1
+            )
             return
 
         try:
@@ -1179,6 +1205,12 @@ class DirectExecutionService:
             execution_status._attempt = attempt
             execution_status.capability_grants = capability_grants
             execution_status.pinned_versions = pinned_versions
+            execution_status.report_version = (
+                pinned_versions.version_of(
+                    PinnedComponentKind.POLICY, REPORT_VERSION_PIN_COMPONENT_ID
+                )
+                or REPORT_VERSION_V1
+            )
             self._execution_ids_by_run_id[queued_run.run_id] = (
                 execution_status.execution_id
             )
@@ -1249,16 +1281,50 @@ class DirectExecutionService:
         snapshot_extra: dict[str, Any] = (
             dict(extra_configuration) if extra_configuration else {}
         )
+        is_single_worker_lit = (
+            len(binding.workers) == 1
+            and binding.workers[0].worker_type == "literature_review"
+            and not binding.edges
+            and binding.supervisor_id is None
+        )
+        explicit_rv = snapshot_extra.get(REPORT_VERSION_CONTEXT_KEY)
+        if explicit_rv is not None:
+            if explicit_rv not in (REPORT_VERSION_V1, REPORT_VERSION_V2):
+                raise ValueError(
+                    f"Unsupported research report version: {explicit_rv!r}"
+                )
+            if explicit_rv == REPORT_VERSION_V2 and not is_single_worker_lit:
+                raise ValueError(
+                    "research_report_version='v2' requires a single-worker literature_review binding"
+                )
+            report_version = str(explicit_rv)
+        elif settings.RESEARCH_REPORT_V2_ENABLED and is_single_worker_lit:
+            report_version = REPORT_VERSION_V2
+        else:
+            report_version = REPORT_VERSION_V1
+
+        report_pins: tuple[Any, ...] = ()
+        if report_version == REPORT_VERSION_V2:
+            snapshot_extra[REPORT_VERSION_CONTEXT_KEY] = REPORT_VERSION_V2
+            report_pins = (get_report_version_pin(REPORT_VERSION_V2),)
+            pinned_versions = worker_versions = PinnedVersions.model_validate(
+                {**core, "components": report_pins}
+            )
         try:
-            prompts = collect_worker_prompt_pins(w.worker_type for w in binding.workers)
+            prompts = collect_worker_prompt_pins(
+                (w.worker_type for w in binding.workers),
+                report_version=report_version,
+            )
             validated_prompts = PinnedVersions.model_validate(
-                {**core, "components": prompts}
+                {**core, "components": (*prompts, *report_pins)}
             )
             if settings.RUN_PINS_ENABLED and prompts:
                 snapshot_extra["prompt_pins"] = [
                     p.model_dump(mode="json") for p in prompts
                 ]
             worker_versions = validated_prompts
+            if report_version == REPORT_VERSION_V2 and not settings.RUN_PINS_ENABLED:
+                pinned_versions = validated_prompts
             if settings.RUN_PINS_ENABLED:
                 catalog_hash = getattr(routing_decision, "catalog_hash", None)
                 routing_hash = getattr(routing_decision, "routing_catalog_sha256", None)
@@ -1268,13 +1334,15 @@ class DirectExecutionService:
                     registry=self.evaluation_registry,
                 )
                 candidate = PinnedVersions.model_validate(
-                    {**core, "components": prompts + components}
+                    {**core, "components": (*prompts, *report_pins, *components)}
                 )
                 candidate.model_dump(mode="json")
                 pinned_versions = worker_versions = candidate
                 if catalog_hash is not None:
                     snapshot_extra["model_catalog_hash"] = catalog_hash
         except Exception:  # slop-ok: swallowed-exception Optional evidence must not abort durable admission.
+            if report_version == REPORT_VERSION_V2:
+                raise
             run_pins_failed_total.inc()
             logger.error(
                 "run_pins_collection_failed", run_id=binding.run.run_id, exc_info=True
@@ -1400,7 +1468,21 @@ class DirectExecutionService:
                 "cannot persist a final report without task and attempt identity"
             )
 
-        text = _canonical_json(execution_status.final_output)
+        if execution_status.report_version == REPORT_VERSION_V2:
+            pinned_rv, pin_err = extract_pinned_report_version(
+                execution_status.pinned_versions
+            )
+            if pin_err is not None or pinned_rv != REPORT_VERSION_V2:
+                raise ValueError(
+                    "cannot persist v2 final report without a matching v2 admission pin"
+                )
+            payload_to_serialize = stamp_v2_report_payload(
+                execution_status.final_output
+            )
+        else:
+            payload_to_serialize = execution_status.final_output
+
+        text = _canonical_json(payload_to_serialize)
         digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
         artifact_id = self._final_report_artifact_id(run, task, attempt)
         artifact_metadata: dict[str, Any] = {
@@ -1413,6 +1495,9 @@ class DirectExecutionService:
             "task_id": task.task_id,
             "attempt_id": attempt.attempt_id,
         }
+        if execution_status.report_version == REPORT_VERSION_V2:
+            artifact_metadata[REPORT_VERSION_METADATA_KEY] = REPORT_VERSION_V2
+            artifact_metadata[INVENTORY_VERSION_METADATA_KEY] = REPORT_INVENTORY_VERSION
         if execution_status.verification_rounds:
             artifact_metadata["verification_rounds"] = _journalable_value(
                 redact(execution_status.verification_rounds)
@@ -1433,7 +1518,11 @@ class DirectExecutionService:
             created_at=occurred_at,
             metadata=artifact_metadata,
         )
-        return _FinalReport(artifact=artifact, text=text)
+        return _FinalReport(
+            artifact=artifact,
+            text=text,
+            pinned_versions=execution_status.pinned_versions,
+        )
 
     @staticmethod
     def _validate_persisted_final_report(
@@ -1484,14 +1573,24 @@ class DirectExecutionService:
         resolved_at: datetime,
     ) -> ClaimSupportResolution:
         """Resolve every material claim from the persisted report text."""
-        report_text = self._validate_persisted_final_report(
+        self._validate_persisted_final_report(
             artifact, final_report=final_report, tenant_id=run.tenant_id
         )
-        inventory = build_inventory(
-            artifact_id=artifact.artifact_id,
-            artifact_kind=artifact.kind,
-            source=public_report_text(report_text),
+        decoded = decode_research_report_artifact(
+            artifact, pinned_versions=final_report.pinned_versions
         )
+        if decoded.status == "v2" and decoded.report is not None:
+            inventory = decoded.report.inventory
+        elif decoded.status == "legacy" and decoded.raw_text is not None:
+            inventory = build_inventory(
+                artifact_id=artifact.artifact_id,
+                artifact_kind=artifact.kind,
+                source=public_report_text(decoded.raw_text),
+            )
+        else:
+            raise ValueError(
+                f"persisted final report cannot be decoded: {decoded.reason}"
+            )
         return ClaimSupportResolver(
             id_factory=self._claim_support_id_factory(artifact.artifact_id)
         ).resolve(
@@ -2998,10 +3097,51 @@ class DirectExecutionService:
             snapshot = await RunConfigSnapshotRepository(
                 lifecycle_repo.session
             ).get_by_run(run_row.run_id, organization_id=organization_id)
-            if snapshot is not None and isinstance(snapshot.configuration, dict):
-                exp_meta = snapshot.configuration.get("experiment_assignment")
-                if isinstance(exp_meta, dict):
-                    execution_status.experiment_assignment = dict(exp_meta)
+            if snapshot is not None:
+                if isinstance(snapshot.pinned_versions, dict):
+                    try:
+                        execution_status.pinned_versions = (
+                            PinnedVersions.model_validate(snapshot.pinned_versions)
+                        )
+                    except (TypeError, ValueError) as exc:
+                        logger.warning(
+                            "run_rehydration_invalid_pins",
+                            run_id=run_row.run_id,
+                            error=str(exc),
+                        )
+                        return None
+                cfg_rv: Any = None
+                if isinstance(snapshot.configuration, dict):
+                    exp_meta = snapshot.configuration.get("experiment_assignment")
+                    if isinstance(exp_meta, dict):
+                        execution_status.experiment_assignment = dict(exp_meta)
+                    cfg_rv = snapshot.configuration.get(REPORT_VERSION_CONTEXT_KEY)
+                pin_rv = (
+                    execution_status.pinned_versions.version_of(
+                        PinnedComponentKind.POLICY, REPORT_VERSION_PIN_COMPONENT_ID
+                    )
+                    if execution_status.pinned_versions is not None
+                    else None
+                )
+                if cfg_rv not in (None, REPORT_VERSION_V1, REPORT_VERSION_V2) or (
+                    pin_rv not in (None, REPORT_VERSION_V1, REPORT_VERSION_V2)
+                ):
+                    logger.warning(
+                        "run_rehydration_invalid_report_version",
+                        run_id=run_row.run_id,
+                        config_report_version=cfg_rv,
+                        pinned_report_version=pin_rv,
+                    )
+                    return None
+                if cfg_rv is not None and pin_rv is not None and cfg_rv != pin_rv:
+                    logger.warning(
+                        "run_rehydration_conflicting_report_version",
+                        run_id=run_row.run_id,
+                        config_report_version=cfg_rv,
+                        pinned_report_version=pin_rv,
+                    )
+                    return None
+                execution_status.report_version = pin_rv or cfg_rv or REPORT_VERSION_V1
         if run_row.status == RunStatus.SUCCEEDED.value:
             execution_status.progress_percentage = 100.0
         if journaled:

@@ -201,10 +201,15 @@ def _measure_fetch_phase(agent: LiteratureReviewAgent) -> list[float]:
     durations: list[float] = []
     original = agent._fetch_full_text_sources
 
-    async def _timed_fetch(selection: Any, task: AgentTask) -> list[dict[str, Any]]:
+    async def _timed_fetch(
+        selection: Any,
+        task: AgentTask,
+        *,
+        snapshots_out: dict[str, str] | None = None,
+    ) -> list[dict[str, Any]]:
         t0 = time.monotonic()
         try:
-            return await original(selection, task)
+            return await original(selection, task, snapshots_out=snapshots_out)
         finally:
             durations.append(time.monotonic() - t0)
 
