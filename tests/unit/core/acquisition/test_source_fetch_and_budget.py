@@ -217,6 +217,35 @@ def _measure_fetch_phase(agent: LiteratureReviewAgent) -> list[float]:
     return durations
 
 
+def _wait_before_fetch_deadline(
+    agent: LiteratureReviewAgent,
+    monkeypatch: pytest.MonkeyPatch,
+    started: asyncio.Event,
+    *,
+    timeout: float = 5.0,
+) -> list[float]:
+    """Hold ``_await_fetch_tasks`` until ``started`` fires and record startup wait durations."""
+    loop = asyncio.get_running_loop()
+    await_fetch_tasks = agent._await_fetch_tasks
+    startup_durations: list[float] = []
+
+    async def _synchronized_await(
+        tasks: set[asyncio.Task[dict[str, Any]]],
+    ) -> tuple[set[asyncio.Task[dict[str, Any]]], set[asyncio.Task[dict[str, Any]]]]:
+        # Worker startup and preceding I/O can outlast the test deadline.
+        start = loop.time()
+        try:
+            await asyncio.wait_for(started.wait(), timeout=timeout)
+        except (TimeoutError, asyncio.CancelledError):
+            await agent._cancel_and_join_tasks(tasks)
+            raise
+        startup_durations.append(loop.time() - start)
+        return await await_fetch_tasks(tasks)
+
+    monkeypatch.setattr(agent, "_await_fetch_tasks", _synchronized_await)
+    return startup_durations
+
+
 class _StubSourceRecorder:
     def __init__(self) -> None:
         self.calls: list[dict[str, Any]] = []
@@ -2898,22 +2927,9 @@ class TestLiteratureWorkerFullTextFetch:
         )
         agent = _make_lit_agent(integration, analysis_delay=0.35)
         fetch_durations = _measure_fetch_phase(agent)
-        await_fetch_tasks = agent._await_fetch_tasks
-        startup_duration = 0.0
-
-        async def wait_during_write(
-            tasks: set[asyncio.Task[dict[str, Any]]],
-        ) -> tuple[
-            set[asyncio.Task[dict[str, Any]]], set[asyncio.Task[dict[str, Any]]]
-        ]:
-            nonlocal startup_duration
-            # Worker startup and the preceding raw put can outlast the test deadline.
-            start = loop.time()
-            await asyncio.wait_for(write_started.wait(), timeout=5.0)
-            startup_duration = loop.time() - start
-            return await await_fetch_tasks(tasks)
-
-        monkeypatch.setattr(agent, "_await_fetch_tasks", wait_during_write)
+        startup_durations = _wait_before_fetch_deadline(
+            agent, monkeypatch, write_started
+        )
         try:
             result = await agent.execute(
                 AgentTask(
@@ -2923,8 +2939,9 @@ class TestLiteratureWorkerFullTextFetch:
                 )
             )
             assert len(fetch_durations) == 1
+            assert len(startup_durations) == 1
             assert write_started.is_set()
-            assert fetch_durations[0] - startup_duration < 0.30
+            assert fetch_durations[0] - startup_durations[0] < 0.30
             assert not write_finished.is_set()
             assert result.status == "success"
             assert result.output["full_text"][0]["status"] == "failed"
@@ -2950,7 +2967,7 @@ class TestLiteratureWorkerFullTextFetch:
         monkeypatch: pytest.MonkeyPatch,
         block_stage: str,
     ) -> None:
-        """Astra re-review: blocking recorder snapshot read/write stays responsive to fetch deadline and preserves durable audit without orphan rows."""
+        """Blocking recorder snapshot read/write stays responsive to fetch deadline and preserves durable audit without orphan rows."""
         import threading
         import uuid
 
@@ -2974,9 +2991,7 @@ class TestLiteratureWorkerFullTextFetch:
         from src.repositories.capability_repository import CapabilityRepository
         from tests.integration.wave4_helpers import seed_run_task_attempt
 
-        # The deadline must outlast the fast puts before the stalled one even on
-        # a loaded runner, or the blocking IO under test never starts.
-        monkeypatch.setattr(lit_module, "_FULL_TEXT_FETCH_TIMEOUT_SECONDS", 2.0)
+        monkeypatch.setattr(lit_module, "_FULL_TEXT_FETCH_TIMEOUT_SECONDS", 0.05)
         monkeypatch.setattr(
             lit_module,
             "_FULL_TEXT_FETCH_CLEANUP_TIMEOUT_SECONDS",
@@ -2995,8 +3010,10 @@ class TestLiteratureWorkerFullTextFetch:
         inner_store = FilesystemSnapshotStore(
             root=tmp_path / f"snaps-rec-{block_stage}"
         )
-        io_started = threading.Event()
+        loop = asyncio.get_running_loop()
+        io_started = asyncio.Event()
         release_io = threading.Event()
+        io_finished = threading.Event()
 
         class _SlowRecorderStore:
             """Fast for fetch_tool writes, slow during recorder snapshot reads or extracted-text put."""
@@ -3009,15 +3026,17 @@ class TestLiteratureWorkerFullTextFetch:
                 self._puts += 1
                 # Delay only the fourth put so search and fetch_tool complete before recorder write stalls.
                 if block_stage == "write" and self._puts == 4:
-                    io_started.set()
-                    release_io.wait(timeout=10.0)
+                    loop.call_soon_threadsafe(io_started.set)
+                    release_io.wait(timeout=5.0)
+                    io_finished.set()
                 return inner_store.put(data)
 
             def get(self, storage_uri: str) -> bytes:
                 self._gets += 1
                 if block_stage == "read" and self._gets == 1:
-                    io_started.set()
-                    release_io.wait(timeout=10.0)
+                    loop.call_soon_threadsafe(io_started.set)
+                    release_io.wait(timeout=5.0)
+                    io_finished.set()
                 return inner_store.get(storage_uri)
 
         async def fast_fetcher(
@@ -3082,6 +3101,9 @@ class TestLiteratureWorkerFullTextFetch:
             )
             agent = _make_lit_agent(integration, analysis_delay=0.40)
             fetch_durations = _measure_fetch_phase(agent)
+            startup_durations = _wait_before_fetch_deadline(
+                agent, monkeypatch, io_started
+            )
             try:
                 result = await agent.execute(
                     AgentTask(
@@ -3091,11 +3113,12 @@ class TestLiteratureWorkerFullTextFetch:
                     )
                 )
                 assert len(fetch_durations) == 1
+                assert len(startup_durations) == 1
                 assert io_started.is_set()
+                assert fetch_durations[0] - startup_durations[0] < 0.30
+                assert not io_finished.is_set()
                 assert result.status == "success"
                 assert result.output["full_text"][0]["status"] == "failed"
-                # Well under the 10 s stall: the fetch returned at its deadline.
-                assert fetch_durations[0] < 5.0
             finally:
                 release_io.set()
                 pending_bg = list(
